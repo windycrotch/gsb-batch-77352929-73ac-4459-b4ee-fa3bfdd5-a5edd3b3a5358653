@@ -16,7 +16,8 @@ func tableLinearIntegration(ctx context.Context) *plugin.Table {
 		Name:        "linear_integration",
 		Description: "Linear Integration",
 		List: &plugin.ListConfig{
-			Hydrate: listIntegrations,
+			Hydrate:     listIntegrations,
+			RetryConfig: resilientListRetryConfig,
 		},
 		Get: &plugin.GetConfig{
 			KeyColumns: plugin.SingleColumn("id"),
@@ -83,8 +84,6 @@ func listIntegrations(ctx context.Context, d *plugin.QueryData, _ *plugin.Hydrat
 		plugin.Logger(ctx).Error("linear_integration.listIntegrations", "connection_error", err)
 		return nil, err
 	}
-	var endCursor string
-
 	// set page size
 	pageSize := int(conn.pageSize)
 	if d.QueryContext.Limit != nil {
@@ -93,27 +92,28 @@ func listIntegrations(ctx context.Context, d *plugin.QueryData, _ *plugin.Hydrat
 		}
 	}
 
-	for {
-		listIntegrationResponse, err := gql.ListIntegrations(ctx, conn.client, pageSize, endCursor, true)
+	// Cursor and stop state are local to this query; the shared client only
+	// provides the retry-aware HTTP stack.
+	fetchPage := func(ctx context.Context, cursor string) (ConnectionPage[*gql.ListIntegrationItem], error) {
+		listIntegrationResponse, err := gql.ListIntegrations(ctx, conn.client, pageSize, cursor, true)
 		if err != nil {
-			plugin.Logger(ctx).Error("linear_integration.listIntegrations", "api_error", err)
-			return nil, err
+			return ConnectionPage[*gql.ListIntegrationItem]{}, err
 		}
-		for _, node := range listIntegrationResponse.Integrations.Nodes {
-			d.StreamListItem(ctx, node)
-
-			// Context can be cancelled due to manual cancellation or the limit has been hit
-			if d.RowsRemaining(ctx) == 0 {
-				return nil, nil
-			}
+		if listIntegrationResponse.Integrations == nil || listIntegrationResponse.Integrations.PageInfo == nil {
+			return ConnectionPage[*gql.ListIntegrationItem]{}, errMissingPageInfo("linear_integration.listIntegrations")
 		}
-		if !*listIntegrationResponse.Integrations.PageInfo.HasNextPage {
-			break
+		page := ConnectionPage[*gql.ListIntegrationItem]{Nodes: listIntegrationResponse.Integrations.Nodes}
+		if listIntegrationResponse.Integrations.PageInfo.HasNextPage != nil {
+			page.HasNext = *listIntegrationResponse.Integrations.PageInfo.HasNextPage
 		}
-		endCursor = *listIntegrationResponse.Integrations.PageInfo.EndCursor
+		if listIntegrationResponse.Integrations.PageInfo.EndCursor != nil {
+			page.EndCursor = *listIntegrationResponse.Integrations.PageInfo.EndCursor
+		}
+		return page, nil
 	}
 
-	return nil, nil
+	result, err := PaginateConnection(ctx, PagerConfig{}, fetchPage, listEmitter[*gql.ListIntegrationItem](d))
+	return finishList(ctx, "linear_integration.listIntegrations", result, err)
 }
 
 // HYDRATE FUNCTION

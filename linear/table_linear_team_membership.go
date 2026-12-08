@@ -16,7 +16,8 @@ func tableLinearTeamMembership(ctx context.Context) *plugin.Table {
 		Name:        "linear_team_membership",
 		Description: "Linear Team Membership",
 		List: &plugin.ListConfig{
-			Hydrate: listTeamMemberships,
+			Hydrate:     listTeamMemberships,
+			RetryConfig: resilientListRetryConfig,
 		},
 		Get: &plugin.GetConfig{
 			KeyColumns: plugin.SingleColumn("id"),
@@ -86,8 +87,6 @@ func listTeamMemberships(ctx context.Context, d *plugin.QueryData, _ *plugin.Hyd
 		return nil, err
 	}
 
-	var endCursor string
-
 	// set page size
 	pageSize := int(conn.pageSize)
 	if d.QueryContext.Limit != nil {
@@ -96,28 +95,28 @@ func listTeamMemberships(ctx context.Context, d *plugin.QueryData, _ *plugin.Hyd
 		}
 	}
 
-	for {
-		listTeamMembershipResponse, err := gql.ListTeamMemberships(ctx, conn.client, pageSize, endCursor, true)
+	// Cursor and stop state are local to this query; the shared client only
+	// provides the retry-aware HTTP stack.
+	fetchPage := func(ctx context.Context, cursor string) (ConnectionPage[*gql.ListTeamMembershipItem], error) {
+		listTeamMembershipResponse, err := gql.ListTeamMemberships(ctx, conn.client, pageSize, cursor, true)
 		if err != nil {
-			plugin.Logger(ctx).Error("linear_team_membership.listTeamMemberships", "api_error", err)
-			return nil, err
+			return ConnectionPage[*gql.ListTeamMembershipItem]{}, err
 		}
-
-		for _, node := range listTeamMembershipResponse.TeamMemberships.Nodes {
-			d.StreamListItem(ctx, node)
-
-			// Context can be cancelled due to manual cancellation or the limit has been hit
-			if d.RowsRemaining(ctx) == 0 {
-				return nil, nil
-			}
+		if listTeamMembershipResponse.TeamMemberships == nil || listTeamMembershipResponse.TeamMemberships.PageInfo == nil {
+			return ConnectionPage[*gql.ListTeamMembershipItem]{}, errMissingPageInfo("linear_team_membership.listTeamMemberships")
 		}
-		if !*listTeamMembershipResponse.TeamMemberships.PageInfo.HasNextPage {
-			break
+		page := ConnectionPage[*gql.ListTeamMembershipItem]{Nodes: listTeamMembershipResponse.TeamMemberships.Nodes}
+		if listTeamMembershipResponse.TeamMemberships.PageInfo.HasNextPage != nil {
+			page.HasNext = *listTeamMembershipResponse.TeamMemberships.PageInfo.HasNextPage
 		}
-		endCursor = *listTeamMembershipResponse.TeamMemberships.PageInfo.EndCursor
+		if listTeamMembershipResponse.TeamMemberships.PageInfo.EndCursor != nil {
+			page.EndCursor = *listTeamMembershipResponse.TeamMemberships.PageInfo.EndCursor
+		}
+		return page, nil
 	}
 
-	return nil, nil
+	result, err := PaginateConnection(ctx, PagerConfig{}, fetchPage, listEmitter[*gql.ListTeamMembershipItem](d))
+	return finishList(ctx, "linear_team_membership.listTeamMemberships", result, err)
 }
 
 // HYDRATE FUNCTION

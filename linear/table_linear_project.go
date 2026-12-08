@@ -17,7 +17,8 @@ func tableLinearProject(ctx context.Context) *plugin.Table {
 		Name:        "linear_project",
 		Description: "Linear Project",
 		List: &plugin.ListConfig{
-			Hydrate: listProjects,
+			Hydrate:     listProjects,
+			RetryConfig: resilientListRetryConfig,
 			KeyColumns: []*plugin.KeyColumn{
 				{
 					Name:      "created_at",
@@ -243,8 +244,6 @@ func listProjects(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateDat
 		plugin.Logger(ctx).Error("linear_project.listProjects", "connection_error", err)
 		return nil, err
 	}
-	var endCursor string
-
 	// set page size
 	pageSize := int(conn.pageSize)
 	if d.QueryContext.Limit != nil {
@@ -256,27 +255,28 @@ func listProjects(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateDat
 	// set the requested filters
 	filters := setProjectFilters(d, ctx)
 
-	for {
-		listProjectResponse, err := gql.ListProjects(ctx, conn.client, pageSize, endCursor, true, &filters)
+	// Cursor and stop state are local to this query; the shared client only
+	// provides the retry-aware HTTP stack.
+	fetchPage := func(ctx context.Context, cursor string) (ConnectionPage[*gql.ListProjectItem], error) {
+		listProjectResponse, err := gql.ListProjects(ctx, conn.client, pageSize, cursor, true, &filters)
 		if err != nil {
-			plugin.Logger(ctx).Error("linear_project.listProjects", "api_error", err)
-			return nil, err
+			return ConnectionPage[*gql.ListProjectItem]{}, err
 		}
-		for _, node := range listProjectResponse.Projects.Nodes {
-			d.StreamListItem(ctx, node)
-
-			// Context can be cancelled due to manual cancellation or the limit has been hit
-			if d.RowsRemaining(ctx) == 0 {
-				return nil, nil
-			}
+		if listProjectResponse.Projects == nil || listProjectResponse.Projects.PageInfo == nil {
+			return ConnectionPage[*gql.ListProjectItem]{}, errMissingPageInfo("linear_project.listProjects")
 		}
-		if !*listProjectResponse.Projects.PageInfo.HasNextPage {
-			break
+		page := ConnectionPage[*gql.ListProjectItem]{Nodes: listProjectResponse.Projects.Nodes}
+		if listProjectResponse.Projects.PageInfo.HasNextPage != nil {
+			page.HasNext = *listProjectResponse.Projects.PageInfo.HasNextPage
 		}
-		endCursor = *listProjectResponse.Projects.PageInfo.EndCursor
+		if listProjectResponse.Projects.PageInfo.EndCursor != nil {
+			page.EndCursor = *listProjectResponse.Projects.PageInfo.EndCursor
+		}
+		return page, nil
 	}
 
-	return nil, nil
+	result, err := PaginateConnection(ctx, PagerConfig{}, fetchPage, listEmitter[*gql.ListProjectItem](d))
+	return finishList(ctx, "linear_project.listProjects", result, err)
 }
 
 // HYDRATE FUNCTION

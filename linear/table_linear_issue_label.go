@@ -17,7 +17,8 @@ func tableLinearIssueLabel(ctx context.Context) *plugin.Table {
 		Name:        "linear_issue_label",
 		Description: "Linear Issue Label",
 		List: &plugin.ListConfig{
-			Hydrate: listIssueLabels,
+			Hydrate:     listIssueLabels,
+			RetryConfig: resilientListRetryConfig,
 			KeyColumns: []*plugin.KeyColumn{
 				{
 					Name:    "name",

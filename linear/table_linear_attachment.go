@@ -16,7 +16,8 @@ func tableLinearAttachment(ctx context.Context) *plugin.Table {
 		Name:        "linear_attachment",
 		Description: "Linear Attachment",
 		List: &plugin.ListConfig{
-			Hydrate: listAttachments,
+			Hydrate:     listAttachments,
+			RetryConfig: resilientListRetryConfig,
 			KeyColumns: []*plugin.KeyColumn{
 				{
 					Name:      "created_at",
@@ -130,8 +131,6 @@ func listAttachments(ctx context.Context, d *plugin.QueryData, _ *plugin.Hydrate
 		plugin.Logger(ctx).Error("linear_attachment.listAttachments", "connection_error", err)
 		return nil, err
 	}
-	var endCursor string
-
 	// set page size
 	pageSize := int(conn.pageSize)
 	if d.QueryContext.Limit != nil {
@@ -143,27 +142,28 @@ func listAttachments(ctx context.Context, d *plugin.QueryData, _ *plugin.Hydrate
 	// set the requested filters
 	filters := setAttachmentFilters(d, ctx)
 
-	for {
-		listAttachmentResponse, err := gql.ListAttachments(ctx, conn.client, pageSize, endCursor, true, &filters)
+	// Cursor and stop state are local to this query; the shared client only
+	// provides the retry-aware HTTP stack.
+	fetchPage := func(ctx context.Context, cursor string) (ConnectionPage[*gql.ListAttachmentItem], error) {
+		listAttachmentResponse, err := gql.ListAttachments(ctx, conn.client, pageSize, cursor, true, &filters)
 		if err != nil {
-			plugin.Logger(ctx).Error("linear_attachment.listAttachments", "api_error", err)
-			return nil, err
+			return ConnectionPage[*gql.ListAttachmentItem]{}, err
 		}
-		for _, node := range listAttachmentResponse.Attachments.Nodes {
-			d.StreamListItem(ctx, node)
-
-			// Context can be cancelled due to manual cancellation or the limit has been hit
-			if d.RowsRemaining(ctx) == 0 {
-				return nil, nil
-			}
+		if listAttachmentResponse.Attachments == nil || listAttachmentResponse.Attachments.PageInfo == nil {
+			return ConnectionPage[*gql.ListAttachmentItem]{}, errMissingPageInfo("linear_attachment.listAttachments")
 		}
-		if !*listAttachmentResponse.Attachments.PageInfo.HasNextPage {
-			break
+		page := ConnectionPage[*gql.ListAttachmentItem]{Nodes: listAttachmentResponse.Attachments.Nodes}
+		if listAttachmentResponse.Attachments.PageInfo.HasNextPage != nil {
+			page.HasNext = *listAttachmentResponse.Attachments.PageInfo.HasNextPage
 		}
-		endCursor = *listAttachmentResponse.Attachments.PageInfo.EndCursor
+		if listAttachmentResponse.Attachments.PageInfo.EndCursor != nil {
+			page.EndCursor = *listAttachmentResponse.Attachments.PageInfo.EndCursor
+		}
+		return page, nil
 	}
 
-	return nil, nil
+	result, err := PaginateConnection(ctx, PagerConfig{}, fetchPage, listEmitter[*gql.ListAttachmentItem](d))
+	return finishList(ctx, "linear_attachment.listAttachments", result, err)
 }
 
 // HYDRATE FUNCTION

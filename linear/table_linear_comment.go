@@ -17,7 +17,8 @@ func tableLinearComment(ctx context.Context) *plugin.Table {
 		Name:        "linear_comment",
 		Description: "Linear Comment",
 		List: &plugin.ListConfig{
-			Hydrate: listComments,
+			Hydrate:     listComments,
+			RetryConfig: resilientListRetryConfig,
 			KeyColumns: []*plugin.KeyColumn{
 				{
 					Name:      "created_at",
@@ -122,8 +123,6 @@ func listComments(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateDat
 		plugin.Logger(ctx).Error("linear_comment.listComments", "connection_error", err)
 		return nil, err
 	}
-	var endCursor string
-
 	// set page size
 	pageSize := int(conn.pageSize)
 	if d.QueryContext.Limit != nil {
@@ -135,27 +134,28 @@ func listComments(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateDat
 	// set the requested filters
 	filters := setCommentFilters(d, ctx)
 
-	for {
-		listCommentResponse, err := gql.ListComments(ctx, conn.client, pageSize, endCursor, true, &filters)
+	// Cursor and stop state are local to this query; the shared client only
+	// provides the retry-aware HTTP stack.
+	fetchPage := func(ctx context.Context, cursor string) (ConnectionPage[*gql.ListCommentItem], error) {
+		listCommentResponse, err := gql.ListComments(ctx, conn.client, pageSize, cursor, true, &filters)
 		if err != nil {
-			plugin.Logger(ctx).Error("linear_comment.listComments", "api_error", err)
-			return nil, err
+			return ConnectionPage[*gql.ListCommentItem]{}, err
 		}
-		for _, node := range listCommentResponse.Comments.Nodes {
-			d.StreamListItem(ctx, node)
-
-			// Context can be cancelled due to manual cancellation or the limit has been hit
-			if d.RowsRemaining(ctx) == 0 {
-				return nil, nil
-			}
+		if listCommentResponse.Comments == nil || listCommentResponse.Comments.PageInfo == nil {
+			return ConnectionPage[*gql.ListCommentItem]{}, errMissingPageInfo("linear_comment.listComments")
 		}
-		if !*listCommentResponse.Comments.PageInfo.HasNextPage {
-			break
+		page := ConnectionPage[*gql.ListCommentItem]{Nodes: listCommentResponse.Comments.Nodes}
+		if listCommentResponse.Comments.PageInfo.HasNextPage != nil {
+			page.HasNext = *listCommentResponse.Comments.PageInfo.HasNextPage
 		}
-		endCursor = *listCommentResponse.Comments.PageInfo.EndCursor
+		if listCommentResponse.Comments.PageInfo.EndCursor != nil {
+			page.EndCursor = *listCommentResponse.Comments.PageInfo.EndCursor
+		}
+		return page, nil
 	}
 
-	return nil, nil
+	result, err := PaginateConnection(ctx, PagerConfig{}, fetchPage, listEmitter[*gql.ListCommentItem](d))
+	return finishList(ctx, "linear_comment.listComments", result, err)
 }
 
 // HYDRATE FUNCTION

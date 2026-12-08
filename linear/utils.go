@@ -17,8 +17,9 @@ type authedTransport struct {
 }
 
 type linearClient struct {
-	client   graphql.Client
-	pageSize int64
+	client     graphql.Client
+	pageSize   int64
+	retryStats *RetryStats
 }
 
 func (t *authedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -66,18 +67,9 @@ func connectUncached(ctx context.Context, d *plugin.QueryData, _ *plugin.Hydrate
 		return nil, errors.New("'token' must be set in the connection configuration. Edit your connection configuration file and then restart Steampipe")
 	}
 
-	httpClient := http.Client{
-		Transport: &authedTransport{
-			key:     token,
-			wrapped: http.DefaultTransport,
-		},
-	}
-	graphqlClient := graphql.NewClient("https://api.linear.app/graphql", &httpClient)
-
-	gqlClient := &linearClient{
-		client:   graphqlClient,
-		pageSize: pageSize,
-	}
+	// The client installs the bounded 429 retry transport around the
+	// authenticating transport; pagination state remains per-query.
+	gqlClient := newLinearClient(graphQLEndpoint, token, pageSize, nil)
 
 	return gqlClient, nil
 }

@@ -2,6 +2,7 @@ package linear
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/turbot/go-kit/types"
 	"github.com/turbot/steampipe-plugin-linear/gql"
@@ -16,7 +17,8 @@ func tableLinearIssue(ctx context.Context) *plugin.Table {
 		Name:        "linear_issue",
 		Description: "Linear Issue",
 		List: &plugin.ListConfig{
-			Hydrate: listIssues,
+			Hydrate:     listIssues,
+			RetryConfig: resilientListRetryConfig,
 			KeyColumns: []*plugin.KeyColumn{
 				{
 					Name:      "created_at",
@@ -269,8 +271,6 @@ func listIssues(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData)
 		return nil, err
 	}
 
-	var endCursor string
-
 	// set page size
 	pageSize := int(conn.pageSize)
 	if d.QueryContext.Limit != nil {
@@ -282,27 +282,28 @@ func listIssues(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData)
 	// set the requested filters
 	filters := setIssueFilters(d, ctx)
 
-	for {
-		listIssueResponse, err := gql.ListIssues(ctx, conn.client, pageSize, endCursor, true, &filters)
+	// The pager keeps the cursor, row count and stop state local to this
+	// query; the shared connection only supplies the retry-aware client.
+	fetchPage := func(ctx context.Context, cursor string) (ConnectionPage[*gql.ListIssueItem], error) {
+		listIssueResponse, err := gql.ListIssues(ctx, conn.client, pageSize, cursor, true, &filters)
 		if err != nil {
-			plugin.Logger(ctx).Error("linear_issue.listIssues", "api_error", err)
-			return nil, err
+			return ConnectionPage[*gql.ListIssueItem]{}, err
 		}
-		for _, node := range listIssueResponse.Issues.Nodes {
-			d.StreamListItem(ctx, node)
-
-			// Context can be cancelled due to manual cancellation or the limit has been hit
-			if d.RowsRemaining(ctx) == 0 {
-				return nil, nil
-			}
+		if listIssueResponse.Issues == nil || listIssueResponse.Issues.PageInfo == nil {
+			return ConnectionPage[*gql.ListIssueItem]{}, fmt.Errorf("linear_issue: malformed pagination response: missing issues.pageInfo")
 		}
-		if !*listIssueResponse.Issues.PageInfo.HasNextPage {
-			break
+		page := ConnectionPage[*gql.ListIssueItem]{Nodes: listIssueResponse.Issues.Nodes}
+		if listIssueResponse.Issues.PageInfo.HasNextPage != nil {
+			page.HasNext = *listIssueResponse.Issues.PageInfo.HasNextPage
 		}
-		endCursor = *listIssueResponse.Issues.PageInfo.EndCursor
+		if listIssueResponse.Issues.PageInfo.EndCursor != nil {
+			page.EndCursor = *listIssueResponse.Issues.PageInfo.EndCursor
+		}
+		return page, nil
 	}
 
-	return nil, nil
+	result, err := PaginateConnection(ctx, PagerConfig{}, fetchPage, listEmitter[*gql.ListIssueItem](d))
+	return finishList(ctx, "linear_issue.listIssues", result, err)
 }
 
 // HYDRATE FUNCTION

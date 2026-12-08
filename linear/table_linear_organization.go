@@ -16,7 +16,8 @@ func tableLinearOrganization(ctx context.Context) *plugin.Table {
 		Name:        "linear_organization",
 		Description: "Linear Organization",
 		List: &plugin.ListConfig{
-			Hydrate: getOrganization,
+			Hydrate:     getOrganization,
+			RetryConfig: resilientListRetryConfig,
 		},
 		Columns: commonColumns([]*plugin.Column{
 			{

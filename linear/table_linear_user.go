@@ -17,7 +17,8 @@ func tableLinearUser(ctx context.Context) *plugin.Table {
 		Name:        "linear_user",
 		Description: "Linear User",
 		List: &plugin.ListConfig{
-			Hydrate: listUsers,
+			Hydrate:     listUsers,
+			RetryConfig: resilientListRetryConfig,
 			KeyColumns: []*plugin.KeyColumn{
 				{
 					Name:    "active",
@@ -196,8 +197,6 @@ func listUsers(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) 
 		return nil, err
 	}
 
-	var endCursor string
-
 	// set page size
 	pageSize := int(conn.pageSize)
 	if d.QueryContext.Limit != nil {
@@ -209,28 +208,28 @@ func listUsers(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) 
 	// set the requested filters
 	filters := setUserFilters(d, ctx)
 
-	for {
-		listUserResponse, err := gql.ListUsers(ctx, conn.client, pageSize, endCursor, true, &filters)
+	// Cursor and stop state are local to this query; the shared client only
+	// provides the retry-aware HTTP stack.
+	fetchPage := func(ctx context.Context, cursor string) (ConnectionPage[*gql.ListUserItem], error) {
+		listUserResponse, err := gql.ListUsers(ctx, conn.client, pageSize, cursor, true, &filters)
 		if err != nil {
-			plugin.Logger(ctx).Error("linear_user.listUsers", "api_error", err)
-			return nil, err
+			return ConnectionPage[*gql.ListUserItem]{}, err
 		}
-
-		for _, node := range listUserResponse.Users.Nodes {
-			d.StreamListItem(ctx, node)
-
-			// Context can be cancelled due to manual cancellation or the limit has been hit
-			if d.RowsRemaining(ctx) == 0 {
-				return nil, nil
-			}
+		if listUserResponse.Users == nil || listUserResponse.Users.PageInfo == nil {
+			return ConnectionPage[*gql.ListUserItem]{}, errMissingPageInfo("linear_user.listUsers")
 		}
-		if !*listUserResponse.Users.PageInfo.HasNextPage {
-			break
+		page := ConnectionPage[*gql.ListUserItem]{Nodes: listUserResponse.Users.Nodes}
+		if listUserResponse.Users.PageInfo.HasNextPage != nil {
+			page.HasNext = *listUserResponse.Users.PageInfo.HasNextPage
 		}
-		endCursor = *listUserResponse.Users.PageInfo.EndCursor
+		if listUserResponse.Users.PageInfo.EndCursor != nil {
+			page.EndCursor = *listUserResponse.Users.PageInfo.EndCursor
+		}
+		return page, nil
 	}
 
-	return nil, nil
+	result, err := PaginateConnection(ctx, PagerConfig{}, fetchPage, listEmitter[*gql.ListUserItem](d))
+	return finishList(ctx, "linear_user.listUsers", result, err)
 }
 
 // HYDRATE FUNCTION

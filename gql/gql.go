@@ -10,6 +10,17 @@ type ListIssuesNodes = listIssueLabelsIssueLabelsIssueLabelConnectionNodesIssueL
 type GetIssuesNode = getIssueIdsIssueLabelIssuesIssueConnectionNodesIssue
 type GetIssueNode = getIssueLabelIssueLabelIssuesIssueConnectionNodesIssue
 
+// List item node aliases for the primary paginated connections, used by the
+// resilient pagination layer in package linear.
+type ListIssueItem = listIssuesIssuesIssueConnectionNodesIssue
+type ListAttachmentItem = listAttachmentsAttachmentsAttachmentConnectionNodesAttachment
+type ListCommentItem = listCommentsCommentsCommentConnectionNodesComment
+type ListIntegrationItem = listIntegrationsIntegrationsIntegrationConnectionNodesIntegration
+type ListProjectItem = listProjectsProjectsProjectConnectionNodesProject
+type ListTeamItem = listTeamsTeamsTeamConnectionNodesTeam
+type ListTeamMembershipItem = listTeamMembershipsTeamMembershipsTeamMembershipConnectionNodesTeamMembership
+type ListUserItem = listUsersUsersUserConnectionNodesUser
+
 func ListIssues(ctx context.Context, client graphql.Client, first int, after string, includeArchived bool, filter *IssueFilter) (*listIssuesResponse, error) {
 	return listIssues(ctx, client, first, after, includeArchived, filter)
 }

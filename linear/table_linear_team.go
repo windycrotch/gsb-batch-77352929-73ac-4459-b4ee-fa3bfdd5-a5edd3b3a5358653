@@ -17,7 +17,8 @@ func tableLinearTeam(ctx context.Context) *plugin.Table {
 		Name:        "linear_team",
 		Description: "Linear Team",
 		List: &plugin.ListConfig{
-			Hydrate: listTeams,
+			Hydrate:     listTeams,
+			RetryConfig: resilientListRetryConfig,
 			KeyColumns: []*plugin.KeyColumn{
 				{
 					Name:    "key",
@@ -310,8 +311,6 @@ func listTeams(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) 
 		return nil, err
 	}
 
-	var endCursor string
-
 	// set page size
 	pageSize := int(conn.pageSize)
 	if d.QueryContext.Limit != nil {
@@ -323,28 +322,28 @@ func listTeams(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) 
 	// set the requested filters
 	filters := setTeamFilters(d, ctx)
 
-	for {
-		listTeamResponse, err := gql.ListTeams(ctx, conn.client, pageSize, endCursor, true, &filters)
+	// Cursor and stop state are local to this query; the shared client only
+	// provides the retry-aware HTTP stack.
+	fetchPage := func(ctx context.Context, cursor string) (ConnectionPage[*gql.ListTeamItem], error) {
+		listTeamResponse, err := gql.ListTeams(ctx, conn.client, pageSize, cursor, true, &filters)
 		if err != nil {
-			plugin.Logger(ctx).Error("linear_team.listTeams", "api_error", err)
-			return nil, err
+			return ConnectionPage[*gql.ListTeamItem]{}, err
 		}
-
-		for _, node := range listTeamResponse.Teams.Nodes {
-			d.StreamListItem(ctx, node)
-
-			// Context can be cancelled due to manual cancellation or the limit has been hit
-			if d.RowsRemaining(ctx) == 0 {
-				return nil, nil
-			}
+		if listTeamResponse.Teams == nil || listTeamResponse.Teams.PageInfo == nil {
+			return ConnectionPage[*gql.ListTeamItem]{}, errMissingPageInfo("linear_team.listTeams")
 		}
-		if !*listTeamResponse.Teams.PageInfo.HasNextPage {
-			break
+		page := ConnectionPage[*gql.ListTeamItem]{Nodes: listTeamResponse.Teams.Nodes}
+		if listTeamResponse.Teams.PageInfo.HasNextPage != nil {
+			page.HasNext = *listTeamResponse.Teams.PageInfo.HasNextPage
 		}
-		endCursor = *listTeamResponse.Teams.PageInfo.EndCursor
+		if listTeamResponse.Teams.PageInfo.EndCursor != nil {
+			page.EndCursor = *listTeamResponse.Teams.PageInfo.EndCursor
+		}
+		return page, nil
 	}
 
-	return nil, nil
+	result, err := PaginateConnection(ctx, PagerConfig{}, fetchPage, listEmitter[*gql.ListTeamItem](d))
+	return finishList(ctx, "linear_team.listTeams", result, err)
 }
 
 // HYDRATE FUNCTION
