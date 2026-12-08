@@ -1,0 +1,163 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:steelmatter:proposed:observation:1",
+  "title": "observation signed payload (v1 atomic, v2 external destination)",
+  "type": "object",
+  "properties": {
+    "schema_version": {
+      "enum": [
+        "1",
+        "2"
+      ]
+    },
+    "crypto_profile": {
+      "const": "SM-JWS-ES256-1"
+    },
+    "observation_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    },
+    "observer_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    },
+    "operation_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    },
+    "tenant_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    },
+    "instruction_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    },
+    "execution_digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "expected_action_digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "observed_action_digest": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "target_order_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256
+    },
+    "status": {
+      "enum": [
+        "MATCH",
+        "MISMATCH",
+        "INSUFFICIENT_EVIDENCE"
+      ]
+    },
+    "observed_at": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^\\d{4}-\\d{2}-\\d{2}T\\d{2}:\\d{2}:\\d{2}Z$"
+    },
+    "expected_company_ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+    },
+    "observed_company_ref": {
+      "type": "string",
+      "maxLength": 128
+    },
+    "observed_state": {
+      "type": "string",
+      "maxLength": 64
+    },
+    "expected_permit_digest": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "observed_permit_digest": {
+      "type": "string",
+      "maxLength": 64
+    }
+  },
+  "required": [
+    "schema_version",
+    "crypto_profile",
+    "observation_id",
+    "observer_id",
+    "operation_id",
+    "tenant_id",
+    "instruction_id",
+    "execution_digest",
+    "expected_action_digest",
+    "observed_action_digest",
+    "target_order_id",
+    "status",
+    "observed_at"
+  ],
+  "additionalProperties": false,
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "schema_version": {
+            "const": "2"
+          }
+        }
+      },
+      "then": {
+        "required": [
+          "expected_company_ref",
+          "observed_company_ref",
+          "observed_state",
+          "expected_permit_digest",
+          "observed_permit_digest"
+        ],
+        "properties": {
+          "expected_company_ref": {},
+          "observed_company_ref": {},
+          "observed_state": {},
+          "expected_permit_digest": {},
+          "observed_permit_digest": {}
+        }
+      },
+      "else": {
+        "properties": {
+          "target_order_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 128,
+            "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$"
+          },
+          "expected_company_ref": false,
+          "observed_company_ref": false,
+          "observed_state": false,
+          "expected_permit_digest": false,
+          "observed_permit_digest": false
+        }
+      }
+    }
+  ]
+}
