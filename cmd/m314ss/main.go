@@ -34,7 +34,6 @@ import (
 	"flag"
 	"fmt"
 	"log"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -116,8 +115,10 @@ func main() {
 	switch {
 	case *serve != "":
 		logger := log.New(os.Stderr, "", log.LstdFlags)
-		logger.Printf("listening on %s", *serve)
-		if err := http.ListenAndServe(*serve, subtitles.Handler(sources, logger)); err != nil {
+		// serveBatch installs signal handling: SIGINT/SIGTERM stop admission,
+		// cancel and drain in-flight batches within 5s, and close the HTTP
+		// server. A nil return means a clean shutdown.
+		if err := serveBatch(context.Background(), *serve, sources, logger); err != nil {
 			logger.Fatal(err)
 		}
 		return

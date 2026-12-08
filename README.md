@@ -316,7 +316,125 @@ POST /subtitle
 GET  /health
 ```
 
+The `-serve` path handles SIGINT/SIGTERM gracefully: on a stop signal it stops
+admitting new requests (`503`), cancels every in-flight batch context so
+downloads and verification abort through their contexts, and drains the worker
+pools within a 5 second budget before the process exits. `GET /health` reports
+`"accepting": true|false` together with the active concurrency/coalesce/breaker
+configuration.
+
 The client can analyze the video locally and send only the resulting onset/window data to the server.
+
+### Batch verification (`POST /subtitle`)
+
+`POST /subtitle` is a concurrent, isolated, converging batch verifier. One
+request can fan out across several languages and many candidates; the first
+candidate that passes the audio gate wins the whole batch, and every other
+in-flight download is cancelled and released.
+
+Request fields (at least one language is required):
+
+| JSON field | Meaning |
+| --- | --- |
+| `lang` | Legacy single language, e.g. `"ar"`. |
+| `langs` (alias `languages`) | Languages to fan out across, in priority order. |
+| `onsets`, `windows` | Speech data from `Listen`; with no onsets the first downloaded candidate is accepted unverified. |
+| `max_candidates` (alias `candidate_limit`) | Total candidates dispatched after dedup and caps. |
+| `max_per_source` (aliases `per_source_limit`, `max_candidates_per_source`) | Candidates taken from one source per language query. |
+| `max_per_lang` | Candidates dispatched for one requested language. |
+| `max_tries` | Legacy per-source cap; used as `max_per_source` when that is unset. |
+| `concurrency` (aliases `workers`, `parallelism`) | Per-request worker cap; server default 4, clamped to 64. |
+| `tmdb_id`, `imdb_id`, `title`, `year`, `season`, `episode` | Query identity passed to every source. |
+| `translate`, `tone` | Opt-in translation fallback (needs a SubDL Pro key). |
+
+Guarantees:
+
+* **One download per candidate per request.** Candidates are keyed by source
+  plus the source's candidate id (or source plus release name when there is no
+  id), so a duplicate entry or the same candidate returned for two languages is
+  downloaded once.
+* **2 second cross-request coalescing.** Byte-canonical identical requests
+  inside the window share one batch: concurrent duplicates join the in-flight
+  run instead of hitting the sources again, and a request that arrives after
+  completion replays the retained result. Joiners/replays get
+  `"coalesced": true`; exactly one concurrent caller is the leader. The window
+  is `DefaultCoalesceWindow` (2s) and is configurable via
+  `subtitles.Config{CoalesceWindow: ...}`; a negative value disables it.
+* **Limited concurrency and early convergence.** Workers run under the
+  request/server cap (default 4). A verified winner cancels the batch context;
+  in-flight fetches abort and queued tasks are skipped, and the pool is drained
+  before the response is written.
+* **Source failure isolation and breaker.** A failed `Find`, download or
+  verification is recorded in `batch.errors` and the per-source counters; it
+  never turns the whole batch into a `502` while another source can produce a
+  winner. One source with **3 consecutive failures** is tripped for the rest
+  of that request — its remaining candidates are skipped and counted in
+  `skipped_breaker`/`skipped_candidates`; a success resets the streak
+  (`Config.FailureLimit`, default 3).
+
+A success response keeps the original flat fields (`srt`, `source`, `release`,
+`offset`, `scale`, `sigma`, `hit_rate`, `baseline`, `verified`, `lang`, ...)
+for compatibility and adds an envelope with the winner in `results` and full
+diagnostics in `batch`:
+
+```json
+{
+  "ok": true, "status": "matched", "coalesced": false,
+  "source": "fake-source", "release": "Movie.S01E01.19.real.srt", "lang": "en",
+  "sigma": 9.4,
+  "results": [ { "source": "fake-source", "release": "Movie.S01E01.19.real.srt", "lang": "en" } ],
+  "batch": {
+    "languages": ["en"], "concurrency": 4,
+    "candidates_discovered": 20, "candidates_planned": 20,
+    "downloads": 20, "downloads_ok": 20, "verified": 20,
+    "rejected": 19, "matched": 1, "cancelled": 0, "skipped_breaker": 0,
+    "elapsed_ms": 187,
+    "sources": [
+      { "name": "fake-source", "find_calls": 1, "candidates": 20,
+        "downloads": 20, "download_errors": 0, "consecutive_failures": 0,
+        "tripped": false, "skipped_candidates": 0 }
+    ],
+    "errors": []
+  }
+}
+```
+
+HTTP status mapping: `200` matched; `400` missing language or malformed JSON;
+`404` every candidate was unavailable or rejected (`no_match`); `503` the
+service is shutting down or the batch was cancelled by shutdown. Per-source
+failures are reported inside the `200`/`404` body rather than as a batch-level
+`502`.
+
+### Local acceptance harness (fake sources and fake speech)
+
+The acceptance criteria are verified without real subtitle sites, network or
+video files. The `fakesub` package provides a scripted in-process
+`subapi.Source` with instrumented peak concurrency, per-candidate download
+counts, in-flight gauges and context-aware delays/failures, plus deterministic
+grid speech whose matching SRT the real audio matcher accepts. The
+`acceptance` package drives the real HTTP handler and `Service` lifecycle:
+
+```bash
+# Concurrency cap (peak in-flight == 4), P95 <= 800ms for 20 candidates at
+# concurrency 4, early-hit cancellation/release, in-request dedup, 2s
+# coalescing (in-flight sharing + replay + TTL clock), the 3-failure source
+# breaker with parallel isolation, multi-language fan-out and the <=64MiB
+# resident-memory growth budget. Repeat to observe stability:
+go test -run TestBatchConcurrency -count=5 ./...
+
+# Graceful shutdown: four 3s downloads in flight -> Shutdown cancels them, the
+# POST converges to 503 within 5s, no download remains in flight, and new
+# POSTs are refused with 503:
+go test -run TestGracefulShutdown -count=5 ./...
+
+# Latency/allocation benchmark for the 20-candidate / concurrency-4 scenario:
+go test -bench BenchmarkBatch -benchmem -count=3 ./...
+```
+
+`cmd/m314ss` also contains `TestServeBatchDrainsInFlightOnStop`, which drives
+the real `-serve` wiring (`serveBatch` -> `subtitles.NewService` ->
+`http.Server` -> ordered `Service.Shutdown`/`http.Server.Shutdown`) over a
+real TCP listener.
 
 This means the machine holding the video still performs the audio analysis, while the server can handle subtitle providers and keep their credentials centralized.
 

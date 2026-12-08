@@ -1,9 +1,7 @@
 package subtitles
 
 import (
-	"cmp"
 	"encoding/json"
-	"errors"
 	"log"
 	"net/http"
 	"strings"
@@ -21,6 +19,11 @@ import (
 // Sending those few hundred floats instead of the video is what lets this
 // service hold the API keys while the caller, who has the file, still decides
 // what counts as a match.
+//
+// The endpoint is a batch verifier: Langs (or the legacy Lang) lists the
+// languages to fan out across, and the Max* fields bound how many candidates
+// are dispatched. The first candidate that passes the audio gate wins the
+// whole batch; everything else is cancelled.
 type Request struct {
 	TMDBID  int    `json:"tmdb_id,omitempty"`
 	IMDBID  string `json:"imdb_id,omitempty"`
@@ -30,10 +33,32 @@ type Request struct {
 	Episode int    `json:"episode,omitempty"`
 	Lang    string `json:"lang"`
 
+	// Langs is the batch language list. When non-empty it is used instead of
+	// Lang. "languages" is accepted as an alias by UnmarshalJSON.
+	Langs []string `json:"langs,omitempty"`
+
 	Onsets  []float64    `json:"onsets,omitempty"`
 	Windows [][2]float64 `json:"windows,omitempty"`
 
+	// MaxTries is the legacy per-source candidate cap. It still bounds how
+	// many candidates one source contributes per language query.
 	MaxTries int `json:"max_tries,omitempty"`
+
+	// MaxCandidates caps the total number of candidates dispatched for the
+	// batch after cross-language/source dedup. 0 means no global cap.
+	MaxCandidates int `json:"max_candidates,omitempty"`
+
+	// MaxPerSource caps candidates taken from one source per language query.
+	// 0 falls back to MaxTries; a batch-style request with no cap set takes
+	// every candidate the source returns.
+	MaxPerSource int `json:"max_per_source,omitempty"`
+
+	// MaxPerLang caps candidates dispatched for any one requested language.
+	MaxPerLang int `json:"max_per_lang,omitempty"`
+
+	// Concurrency is the maximum number of candidate downloads/verifications
+	// running at once for this request. 0 uses the service default (4).
+	Concurrency int `json:"concurrency,omitempty"`
 
 	// Enable the translation fallback. Off by default since it costs a
 	// subdl pro credit.
@@ -43,7 +68,77 @@ type Request struct {
 	Tone string `json:"tone,omitempty"`
 }
 
+// UnmarshalJSON accepts the primary field names plus a set of descriptive
+// aliases used by local acceptance harnesses and callers that prefer the
+// batch vocabulary.
+func (r *Request) UnmarshalJSON(data []byte) error {
+	type plain Request // avoid recursing into this UnmarshalJSON
+	var p plain
+	if err := json.Unmarshal(data, &p); err != nil {
+		return err
+	}
+	var alias struct {
+		Languages                []string `json:"languages"`
+		CandidateLimit           int      `json:"candidate_limit"`
+		MaxCandidatesTotal       int      `json:"max_candidates_total"`
+		PerSourceLimit           int      `json:"per_source_limit"`
+		MaxCandidatesPerSource   int      `json:"max_candidates_per_source"`
+		MaxCandidatesPerLanguage int      `json:"max_candidates_per_language"`
+		CandidatesPerLanguage    int      `json:"candidates_per_language"`
+		Workers                  int      `json:"workers"`
+		Parallelism              int      `json:"parallelism"`
+		MaxConcurrency           int      `json:"max_concurrency"`
+	}
+	if err := json.Unmarshal(data, &alias); err != nil {
+		return err
+	}
+	*r = Request(p)
+	if len(r.Langs) == 0 && len(alias.Languages) > 0 {
+		r.Langs = alias.Languages
+	}
+	if r.MaxCandidates == 0 {
+		switch {
+		case alias.CandidateLimit > 0:
+			r.MaxCandidates = alias.CandidateLimit
+		case alias.MaxCandidatesTotal > 0:
+			r.MaxCandidates = alias.MaxCandidatesTotal
+		}
+	}
+	if r.MaxPerSource == 0 {
+		switch {
+		case alias.PerSourceLimit > 0:
+			r.MaxPerSource = alias.PerSourceLimit
+		case alias.MaxCandidatesPerSource > 0:
+			r.MaxPerSource = alias.MaxCandidatesPerSource
+		}
+	}
+	if r.MaxPerLang == 0 {
+		switch {
+		case alias.MaxCandidatesPerLanguage > 0:
+			r.MaxPerLang = alias.MaxCandidatesPerLanguage
+		case alias.CandidatesPerLanguage > 0:
+			r.MaxPerLang = alias.CandidatesPerLanguage
+		}
+	}
+	if r.Concurrency == 0 {
+		switch {
+		case alias.Workers > 0:
+			r.Concurrency = alias.Workers
+		case alias.Parallelism > 0:
+			r.Concurrency = alias.Parallelism
+		case alias.MaxConcurrency > 0:
+			r.Concurrency = alias.MaxConcurrency
+		}
+	}
+	return nil
+}
+
 // Response is the body of a successful POST /subtitle.
+//
+// The winner's fields are promoted to the top level for compatibility with
+// the original single-candidate API; Results carries the same winner as a
+// one-element batch list and Batch carries the concurrency/dedup/isolation
+// diagnostics.
 type Response struct {
 	SRT      string  `json:"srt"` // already shifted
 	Source   string  `json:"source"`
@@ -58,87 +153,23 @@ type Response struct {
 	Lang       string `json:"lang"`
 	Translated bool   `json:"translated,omitempty"`
 	FromLang   string `json:"from_lang,omitempty"`
+
+	// Batch envelope additions.
+	OK        bool        `json:"ok,omitempty"`
+	Status    string      `json:"status,omitempty"`
+	Coalesced bool        `json:"coalesced,omitempty"`
+	Results   []Response  `json:"results,omitempty"`
+	Batch     *BatchStats `json:"batch,omitempty"`
 }
 
-// Handler serves POST /subtitle over the given sources.
+// Handler serves POST /subtitle over the given sources with default batch
+// settings (concurrency 4, 2s duplicate coalescing, source skip after 3
+// consecutive failures). Services that need lifecycle control or custom
+// budgets use NewService instead.
 //
 // No auth here. Put it behind whatever already authenticates your callers.
 func Handler(sources []subapi.Source, logger *log.Logger) http.Handler {
-	mux := http.NewServeMux()
-
-	// AI routes are subdl's, so they only exist if one is configured.
-	var pro *subapi.SubDL
-	for _, s := range sources {
-		if sd, ok := s.(*subapi.SubDL); ok {
-			pro = sd
-			break
-		}
-	}
-
-	mux.HandleFunc("POST /subtitle", func(w http.ResponseWriter, r *http.Request) {
-		var req Request
-		if !decode(w, r, &req) {
-			return
-		}
-		if req.Lang == "" {
-			httpError(w, http.StatusBadRequest, "lang is required")
-			return
-		}
-
-		c := Client{Sources: sources, MaxTriesPerSource: req.MaxTries}
-		if len(req.Onsets) > 0 {
-			c.Speech = &Speech{Onsets: req.Onsets, Windows: req.Windows}
-		}
-		if req.Translate && pro != nil {
-			c.TranslateWith = pro
-			c.Tone = req.Tone
-		}
-		if logger != nil {
-			c.Log = func(s string) { logger.Println(s) }
-		}
-
-		res, err := c.Fetch(r.Context(), subapi.Query{
-			TMDBID: req.TMDBID, IMDBID: req.IMDBID, Title: req.Title, Year: req.Year,
-			Season: req.Season, Episode: req.Episode, Lang: req.Lang,
-		})
-		if err != nil {
-			if errors.Is(err, ErrNoMatch) {
-				httpError(w, http.StatusNotFound, err.Error())
-				return
-			}
-			httpError(w, http.StatusBadGateway, err.Error())
-			return
-		}
-
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(Response{
-			SRT: toUTF8(res.Data, cmp.Or(res.Lang, req.Lang)), Source: res.Source, Release: res.Release,
-			Offset:   res.Sync.Offset,
-			Scale:    cmp.Or(res.Sync.Scale, 1),
-			HitRate:  res.Sync.HitRate,
-			Baseline: res.Sync.Baseline,
-			Sigma:    res.Sync.Sigma(),
-			Verified: c.Speech != nil,
-
-			Lang:       cmp.Or(res.Lang, req.Lang),
-			Translated: res.Translated,
-			FromLang:   res.FromLang,
-		})
-	})
-
-	if pro != nil {
-		mountAI(mux, pro)
-	}
-
-	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		names := make([]string, len(sources))
-		for i, s := range sources {
-			names[i] = s.Name()
-		}
-		json.NewEncoder(w).Encode(map[string]any{"ok": true, "sources": names, "ai": pro != nil})
-	})
-
-	return mux
+	return NewService(sources, Config{Logger: logger}).Handler()
 }
 
 // TranslateRequest is the body of POST /ai/translations.
