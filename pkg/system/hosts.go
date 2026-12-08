@@ -29,6 +29,14 @@ func NewHostsSection(name string) (*HostsSection, error) {
 		path = val
 	}
 
+	return NewHostsSectionWithPath(name, path)
+}
+
+// NewHostsSectionWithPath creates a section backed by an explicit hosts file.
+// It lets tests and the local acceptance harness point the section at a
+// temporary file instead of the system hosts file (and without mutating the
+// process environment, which t.Setenv forbids alongside parallel tests).
+func NewHostsSectionWithPath(name, path string) (*HostsSection, error) {
 	return &HostsSection{
 		name: name,
 		path: path,
