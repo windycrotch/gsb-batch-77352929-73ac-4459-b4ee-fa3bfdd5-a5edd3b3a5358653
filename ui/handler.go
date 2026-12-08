@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"html/template"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -376,6 +377,12 @@ var (
 )
 
 // SSEEvents streams HTML section fragments as SSE events.
+//
+// Like the JSON /events stream it assigns bus sequence numbers and writes
+// them as SSE `id:` fields; a reconnecting EventSource echoes the last id via
+// Last-Event-ID and the handler replays missed mapped events through the same
+// debounce/coalesce path, so sections re-render with the latest state after a
+// disconnect instead of waiting for the next change.
 func (h *Handler) SSEEvents(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
@@ -391,15 +398,17 @@ func (h *Handler) SSEEvents(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
-	ch := h.broadcaster.Subscribe()
+	cursor := resumeCursor(r)
+	ch := h.broadcaster.SubscribeAfter(nil, cursor)
 	defer h.broadcaster.Unsubscribe(ch)
 
-	// Debounce: collect dirty sections, flush on tick
+	// Debounce: collect dirty sections, flush on tick. The value is the max
+	// bus sequence seen for the section, used as the SSE event id.
 	const debounceInterval = 200 * time.Millisecond
 	ticker := time.NewTicker(debounceInterval)
 	defer ticker.Stop()
 
-	dirty := make(map[*sseSection]bool)
+	dirty := make(map[*sseSection]uint64)
 
 	for {
 		select {
@@ -413,11 +422,13 @@ func (h *Handler) SSEEvents(w http.ResponseWriter, r *http.Request) {
 				continue // bus-only event (e.g. internal unit), not for the UI
 			}
 			if sec, found := eventToSection[e.Type]; found {
-				dirty[sec] = true
+				if e.Seq > dirty[sec] {
+					dirty[sec] = e.Seq
+				}
 			}
 		case <-ticker.C:
-			for sec := range dirty {
-				if err := h.sendSection(w, flusher, sec); err != nil {
+			for sec, seq := range dirty {
+				if err := h.sendSection(w, flusher, sec, seq); err != nil {
 					return
 				}
 			}
@@ -426,7 +437,28 @@ func (h *Handler) SSEEvents(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Handler) sendSection(w http.ResponseWriter, flusher http.Flusher, sec *sseSection) error {
+// resumeCursor extracts the Last-Event-ID header or ?since= query cursor.
+func resumeCursor(r *http.Request) uint64 {
+	raw := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if raw == "" {
+		if v := strings.TrimSpace(r.URL.Query().Get("since")); v != "" {
+			raw = v
+		}
+	}
+	if raw == "" {
+		return 0
+	}
+	if i := strings.IndexAny(raw, ",; "); i >= 0 {
+		raw = raw[:i]
+	}
+	n, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
+func (h *Handler) sendSection(w http.ResponseWriter, flusher http.Flusher, sec *sseSection, seq uint64) error {
 	tmplName, data, err := sec.fetchFn(h)
 	if err != nil {
 		logger.Warn("[ui/sse] failed to fetch data for %s: %v", sec.name, err)
@@ -439,6 +471,12 @@ func (h *Handler) sendSection(w http.ResponseWriter, flusher http.Flusher, sec *
 		return nil
 	}
 
+	// SSE id is the resume cursor; only write it for sequenced bus events.
+	if seq > 0 {
+		if _, err := fmt.Fprintf(w, "id: %d\n", seq); err != nil {
+			return err
+		}
+	}
 	// SSE data lines cannot contain bare newlines — send each line as a separate data: field
 	if _, err := fmt.Fprintf(w, "event: %s\n", sec.name); err != nil {
 		return err

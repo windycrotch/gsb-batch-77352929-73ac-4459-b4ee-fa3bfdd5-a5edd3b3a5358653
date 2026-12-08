@@ -46,6 +46,21 @@ type SystemdBackend struct {
 	// permanent cache (no expiration)
 	cache *cache.Cache[[]Service]
 
+	// stateMu serializes copy-on-write cache replacements so concurrent
+	// readers (GET /services) and writers (listener refreshes, operations)
+	// never race on the service slice backing array.
+	stateMu       sync.RWMutex
+	stateVersions map[string]uint64 // monotonic apply version per scope/unit
+
+	// ops serializes mutating operations per (scope, unit). Lazily created
+	// so zero-value backends used in tests keep working.
+	ops     *opQueue
+	opsInit sync.Once
+
+	// closeOnce makes Close idempotent (the process shutdown path may reach
+	// it from both the signal handler and the server-error branch).
+	closeOnce sync.Once
+
 	// listener for systemd changes
 	listener *Listener
 
@@ -56,6 +71,7 @@ type Service struct {
 	Name        string          `json:"name"`
 	Scope       UnitScope       `json:"scope"`
 	ActiveState string          `json:"active_state,omitempty"`
+	SubState    string          `json:"sub_state,omitempty"`
 	Running     bool            `json:"running"`
 	Enabled     bool            `json:"enabled"`
 	Exists      bool            `json:"exists"`
@@ -66,6 +82,23 @@ type Service struct {
 }
 
 type unitActionFunc func(ctx context.Context, conn *dbus.Conn, name string) error
+
+// UnitNotFoundError means a mutating action targeted a unit systemd does not
+// know (or the D-Bus call reported it missing). The state store is left
+// untouched and the API maps it to 404 with the reason in the body.
+type UnitNotFoundError struct {
+	Unit string
+	Err  error
+}
+
+func (e *UnitNotFoundError) Error() string {
+	if e.Err != nil {
+		return "unit not found: " + e.Unit + ": " + e.Err.Error()
+	}
+	return "unit not found: " + e.Unit
+}
+
+func (e *UnitNotFoundError) Unwrap() error { return e.Err }
 
 type PermissionSystemError struct {
 	Unit string

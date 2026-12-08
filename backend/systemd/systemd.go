@@ -2,9 +2,12 @@ package systemd
 
 import (
 	"context"
+	"errors"
+	"strings"
 	"time"
 
 	"github.com/coreos/go-systemd/v22/dbus"
+	godbus "github.com/godbus/dbus/v5"
 
 	"github.com/b0bbywan/go-odio-api/cache"
 	"github.com/b0bbywan/go-odio-api/config"
@@ -39,14 +42,26 @@ func New(ctx context.Context, config *config.SystemdConfig) (*SystemdBackend, er
 		}
 	}
 
+	b := NewConfigured(config)
+	b.ctx = ctx
+	b.sysConn = sysC
+	b.userConn = userC
+	return b, nil
+}
+
+// NewConfigured builds a SystemdBackend from config and its in-memory state
+// machinery without opening D-Bus connections. It is intended for tests and
+// wiring layers; mutating actions need sysConn/userConn populated (the real
+// New constructor does so).
+func NewConfigured(cfg *config.SystemdConfig) *SystemdBackend {
 	return &SystemdBackend{
-		sysConn:  sysC,
-		userConn: userC,
-		ctx:      ctx,
-		config:   config,
-		cache:    cache.New[[]Service](0), // TTL=0 = no expiration
-		events:   make(chan events.Event, 32),
-	}, nil
+		ctx:           context.Background(),
+		config:        cfg,
+		cache:         cache.New[[]Service](0), // TTL=0 = no expiration
+		stateVersions: make(map[string]uint64),
+		ops:           newOpQueue(),
+		events:        make(chan events.Event, 256),
+	}
 }
 
 // AddInternalUserUnits registers extra user units as internal: triggerable and
@@ -88,21 +103,30 @@ func (s *SystemdBackend) Start() error {
 	return nil
 }
 
-// Close cleanly closes the connections and stops the listener
+// Close cleanly closes the connections and stops the listener and operation
+// queues. It is safe to call multiple times during process shutdown.
 func (s *SystemdBackend) Close() {
-	if s.listener != nil {
-		s.listener.Stop()
-		s.listener = nil
-	}
-	if s.sysConn != nil {
-		s.sysConn.Close()
-		s.sysConn = nil
-	}
-	if s.userConn != nil {
-		s.userConn.Close()
-		s.userConn = nil
-	}
-	close(s.events)
+	s.closeOnce.Do(func() {
+		if s.listener != nil {
+			s.listener.Stop()
+			s.listener = nil
+		}
+		// Stop accepting and drain per-unit operation workers so no queue
+		// goroutine is left behind. The application context is already cancelled
+		// by the caller, so in-flight D-Bus job waits unblock promptly.
+		if s.ops != nil {
+			s.ops.close()
+		}
+		if s.sysConn != nil {
+			s.sysConn.Close()
+			s.sysConn = nil
+		}
+		if s.userConn != nil {
+			s.userConn.Close()
+			s.userConn = nil
+		}
+		close(s.events)
+	})
 }
 
 func (s *SystemdBackend) notify(e events.Event) {
@@ -135,6 +159,17 @@ func (b *SystemdBackend) canExecute(name string, scope UnitScope) error {
 	return nil
 }
 
+// operationQueue returns the per-unit serializer, lazily creating it for
+// hand-built backends (tests) that were not produced by New.
+func (s *SystemdBackend) operationQueue() *opQueue {
+	s.opsInit.Do(func() {
+		if s.ops == nil {
+			s.ops = newOpQueue()
+		}
+	})
+	return s.ops
+}
+
 // Execute runs a mutating action on a systemd unit.
 //
 // SECURITY: All mutating actions are intentionally executed using the *user*
@@ -142,6 +177,13 @@ func (b *SystemdBackend) canExecute(name string, scope UnitScope) error {
 // in this backend and can not be used as is for start/stop/enable operations.
 // This provides a structural safety guarantee, even in case of permission
 // check regressions or future refactors.
+//
+// CONCURRENCY: Actions for the same (scope, unit) are serialized through a
+// FIFO per-unit queue, so concurrent start/stop requests execute in acceptance
+// order and the last accepted operation's effect is the final state. A
+// successful action is immediately reconciled into the state cache and event
+// stream inside that same ordered critical section; a failed action returns
+// its error without touching the previous state.
 func (s *SystemdBackend) Execute(
 	ctx context.Context,
 	name string,
@@ -152,11 +194,75 @@ func (s *SystemdBackend) Execute(
 		return err
 	}
 
-	if err := action(ctx, s.userConn, name); err != nil {
-		return err
+	key := opKey{scope: scope, name: name}
+	run := func(opCtx context.Context) error {
+		err := action(opCtx, s.userConn, name)
+		if err != nil {
+			// Classify missing-unit failures so the HTTP layer can answer 404
+			// while still surfacing the underlying reason.
+			return classifyActionError(name, err)
+		}
+		// Success: refresh the authoritative state and publish it while the
+		// per-unit ordering is still held. This makes the result of the last
+		// accepted operation visible immediately instead of depending solely
+		// on D-Bus signal timing. Best-effort; the signal listener reconciles
+		// any remaining detail.
+		s.reconcileAfterOperation(opCtx, name, scope)
+		return nil
 	}
 
-	return nil
+	return s.operationQueue().submit(ctx, key, run)
+}
+
+// reconcileAfterOperation refreshes one unit from systemd after a successful
+// mutating action and emits the updated service event. It is a no-op for
+// hand-built test backends without a D-Bus connection or when the context is
+// already cancelled (shutdown).
+func (s *SystemdBackend) reconcileAfterOperation(ctx context.Context, name string, scope UnitScope) {
+	if s.userConn == nil || ctx.Err() != nil {
+		return
+	}
+	refreshCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+
+	svc, err := s.RefreshService(refreshCtx, name, scope)
+	if err != nil || svc == nil {
+		logger.Debug("[systemd] post-action refresh failed for %s/%s: %v", scope, name, err)
+		return
+	}
+	s.notifyService(*svc)
+}
+
+// classifyActionError wraps D-Bus "unit not found" failures in a typed
+// UnitNotFoundError; all other errors pass through unchanged.
+func classifyActionError(name string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if IsUnitNotFoundError(err) {
+		return &UnitNotFoundError{Unit: name, Err: err}
+	}
+	return err
+}
+
+// IsUnitNotFoundError reports whether err is a systemd/D-Bus missing-unit
+// failure (NoSuchUnit error name or the canonical "not found" message).
+func IsUnitNotFoundError(err error) bool {
+	if err == nil {
+		return false
+	}
+	var notFound *UnitNotFoundError
+	if errors.As(err, &notFound) {
+		return true
+	}
+	var dbusErr *godbus.Error
+	if errors.As(err, &dbusErr) && strings.Contains(strings.ToLower(dbusErr.Name), "nosuchunit") {
+		return true
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "nosuchunit") ||
+		strings.Contains(msg, "no such unit") ||
+		(strings.Contains(msg, "unit ") && strings.Contains(msg, "not found"))
 }
 
 func (s *SystemdBackend) ListServices() ([]Service, error) {
@@ -207,45 +313,82 @@ func (s *SystemdBackend) PublicServices() ([]Service, error) {
 	return public, nil
 }
 
-// GetService retrieves a specific service from the cache
+// GetService retrieves a specific service from the cache. The returned pointer
+// is an independent copy, so callers cannot mutate the cached slice.
 func (s *SystemdBackend) GetService(name string, scope UnitScope) (*Service, bool) {
 	services, ok := s.cache.Get(cacheKey)
 	if !ok {
 		return nil, false
 	}
 
-	for _, svc := range services {
-		if svc.Name == name && svc.Scope == scope {
+	for i := range services {
+		if services[i].Name == name && services[i].Scope == scope {
+			svc := services[i]
 			return &svc, true
 		}
 	}
 	return nil, false
 }
 
-// UpdateService updates a specific service in the cache
-func (s *SystemdBackend) UpdateService(updated Service) error {
-	services, ok := s.cache.Get(cacheKey)
-	if !ok {
-		// If no cache, reload everything
-		_, err := s.ListServices()
-		return err
+// ApplyService stores svc through the serialized copy-on-write path and bumps
+// the per-unit monotonic state version. All cache writes (listener refreshes,
+// operation reconciliation, tests) go through here or UpdateService so
+// concurrent list reads never see a mutated slice.
+func (s *SystemdBackend) ApplyService(svc Service) uint64 {
+	if s.cache == nil {
+		s.cache = cache.New[[]Service](0)
 	}
 
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+
+	if s.stateVersions == nil {
+		s.stateVersions = make(map[string]uint64)
+	}
+	key := stateKey(svc.Name, svc.Scope)
+	version := s.stateVersions[key] + 1
+	s.stateVersions[key] = version
+
+	services, _ := s.cache.Get(cacheKey)
+	next := make([]Service, len(services))
+	copy(next, services)
+
 	found := false
-	for i, svc := range services {
-		if svc.Name == updated.Name && svc.Scope == updated.Scope {
-			services[i] = updated
+	for i := range next {
+		if next[i].Name == svc.Name && next[i].Scope == svc.Scope {
+			next[i] = svc
 			found = true
 			break
 		}
 	}
-
 	if !found {
-		// Service not in cache, add it
-		services = append(services, updated)
+		next = append(next, svc)
 	}
+	s.cache.Set(cacheKey, next)
+	return version
+}
 
-	s.cache.Set(cacheKey, services)
+// ServiceVersion returns the last applied state version for a unit (0 if never
+// updated).
+func (s *SystemdBackend) ServiceVersion(name string, scope UnitScope) uint64 {
+	s.stateMu.RLock()
+	defer s.stateMu.RUnlock()
+	return s.stateVersions[stateKey(name, scope)]
+}
+
+// UpdateService updates a specific service in the cache. It is copy-on-write
+// and safe for concurrent use.
+func (s *SystemdBackend) UpdateService(updated Service) error {
+	if s.cache == nil {
+		s.cache = cache.New[[]Service](0)
+	}
+	if _, ok := s.cache.Get(cacheKey); !ok {
+		// If no cache, load everything first (Start() normally does this).
+		if _, err := s.ListServices(); err != nil {
+			return err
+		}
+	}
+	s.ApplyService(updated)
 	return nil
 }
 
@@ -327,6 +470,7 @@ func (s *SystemdBackend) listServices(
 				Name:        unit.Name,
 				Scope:       scope,
 				ActiveState: unit.ActiveState,
+				SubState:    unit.SubState,
 				Running:     unit.SubState == "running",
 				Exists:      loaded,
 				URL:         byName[unit.Name].URL,

@@ -15,8 +15,38 @@ import (
 	"github.com/b0bbywan/go-odio-api/logger"
 )
 
+// sseConfig holds optional behavior for the /events stream.
+type sseConfig struct {
+	// snapshot, when set, provides the current full state emitted once to
+	// brand-new connections (no resume cursor). It lets a client that connects
+	// without a Last-Event-ID reconcile state it never observed.
+	snapshot func() []events.Event
+}
+
+// SSEOption customises sseHandler.
+type SSEOption func(*sseConfig)
+
+// WithSnapshot registers a full-state snapshot provider for new connections.
+func WithSnapshot(snapshot func() []events.Event) SSEOption {
+	return func(c *sseConfig) {
+		c.snapshot = snapshot
+	}
+}
+
 // sseHandler returns an http.HandlerFunc that streams SSE events to clients.
-func sseHandler(b *backend.Broadcaster) http.HandlerFunc {
+//
+// Resume protocol: every bus event is written with an SSE `id:` equal to its
+// monotonic sequence. A reconnecting client (the browser EventSource sends
+// Last-Event-ID automatically; API clients may also use ?since=<seq> or
+// ?lastEventId=<seq>) receives exactly the retained events after that cursor
+// before live events, with no gap and no duplicate. A connection without a
+// cursor may receive an initial state snapshot when one is configured.
+func sseHandler(b *backend.Broadcaster, opts ...SSEOption) http.HandlerFunc {
+	cfg := &sseConfig{}
+	for _, opt := range opts {
+		opt(cfg)
+	}
+
 	return func(w http.ResponseWriter, r *http.Request) {
 		filter, err := parseFilter(r)
 		if err != nil {
@@ -30,6 +60,8 @@ func sseHandler(b *backend.Broadcaster) http.HandlerFunc {
 			return
 		}
 
+		cursor := parseResumeCursor(r)
+
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Connection", "keep-alive")
@@ -41,12 +73,33 @@ func sseHandler(b *backend.Broadcaster) http.HandlerFunc {
 			return
 		}
 
+		// Subscribe before writing anything so an event published between the
+		// hello write and subscription cannot be lost. SubscribeAfter with a
+		// cursor also queues the missed history atomically with registration.
+		ch := b.SubscribeAfter(filter, cursor)
+		defer b.Unsubscribe(ch)
+
 		if err := sendServerInfoToFlusher(flusher, w, "connected"); err != nil {
 			return
 		}
 
-		ch := b.SubscribeFunc(filter)
-		defer b.Unsubscribe(ch)
+		// Fresh connection (no cursor): reconcile the current full state once.
+		// Cursor connections get exact sequence replay instead; sending a
+		// snapshot there could duplicate the same state the replay delivers.
+		if cursor == 0 && cfg.snapshot != nil {
+			for _, e := range cfg.snapshot() {
+				if e.Internal {
+					continue // bus-only event, not for external clients
+				}
+				if filter != nil && !filter(e) {
+					continue
+				}
+				if err := sendToFlusher(flusher, w, e); err != nil {
+					return
+				}
+			}
+		}
+
 		keepAlive := time.NewTimer(keepAliveDuration)
 		defer keepAlive.Stop()
 
@@ -79,6 +132,35 @@ func sseHandler(b *backend.Broadcaster) http.HandlerFunc {
 	}
 }
 
+// parseResumeCursor extracts the last seen event sequence from the standard
+// Last-Event-ID request header or the since / lastEventId / last_event_id query
+// parameters. A missing or malformed cursor yields 0 (live-only connect).
+func parseResumeCursor(r *http.Request) uint64 {
+	raw := strings.TrimSpace(r.Header.Get("Last-Event-ID"))
+	if raw == "" {
+		q := r.URL.Query()
+		for _, key := range []string{"since", "lastEventId", "last_event_id", "last-event-id"} {
+			if v := strings.TrimSpace(q.Get(key)); v != "" {
+				raw = v
+				break
+			}
+		}
+	}
+	if raw == "" {
+		return 0
+	}
+	// Some clients append a timestamp or comma list; take the first
+	// parseable integer prefix.
+	if i := strings.IndexAny(raw, ",; "); i >= 0 {
+		raw = raw[:i]
+	}
+	n, err := strconv.ParseUint(raw, 10, 64)
+	if err != nil {
+		return 0
+	}
+	return n
+}
+
 func sendServerInfoToFlusher(flusher http.Flusher, w http.ResponseWriter, message string) error {
 	return sendToFlusher(
 		flusher,
@@ -92,6 +174,15 @@ func sendToFlusher(flusher http.Flusher, w http.ResponseWriter, e events.Event) 
 	if err != nil {
 		logger.Warn("[sse] failed to marshal event data: %v", err)
 		return err
+	}
+	// The id line is the resume cursor the client echoes as Last-Event-ID.
+	// Synthetic events (server.info, snapshots) carry Seq=0 and get no id,
+	// so keepalives and snapshots never advance the cursor.
+	if e.Seq > 0 {
+		if _, err = fmt.Fprintf(w, "id: %d\n", e.Seq); err != nil {
+			logger.Error("[sse] failed to write event id: %v", err)
+			return err
+		}
 	}
 	if _, err = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", e.Type, data); err != nil {
 		logger.Error("[sse] failed to write to flusher: %v", err)

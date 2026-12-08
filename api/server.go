@@ -11,6 +11,7 @@ import (
 
 	"github.com/b0bbywan/go-odio-api/backend"
 	"github.com/b0bbywan/go-odio-api/config"
+	"github.com/b0bbywan/go-odio-api/events"
 	"github.com/b0bbywan/go-odio-api/logger"
 )
 
@@ -20,6 +21,9 @@ type Server struct {
 	ui          bool
 	sse         bool
 	broadcaster *backend.Broadcaster
+	// snapshotEvents returns the current full state for new SSE connections
+	// without a resume cursor (currently the whitelisted systemd services).
+	snapshotEvents func() []events.Event
 }
 
 func NewServer(cfg *config.ApiConfig, b *backend.Backend) *Server {
@@ -31,13 +35,36 @@ func NewServer(cfg *config.ApiConfig, b *backend.Backend) *Server {
 	if b != nil {
 		broadcaster = b.Broadcaster()
 	}
+	if broadcaster == nil && cfg.SSE != nil && cfg.SSE.Enabled {
+		// Tests and partially wired backends may construct a Server without
+		// backend.New; give SSE a working (empty) bus instead of panicking.
+		broadcaster = backend.NewBroadcaster(context.Background(), make(chan events.Event))
+	}
+
+	var snapshotEvents func() []events.Event
+	if b != nil && b.Systemd != nil {
+		sd := b.Systemd
+		snapshotEvents = func() []events.Event {
+			services, err := sd.PublicServices()
+			if err != nil {
+				logger.Warn("[api] SSE snapshot failed to list services: %v", err)
+				return nil
+			}
+			evs := make([]events.Event, 0, len(services))
+			for _, svc := range services {
+				evs = append(evs, events.Event{Type: events.TypeServiceUpdated, Data: svc})
+			}
+			return evs
+		}
+	}
 
 	server := &Server{
-		mux:         http.NewServeMux(),
-		config:      cfg,
-		ui:          cfg.UI != nil && cfg.UI.Enabled,
-		sse:         cfg.SSE != nil && cfg.SSE.Enabled,
-		broadcaster: broadcaster,
+		mux:            http.NewServeMux(),
+		config:         cfg,
+		ui:             cfg.UI != nil && cfg.UI.Enabled,
+		sse:            cfg.SSE != nil && cfg.SSE.Enabled,
+		broadcaster:    broadcaster,
+		snapshotEvents: snapshotEvents,
 	}
 	server.register(b)
 	return server

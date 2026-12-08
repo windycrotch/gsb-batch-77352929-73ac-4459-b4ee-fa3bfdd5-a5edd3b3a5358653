@@ -14,6 +14,14 @@ func handleSystemdError(w http.ResponseWriter, err error) {
 		return
 	}
 
+	// Unit does not exist in systemd (or the D-Bus call reported it missing):
+	// 404 with the underlying reason in the body so callers can see why.
+	var notFoundErr *systemd.UnitNotFoundError
+	if errors.As(err, &notFoundErr) {
+		http.Error(w, err.Error(), http.StatusNotFound)
+		return
+	}
+
 	// Handle system scope permission errors - always forbidden
 	var permSysErr *systemd.PermissionSystemError
 	if errors.As(err, &permSysErr) {

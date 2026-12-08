@@ -29,6 +29,11 @@ type Event struct {
 	// Internal events ride the bus for inter-backend reactions but are not
 	// forwarded to external clients; the SSE stream drops them.
 	Internal bool
+	// Seq is the bus-wide monotonic sequence number assigned by the
+	// Broadcaster when the event enters fan-out. It is zero for events that
+	// never passed through a Broadcaster. SSE clients use it as the event id
+	// for gap-free resume via Last-Event-ID / ?since=.
+	Seq uint64 `json:"-"`
 }
 
 // Stream is the read side of the event bus, satisfied by backend.Broadcaster.

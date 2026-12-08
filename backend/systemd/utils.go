@@ -84,6 +84,7 @@ func serviceFromProps(name string, scope UnitScope, props map[string]interface{}
 	svc.ActiveState, _ = props["ActiveState"].(string)
 
 	subState, _ := props["SubState"].(string)
+	svc.SubState = subState
 	svc.Running = svc.ActiveState == "active" && subState == "running"
 
 	if desc, ok := props["Description"].(string); ok {
@@ -138,18 +139,45 @@ func disableUnit(ctx context.Context, conn *sysdbus.Conn, name string) error {
 	return conn.ReloadContext(ctx)
 }
 
+// JobResultError is returned when a systemd job reaches a non-success terminal
+// result (failed, canceled, timeout, dependency). The caller sees the reason
+// via Error() and the HTTP layer maps it to a 500 with the message body.
+type JobResultError struct {
+	Result string
+}
+
+func (e *JobResultError) Error() string {
+	return "systemd unit job did not complete successfully: " + e.Result
+}
+
 func doUnitJob(
 	ctx context.Context,
 	f func(chan<- string) (int, error),
 ) error {
+	// Buffered so the go-systemd job listener's result write never blocks even
+	// if this goroutine stops waiting (shutdown/ctx cancellation).
 	ch := make(chan string, 1)
 
 	if _, err := f(ch); err != nil {
 		return err
 	}
 
-	<-ch
-	return nil
+	select {
+	case result := <-ch:
+		switch result {
+		case "", "done", "skipped":
+			// "skipped" means the job was a no-op for the unit's current
+			// state (e.g. start on an already-running unit); treat as success
+			// so repeated identical clicks stay idempotent.
+			return nil
+		default:
+			return &JobResultError{Result: result}
+		}
+	case <-ctx.Done():
+		// Shutdown or caller cancellation; the buffered result channel absorbs
+		// the eventual JobRemoved delivery.
+		return ctx.Err()
+	}
 }
 
 func ParseUnitScope(v string) (UnitScope, bool) {

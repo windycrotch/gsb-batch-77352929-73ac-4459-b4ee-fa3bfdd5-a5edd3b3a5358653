@@ -23,7 +23,7 @@ func (s *Server) registerServerRoutes(b *backend.Backend) {
 
 	// SSE event stream
 	if s.sse {
-		s.mux.HandleFunc("GET /events", sseHandler(s.broadcaster))
+		s.mux.HandleFunc("GET /events", sseHandler(s.broadcaster, WithSnapshot(s.snapshotEvents)))
 		logger.Info("[api] SSE route registered at /events")
 	}
 }
