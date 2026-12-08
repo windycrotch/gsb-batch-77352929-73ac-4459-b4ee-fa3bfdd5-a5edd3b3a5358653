@@ -70,6 +70,21 @@ test-middleware:
 test-integration:
 	$(GOTEST) -v ./test/integration/...
 
+# VPN session lifecycle convergence: idempotency, concurrency, restart recovery,
+# failure atomicity and the 200/50 P95 budget (the task acceptance probes).
+test-session-convergence:
+	$(GOTEST) ./test/services/... ./test/integration/... -run VpnSession -count=1
+
+test-session-race:
+	$(GOTEST) ./test/services/... -run VpnSession -race -count=5
+
+bench-session:
+	$(GOTEST) ./test/services/... -run VpnSession -bench . -benchtime=3x
+
+# Reproducible three-round P95 stress harness (200 sessions / 50 users).
+stress-sessions:
+	$(GOCMD) run ./cmd/sessionstress -users=50 -sessions=200 -rounds=3 -calls=200
+
 # Run tests with coverage (tests in test/ folder)
 test-coverage:
 	$(GOTEST) -v ./test/... -coverprofile=coverage.out

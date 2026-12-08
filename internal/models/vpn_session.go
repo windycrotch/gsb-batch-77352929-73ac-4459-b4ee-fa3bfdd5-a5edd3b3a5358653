@@ -16,16 +16,28 @@ const (
 	DisconnectReasonServerShutdown DisconnectReason = "SERVER_SHUTDOWN"
 	DisconnectReasonError          DisconnectReason = "ERROR"
 	DisconnectReasonAdminAction    DisconnectReason = "ADMIN_ACTION"
+	// DisconnectReasonReconciled is written by the startup/integrity recovery
+	// when duplicate active rows from the legacy (non-idempotent) path are
+	// collapsed into the single canonical active session.
+	DisconnectReasonReconciled DisconnectReason = "RECONCILED"
 )
 
-// VpnSession represents a VPN connection session
+// VpnSession represents a VPN connection session.
+//
+// Invariant: at most one row per UserID may have DisconnectedAt == nil
+// (enforced by the partial unique index created in
+// database.EnsureSessionIntegrity and by the per-user serialization in
+// services.VpnSessionService). All state transitions are performed in a
+// single transaction so a failed disconnect can never leave a half-updated
+// row; retries converge to the same terminal state.
 type VpnSession struct {
 	ID               uuid.UUID         `gorm:"type:uuid;primary_key" json:"id"`
-	UserID           uuid.UUID         `gorm:"type:uuid;not null;index" json:"user_id"`
+	UserID           uuid.UUID         `gorm:"type:uuid;not null;index:idx_vpn_sessions_user_id" json:"user_id"`
 	User             *User             `gorm:"foreignKey:UserID" json:"user,omitempty"`
 	VpnIP            string            `gorm:"size:45;not null" json:"vpn_ip"`
 	ClientIP         string            `gorm:"size:45" json:"client_ip,omitempty"`
-	ConnectedAt      time.Time         `gorm:"not null;index" json:"connected_at"`
+	ConnectedAt      time.Time         `gorm:"not null;index:idx_vpn_sessions_connected_at" json:"connected_at"`
+	CreatedAt        time.Time         `gorm:"autoCreateTime;index:idx_vpn_sessions_created_at" json:"created_at"`
 	DisconnectedAt   *time.Time        `json:"disconnected_at,omitempty"`
 	BytesReceived    int64             `gorm:"default:0" json:"bytes_received"`
 	BytesSent        int64             `gorm:"default:0" json:"bytes_sent"`

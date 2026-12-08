@@ -8,6 +8,7 @@ import (
 	"github.com/tldr-it-stepankutaj/openvpn-mng/internal/database"
 	"github.com/tldr-it-stepankutaj/openvpn-mng/internal/dto"
 	"github.com/tldr-it-stepankutaj/openvpn-mng/internal/models"
+	"gorm.io/gorm"
 )
 
 var (
@@ -86,42 +87,9 @@ func (s *VpnSessionService) GetByID(id uuid.UUID) (*models.VpnSession, error) {
 	return &session, nil
 }
 
-// Create creates a new VPN session
-func (s *VpnSessionService) Create(req *dto.CreateVpnSessionRequest) (*models.VpnSession, error) {
-	session := &models.VpnSession{
-		UserID:      req.UserID,
-		VpnIP:       req.VpnIP,
-		ClientIP:    req.ClientIP,
-		ConnectedAt: req.ConnectedAt,
-	}
-
-	if err := database.GetDB().Create(session).Error; err != nil {
-		return nil, err
-	}
-
-	// Reload with user
-	return s.GetByID(session.ID)
-}
-
-// Disconnect updates a VPN session with disconnect info
-func (s *VpnSessionService) Disconnect(id uuid.UUID, req *dto.UpdateVpnSessionRequest) (*models.VpnSession, error) {
-	session, err := s.GetByID(id)
-	if err != nil {
-		return nil, err
-	}
-
-	// Update disconnect info
-	session.DisconnectedAt = &req.DisconnectedAt
-	session.BytesReceived = req.BytesReceived
-	session.BytesSent = req.BytesSent
-	session.DisconnectReason = req.DisconnectReason
-
-	if err := database.GetDB().Save(session).Error; err != nil {
-		return nil, err
-	}
-
-	return session, nil
-}
+// Create and Disconnect live in session_lifecycle.go. They implement the
+// idempotent, concurrency-safe session lifecycle with the one-active-session
+// per-user invariant and atomic terminal transitions.
 
 // GetActiveSessions returns all active (not disconnected) sessions
 func (s *VpnSessionService) GetActiveSessions() ([]models.VpnSession, error) {
@@ -293,7 +261,13 @@ func (s *VpnTrafficStatsService) List(filter *dto.VpnTrafficStatsFilter) ([]mode
 	return stats, total, nil
 }
 
-// Create creates a new traffic stats entry
+// Create creates a new traffic stats entry.
+//
+// Exact re-delivery of the same interval report (same session, timestamp and
+// deltas) is idempotent: the existing row is returned instead of inserting a
+// duplicate delta, so repeated VPN-server reports can never inflate the
+// per-session traffic archive. Distinct intervals (different timestamps or
+// deltas) are always recorded.
 func (s *VpnTrafficStatsService) Create(req *dto.CreateVpnTrafficStatsRequest) (*models.VpnTrafficStats, error) {
 	stats := &models.VpnTrafficStats{
 		SessionID:          req.SessionID,
@@ -302,7 +276,32 @@ func (s *VpnTrafficStatsService) Create(req *dto.CreateVpnTrafficStatsRequest) (
 		BytesSentDelta:     req.BytesSentDelta,
 	}
 
-	if err := database.GetDB().Create(stats).Error; err != nil {
+	db := database.GetDB()
+
+	// Idempotent replay lookup. Time comparison relies on the same
+	// nanosecond-preserving serialization used by the SQLite/Postgres drivers;
+	// callers re-sending the same report struct hit this exact match.
+	var existing models.VpnTrafficStats
+	err := db.Where(
+		"session_id = ? AND timestamp = ? AND bytes_received_delta = ? AND bytes_sent_delta = ?",
+		req.SessionID, req.Timestamp, req.BytesReceivedDelta, req.BytesSentDelta,
+	).Order("id ASC").First(&existing).Error
+	if err == nil {
+		return &existing, nil
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, err
+	}
+
+	if err := db.Create(stats).Error; err != nil {
+		// A concurrent identical insert may race; re-read to stay idempotent.
+		var raced models.VpnTrafficStats
+		if readErr := db.Where(
+			"session_id = ? AND timestamp = ? AND bytes_received_delta = ? AND bytes_sent_delta = ?",
+			req.SessionID, req.Timestamp, req.BytesReceivedDelta, req.BytesSentDelta,
+		).First(&raced).Error; readErr == nil {
+			return &raced, nil
+		}
 		return nil, err
 	}
 

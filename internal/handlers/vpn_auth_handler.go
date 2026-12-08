@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
 	"time"
 
@@ -323,6 +324,14 @@ func (h *VpnAuthHandler) CreateSession(c *gin.Context) {
 
 	session, err := h.sessionService.Create(&req)
 	if err != nil {
+		if errors.Is(err, services.ErrInvalidSessionReport) {
+			c.JSON(http.StatusBadRequest, dto.ErrorResponse{
+				Error:   "Bad Request",
+				Message: err.Error(),
+				Code:    http.StatusBadRequest,
+			})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, dto.ErrorResponse{
 			Error:   "Internal Server Error",
 			Message: "Failed to create session",
@@ -371,19 +380,27 @@ func (h *VpnAuthHandler) DisconnectSession(c *gin.Context) {
 
 	session, err := h.sessionService.Disconnect(id, &req)
 	if err != nil {
-		if err == services.ErrSessionNotFound {
+		switch {
+		case errors.Is(err, services.ErrSessionNotFound):
 			c.JSON(http.StatusNotFound, dto.ErrorResponse{
 				Error:   "Not Found",
 				Message: "Session not found",
 				Code:    http.StatusNotFound,
 			})
-			return
+		case errors.Is(err, services.ErrInvalidDisconnectTime),
+			errors.Is(err, services.ErrInvalidSessionReport):
+			c.JSON(http.StatusBadRequest, dto.ErrorResponse{
+				Error:   "Bad Request",
+				Message: err.Error(),
+				Code:    http.StatusBadRequest,
+			})
+		default:
+			c.JSON(http.StatusInternalServerError, dto.ErrorResponse{
+				Error:   "Internal Server Error",
+				Message: "Failed to update session",
+				Code:    http.StatusInternalServerError,
+			})
 		}
-		c.JSON(http.StatusInternalServerError, dto.ErrorResponse{
-			Error:   "Internal Server Error",
-			Message: "Failed to update session",
-			Code:    http.StatusInternalServerError,
-		})
 		return
 	}
 

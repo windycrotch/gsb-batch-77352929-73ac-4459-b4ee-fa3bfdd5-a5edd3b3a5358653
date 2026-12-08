@@ -1,7 +1,9 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
+	"strconv"
 
 	"github.com/gin-gonic/gin"
 	"github.com/google/uuid"
@@ -21,6 +23,43 @@ func NewVpnSessionHandler() *VpnSessionHandler {
 		sessionService: services.NewVpnSessionService(),
 		statsService:   services.NewVpnTrafficStatsService(),
 	}
+}
+
+// sessionLifecycleHTTPError maps the convergent session service errors to
+// stable HTTP status codes. Both the JWT and VPN-token reporting endpoints
+// use it so the VPN server can distinguish "bad report, do not retry blindly"
+// (400) from "session unknown" (404) and transient storage failures (500).
+func sessionLifecycleHTTPError(c *gin.Context, err error) {
+	switch {
+	case errors.Is(err, services.ErrSessionNotFound):
+		c.JSON(http.StatusNotFound, gin.H{"error": "Session not found"})
+	case errors.Is(err, services.ErrInvalidDisconnectTime),
+		errors.Is(err, services.ErrInvalidSessionReport):
+		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+	default:
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to process session report"})
+	}
+}
+
+// parsePagination parses page/page_size query parameters with safe defaults
+// and the same bounds enforced by the service layer.
+func parsePagination(c *gin.Context) (page, pageSize int) {
+	page = 1
+	pageSize = 20
+	if v := c.Query("page"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			page = n
+		}
+	}
+	if v := c.Query("page_size"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			pageSize = n
+		}
+	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+	return page, pageSize
 }
 
 // List godoc
@@ -59,11 +98,18 @@ func (h *VpnSessionHandler) List(c *gin.Context) {
 	if pageSize < 1 {
 		pageSize = 20
 	}
+	if pageSize > 100 {
+		pageSize = 100
+	}
+	page := filter.Page
+	if page < 1 {
+		page = 1
+	}
 
 	c.JSON(http.StatusOK, dto.VpnSessionListResponse{
 		Sessions:   dto.ToVpnSessionResponseList(sessions),
 		Total:      total,
-		Page:       filter.Page,
+		Page:       page,
 		PageSize:   pageSize,
 		TotalPages: services.CalculateTotalPages(total, pageSize),
 	})
@@ -121,10 +167,17 @@ func (h *VpnSessionHandler) Create(c *gin.Context) {
 
 	session, err := h.sessionService.Create(&req)
 	if err != nil {
+		if errors.Is(err, services.ErrInvalidSessionReport) {
+			c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+			return
+		}
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to create session"})
 		return
 	}
 
+	// The service is idempotent: a duplicate/late connect report returns the
+	// canonical first session. The response body is the same either way; the
+	// create endpoint keeps 201 for compatibility with the VPN server scripts.
 	c.JSON(http.StatusCreated, dto.ToVpnSessionResponse(session))
 }
 
@@ -158,11 +211,7 @@ func (h *VpnSessionHandler) Disconnect(c *gin.Context) {
 
 	session, err := h.sessionService.Disconnect(id, &req)
 	if err != nil {
-		if err == services.ErrSessionNotFound {
-			c.JSON(http.StatusNotFound, gin.H{"error": "Session not found"})
-			return
-		}
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "Failed to update session"})
+		sessionLifecycleHTTPError(c, err)
 		return
 	}
 
@@ -225,18 +274,7 @@ func (h *VpnSessionHandler) GetStats(c *gin.Context) {
 // @Security     BearerAuth
 // @Router       /api/v1/vpn/stats/users [get]
 func (h *VpnSessionHandler) GetUserStats(c *gin.Context) {
-	page := 1
-	pageSize := 20
-	if p := c.Query("page"); p != "" {
-		if _, err := c.GetQuery("page"); err {
-			page = 1
-		}
-	}
-	if ps := c.Query("page_size"); ps != "" {
-		if _, err := c.GetQuery("page_size"); err {
-			pageSize = 20
-		}
-	}
+	page, pageSize := parsePagination(c)
 
 	stats, total, err := h.sessionService.GetUserUsageStats(page, pageSize)
 	if err != nil {

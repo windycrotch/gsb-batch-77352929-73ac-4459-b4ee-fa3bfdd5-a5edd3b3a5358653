@@ -20,12 +20,33 @@ var TestDB *gorm.DB
 
 // SetupTestDB initializes an in-memory SQLite database for testing
 func SetupTestDB(t *testing.T) *gorm.DB {
+	return SetupTestDBTB(t)
+}
+
+// SetupTestDBTB is the testing.TB variant used by both tests and benchmarks.
+//
+// The in-memory SQLite database is pinned to a single underlying connection:
+// otherwise database/sql may open several connections, and each connection to
+// ":memory:" sees a private database. A single connection also makes concurrent
+// service-level tests deterministic (writes serialize at the storage layer,
+// matching SQLite's single-writer model) while the service's per-user locks
+// still exercise the application concurrency control.
+func SetupTestDBTB(tb testing.TB) *gorm.DB {
+	tb.Helper()
+
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{
 		Logger: logger.Default.LogMode(logger.Silent),
 	})
 	if err != nil {
-		t.Fatalf("Failed to open test database: %v", err)
+		tb.Fatalf("Failed to open test database: %v", err)
 	}
+
+	sqlDB, err := db.DB()
+	if err != nil {
+		tb.Fatalf("Failed to get underlying SQL DB: %v", err)
+	}
+	sqlDB.SetMaxOpenConns(1)
+	sqlDB.SetMaxIdleConns(1)
 
 	// Auto migrate all models
 	err = db.AutoMigrate(
@@ -39,13 +60,44 @@ func SetupTestDB(t *testing.T) *gorm.DB {
 		&models.AuditLog{},
 	)
 	if err != nil {
-		t.Fatalf("Failed to migrate test database: %v", err)
+		tb.Fatalf("Failed to migrate test database: %v", err)
 	}
 
 	// Set the global database instance
 	database.SetDB(db)
 	TestDB = db
 
+	return db
+}
+
+// SetupFileTestDB opens a file-backed SQLite database (used by restart /
+// recovery tests and the load stress command). The returned path is suitable
+// for t.TempDir()-style cleanup by the caller.
+func SetupFileTestDB(tb testing.TB, path string) *gorm.DB {
+	tb.Helper()
+
+	db, err := gorm.Open(sqlite.Open(path+"?_busy_timeout=10000&_journal_mode=WAL"), &gorm.Config{
+		Logger: logger.Default.LogMode(logger.Silent),
+	})
+	if err != nil {
+		tb.Fatalf("Failed to open file test database %s: %v", path, err)
+	}
+
+	if err := db.AutoMigrate(
+		&models.User{},
+		&models.Group{},
+		&models.Network{},
+		&models.UserGroup{},
+		&models.NetworkGroup{},
+		&models.VpnSession{},
+		&models.VpnTrafficStats{},
+		&models.AuditLog{},
+	); err != nil {
+		tb.Fatalf("Failed to migrate file test database: %v", err)
+	}
+
+	database.SetDB(db)
+	TestDB = db
 	return db
 }
 
