@@ -334,6 +334,16 @@ func (s *streamResponseState) writeFrame(ctx *rpcContext, timeout time.Duration,
 		return ErrStreamClosed
 	}
 
+	// A canceled request context means the client has gone away (active
+	// disconnect or context cancellation). Never start another transport
+	// write in that state: this makes "no writes after disconnect" hold even
+	// when the select loop races a ready event/heartbeat against cancellation.
+	// A write already in flight is still bounded by the per-frame write
+	// deadline and by transport errors.
+	if err := ctx.request.Context().Err(); err != nil {
+		return fmt.Errorf("%w: %w", ErrStreamClosed, err)
+	}
+
 	s.transportActive = true
 	var err error
 	ctx.panicRecovery.own(func() {
@@ -487,6 +497,12 @@ func (h *streamHandler[Req, Res]) runStream(ctx *rpcContext, executionCtx contex
 
 	writeTimeout := h.effectiveWriteTimeout(ctx)
 	if err := state.writeFrame(ctx, writeTimeout, nil); err != nil {
+		// The client already went away before the first frame committed: this
+		// is a lifecycle cancellation, not a SSE capability problem.
+		if errors.Is(err, ErrStreamClosed) {
+			session.fail(err)
+			return session.terminalCause()
+		}
 		if !state.started {
 			return NewError(CodeInternal, "streaming write deadlines or flushing not supported")
 		}
@@ -584,6 +600,13 @@ func (h *streamHandler[Req, Res]) streamEvents(ctx *rpcContext, executionCtx con
 			return executionErr
 
 		case <-heartbeat:
+			// Re-check cancellation after select wake-up so a heartbeat tick
+			// racing a client disconnect never reaches the writer. Heartbeats
+			// are comment-only frames and are always serialized behind events.
+			if err := executionCtx.Err(); err != nil {
+				session.fail(err)
+				return session.terminalCause()
+			}
 			if err := state.writeFrame(ctx, writeTimeout, []byte(": heartbeat\n\n")); err != nil {
 				session.fail(err)
 				return &streamTransportError{err: err}
@@ -595,12 +618,30 @@ func (h *streamHandler[Req, Res]) streamEvents(ctx *rpcContext, executionCtx con
 				return result
 			}
 
+			// The item was handed off by the producer and is waiting for an
+			// ack. If the client disconnected while the item was queued,
+			// acknowledge the terminal cause so the producer unwinds and stop
+			// without serializing another frame.
+			if err := executionCtx.Err(); err != nil {
+				cause := session.fail(err)
+				item.ack <- cause
+				return session.terminalCause()
+			}
+
 			frame, marshalErr := marshalSSEEventFrame(item.event, h.jsonOptions)
 			if marshalErr != nil {
 				state.serializationErr = marshalErr
 				cause := session.fail(marshalErr)
 				item.ack <- cause
 				return marshalErr
+			}
+
+			// One more liveness check after marshalling: marshalers may run
+			// user code and take time, during which the client could leave.
+			if err := executionCtx.Err(); err != nil {
+				cause := session.fail(err)
+				item.ack <- cause
+				return session.terminalCause()
 			}
 
 			if writeErr := state.writeFrame(ctx, writeTimeout, frame); writeErr != nil {
