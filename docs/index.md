@@ -64,5 +64,6 @@ connection "abuseipdb" {
 ```
 
 - `api_key` - Free API key for authenticated access.
+- `base_url` - (Optional) Override the upstream API endpoint, e.g. `https://api.abuseipdb.com/api/v2`. Defaults to the environment variable `ABUSEIPDB_API_URL` (or `ABUSEIPDB_BASE_URL`), then to the public AbuseIPDB API. Useful for proxies and local testing.
 
 

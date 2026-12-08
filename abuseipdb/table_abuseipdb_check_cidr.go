@@ -36,7 +36,7 @@ func tableAbuseIPDbCheckCidr(ctx context.Context) *plugin.Table {
 func listCheckCidr(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) (interface{}, error) {
 	conn, err := connect(ctx, d)
 	if err != nil {
-		plugin.Logger(ctx).Error("abuseipdb_check_cidr.listCheckCidr", "connection_error", err)
+		logger(ctx).Error("abuseipdb_check_cidr.listCheckCidr", "connection_error", err)
 		return nil, err
 	}
 
@@ -52,13 +52,18 @@ func listCheckCidr(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateDa
 
 	data, err := conn.CheckCidr(ctx, cidr, maxAge)
 	if err != nil {
-		plugin.Logger(ctx).Error("abuseipdb_check_cidr.listCheckCidr", "query_error", err)
+		logger(ctx).Error("abuseipdb_check_cidr.listCheckCidr", "query_error", err)
 		return nil, err
 	}
 
 	for _, i := range data {
 		i.MaxAgeInDays = maxAge
 		d.StreamListItem(ctx, i)
+		// Stop streaming promptly when the query has been cancelled rather
+		// than walking the remaining rows.
+		if plugin.IsCancelled(ctx) {
+			return nil, nil
+		}
 	}
 
 	return nil, nil

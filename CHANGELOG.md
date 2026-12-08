@@ -1,3 +1,12 @@
+## v1.4.0 [2026-12-09]
+
+_What's new?_
+
+- `abuseipdb_check_ip`, `abuseipdb_check_cidr` and `abuseipdb_deny` now retry upstream rate limits (HTTP 429) and server errors (5xx) with exponential backoff. Retries honour `Retry-After`, are bounded to 7 seconds, and stop immediately when the query is cancelled or times out.
+- Retry exhaustion now returns an explicit "upstream retries exhausted" error instead of being indistinguishable from a response parsing failure. Parse failures are never retried.
+- Added the optional `base_url` connection config (and `ABUSEIPDB_API_URL` / `ABUSEIPDB_BASE_URL` environment variables) to override the upstream endpoint.
+- The HTTP client is now created once per connection and reused across concurrent queries, instead of being rebuilt for each query.
+
 ## v1.3.0 [2026-11-13]
 
 _Dependencies_

@@ -30,7 +30,7 @@ func tableAbuseIPDbDeny(ctx context.Context) *plugin.Table {
 func listDeny(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) (interface{}, error) {
 	conn, err := connect(ctx, d)
 	if err != nil {
-		plugin.Logger(ctx).Error("abuseipdb_deny.listDeny", "connection_error", err)
+		logger(ctx).Error("abuseipdb_deny.listDeny", "connection_error", err)
 		return nil, err
 	}
 
@@ -48,13 +48,18 @@ func listDeny(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) (
 
 	data, err := conn.DenyList(ctx, min, limit)
 	if err != nil {
-		plugin.Logger(ctx).Error("abuseipdb_deny.listDeny", "query_error", err)
+		logger(ctx).Error("abuseipdb_deny.listDeny", "query_error", err)
 		return nil, err
 	}
 
 	for _, i := range data {
 		i.ConfidenceMinimum = min
 		d.StreamListItem(ctx, i)
+		// Stop streaming promptly when the query has been cancelled rather
+		// than walking the remaining rows.
+		if plugin.IsCancelled(ctx) {
+			return nil, nil
+		}
 	}
 
 	return nil, nil

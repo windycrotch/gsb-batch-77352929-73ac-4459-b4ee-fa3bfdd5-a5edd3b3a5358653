@@ -42,7 +42,7 @@ func tableAbuseIPDbCheckIP(ctx context.Context) *plugin.Table {
 func listCheckIP(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) (interface{}, error) {
 	conn, err := connect(ctx, d)
 	if err != nil {
-		plugin.Logger(ctx).Error("abuseipdb_check.listCheckIP", "connection_error", err)
+		logger(ctx).Error("abuseipdb_check.listCheckIP", "connection_error", err)
 		return nil, err
 	}
 
@@ -58,7 +58,7 @@ func listCheckIP(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData
 
 	data, err := conn.CheckIP(ctx, ipAddress, maxAge)
 	if err != nil {
-		plugin.Logger(ctx).Error("abuseipdb_check.listCheckIP", "query_error", err)
+		logger(ctx).Error("abuseipdb_check.listCheckIP", "query_error", err)
 		return nil, err
 	}
 	d.StreamListItem(ctx, data)

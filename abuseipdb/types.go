@@ -77,4 +77,8 @@ type abuseipdbDenyListItem struct {
 type abuseipdbClient struct {
 	HTTPClient *http.Client
 	APIKey     string
+	// BaseURL overrides the upstream API root (defaults to defaultBaseURL).
+	BaseURL string
+	// Retry controls retry behaviour; the zero value uses the package defaults.
+	Retry RetryPolicy
 }

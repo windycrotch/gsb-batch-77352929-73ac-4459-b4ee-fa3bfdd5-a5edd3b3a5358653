@@ -6,6 +6,9 @@ import (
 
 type abuseipdbConfig struct {
 	APIKey *string `hcl:"api_key"`
+	// BaseURL optionally overrides the upstream API endpoint (useful for
+	// proxies and local testing).
+	BaseURL *string `hcl:"base_url"`
 }
 
 func ConfigInstance() interface{} {
