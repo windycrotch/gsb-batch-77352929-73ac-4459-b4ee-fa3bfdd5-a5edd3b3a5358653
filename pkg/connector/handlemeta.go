@@ -97,8 +97,9 @@ func (m *MetaClient) handleMetaEvent(ctx context.Context, rawEvt any) {
 		m.retryPendingPolls(ctx)
 		m.firstE2EEConnectDone = true
 		go m.tryConnectE2EE(false)
-		m.metaState = status.BridgeState{StateEvent: status.StateConnected}
-		m.sendBridgeState(m.metaState)
+		metaState := status.BridgeState{StateEvent: status.StateConnected}
+		m.setMetaState(metaState)
+		m.sendBridgeState(metaState)
 		if tbl := m.initialTable.Swap(nil); tbl != nil {
 			log.Debug().Msg("Handling cached initial table")
 			m.parseAndQueueTable(ctx, tbl, true)
@@ -112,12 +113,13 @@ func (m *MetaClient) handleMetaEvent(ctx context.Context, rawEvt any) {
 	case *messagix.TransientDisconnectEvent:
 		log.Debug().Err(evt.Err).Msg("Disconnected from Meta socket")
 		m.connectWaiter.Clear()
-		if m.metaState.StateEvent != status.StateBadCredentials {
-			m.metaState = status.BridgeState{
+		if m.getMetaState().StateEvent != status.StateBadCredentials {
+			metaState := status.BridgeState{
 				StateEvent: status.StateTransientDisconnect,
 				Error:      MetaTransientDisconnect,
 			}
-			m.sendBridgeState(m.metaState)
+			m.setMetaState(metaState)
+			m.sendBridgeState(metaState)
 		}
 		if errors.Is(evt.Err, messagix.ErrFatalSocketSyncError) && m.canReconnect() {
 			// Retrying the socket reuses the sync state from the last page load, so it
@@ -134,11 +136,13 @@ func (m *MetaClient) handleMetaEvent(ctx context.Context, rawEvt any) {
 		m.connectWaiter.Set()
 		m.requestedThreads.Clear()
 		m.retryPendingPolls(ctx)
-		if m.metaState.StateEvent != status.StateBadCredentials {
-			m.metaState = status.BridgeState{StateEvent: status.StateConnected}
-			m.sendBridgeState(m.metaState)
+		if m.getMetaState().StateEvent != status.StateBadCredentials {
+			metaState := status.BridgeState{StateEvent: status.StateConnected}
+			m.setMetaState(metaState)
+			m.sendBridgeState(metaState)
 		}
 	case *messagix.PermanentErrorEvent:
+		var metaState status.BridgeState
 		if websocket.CloseStatus(evt.Err) == dgw.CloseStatusUnauthorized {
 			if m.canReconnect() {
 				log.Debug().Err(evt.Err).Msg("Doing full reconnect after socket was closed as unauthorized")
@@ -146,19 +150,20 @@ func (m *MetaClient) handleMetaEvent(ctx context.Context, rawEvt any) {
 				return
 			}
 			m.permanentErrored.Store(true)
-			m.metaState = status.BridgeState{
+			metaState = status.BridgeState{
 				StateEvent: status.StateBadCredentials,
 				Error:      DGWConnectionUnauthorized,
 				Info:       map[string]any{"go_error": evt.Err.Error()},
 			}
 		} else {
-			m.metaState = status.BridgeState{
+			metaState = status.BridgeState{
 				StateEvent: status.StateUnknownError,
 				Error:      MetaPermanentError,
 				Info:       map[string]any{"go_error": evt.Err.Error()},
 			}
 		}
-		m.sendBridgeState(m.metaState)
+		m.setMetaState(metaState)
+		m.sendBridgeState(metaState)
 		if stopPeriodicReconnect := m.stopPeriodicReconnect.Swap(nil); stopPeriodicReconnect != nil {
 			(*stopPeriodicReconnect)()
 		}

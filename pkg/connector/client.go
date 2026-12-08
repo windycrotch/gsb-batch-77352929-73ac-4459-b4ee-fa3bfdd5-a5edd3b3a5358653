@@ -23,6 +23,7 @@ import (
 	"maunium.net/go/mautrix/bridgev2/networkid"
 	"maunium.net/go/mautrix/bridgev2/status"
 
+	"go.mau.fi/mautrix-meta/pkg/dualchannel"
 	"go.mau.fi/mautrix-meta/pkg/messagix"
 	"go.mau.fi/mautrix-meta/pkg/messagix/httpclient"
 	"go.mau.fi/mautrix-meta/pkg/messagix/table"
@@ -78,8 +79,17 @@ type MetaClient struct {
 	e2eeConnectWaiter     *exsync.Event
 	firstE2EEConnectDone  bool
 
-	lastStateSave     time.Time
-	lastStateSaveLock sync.Mutex
+	// stateMu guards metaState/waState. The two channel states are merged by
+	// FillBridgeState into one account state for the bridge state queue.
+	stateMu sync.RWMutex
+	// dualCache owns the progress gate and the one-write-per-minute rate
+	// limit for the reconnection-state cache (see pkg/dualchannel).
+	dualCache *dualchannel.CacheCoordinator
+	// e2eeLifeEpoch is bumped on every teardown (disconnect/full reconnect/
+	// logout). An in-flight E2EE connect attempt captures the epoch and drops
+	// its result if a newer teardown superseded it, so a cancelled reconnect
+	// cannot schedule new background work or write stale state.
+	e2eeLifeEpoch atomic.Uint64
 
 	E2EEClient            *whatsmeow.Client
 	WADevice              *store.Device
@@ -138,6 +148,15 @@ func (m *MetaConnector) LoadUserLogin(ctx context.Context, login *bridgev2.UserL
 		e2eeConnectWaiter: exsync.NewEvent(),
 	}
 	c.editChannels = exsync.NewMap[string, chan *FBEditEvent]()
+	c.dualCache = dualchannel.NewCacheCoordinator(
+		dualchannel.CacheConfig{
+			Enabled:          m.Config.CacheConnectionState,
+			MinWriteInterval: time.Minute,
+			AccountID:        string(login.ID),
+		},
+		dualchannel.RealClock{},
+		&metaDualCacheStore{db: m.DB},
+	)
 	login.Client = c
 	return nil
 }
@@ -173,10 +192,11 @@ func (m *MetaClient) Connect(ctx context.Context) {
 }
 
 func (m *MetaClient) connect(ctx context.Context) {
-	if m.metaState.StateEvent == "" && m.waState.StateEvent == "" {
-		// Ensure both states start at CONNECTING now
-		m.metaState.StateEvent = status.StateConnecting
-		m.waState.StateEvent = status.StateConnecting
+	if m.getMetaState().StateEvent == "" && m.getWAState().StateEvent == "" {
+		// Ensure both states start at CONNECTING now.
+		connecting := status.BridgeState{StateEvent: status.StateConnecting}
+		m.setMetaState(connecting)
+		m.setWAState(connecting)
 		m.UserLogin.BridgeState.Send(status.BridgeState{StateEvent: status.StateConnecting})
 	}
 	retryCtx, cancel := context.WithCancel(ctx)
@@ -453,33 +473,49 @@ func (m *MetaClient) periodicReconnect() {
 }
 
 func (m *MetaClient) tryConnectE2EE(fromConnectFailure bool) {
+	// Capture the E2EE lifecycle epoch. A teardown (Disconnect/FullReconnect/
+	// Logout) bumps e2eeLifeEpoch; if this attempt's result arrives after that,
+	// it belongs to a dead generation and must not write state or schedule a
+	// new reconnect background loop.
+	lifeEpoch := m.e2eeLifeEpoch.Load()
+	superseded := func() bool { return m.e2eeLifeEpoch.Load() != lifeEpoch }
 	defer func() {
 		if v := recover(); v != nil {
 			m.UserLogin.Log.Err(exerrors.RecoverToError(v)).
 				Bytes(zerolog.ErrorStackFieldName, debug.Stack()).
 				Msg("Panic in e2ee connector")
-			m.waState = status.BridgeState{
+			if superseded() {
+				m.UserLogin.Log.Debug().Msg("Dropping panic from superseded e2ee connect attempt")
+				return
+			}
+			wa := status.BridgeState{
 				StateEvent: status.StateUnknownError,
 				Error:      WAConnectError,
 				Info: map[string]any{
 					"go_error": fmt.Sprintf("panic: %v", v),
 				},
 			}
-			m.sendBridgeState(m.waState)
+			m.setWAState(wa)
+			m.sendBridgeState(wa)
 			m.scheduleE2EEReconnect()
 		}
 	}()
 	err := m.connectE2EE()
+	if superseded() {
+		m.UserLogin.Log.Debug().Msg("E2EE connect attempt superseded by disconnect/reconnect, dropping result")
+		return
+	}
 	if err != nil {
-		if m.waState.StateEvent != status.StateBadCredentials && m.waState.StateEvent != status.StateUnknownError {
-			m.waState = status.BridgeState{
+		if wa := m.getWAState(); wa.StateEvent != status.StateBadCredentials && wa.StateEvent != status.StateUnknownError {
+			wa := status.BridgeState{
 				StateEvent: status.StateUnknownError,
 				Error:      WAConnectError,
 				Info: map[string]any{
 					"go_error": err.Error(),
 				},
 			}
-			m.sendBridgeState(m.waState)
+			m.setWAState(wa)
+			m.sendBridgeState(wa)
 		}
 		if fromConnectFailure {
 			m.UserLogin.Log.Err(err).Msg("Failed to connect to e2ee after 415 error")
@@ -513,7 +549,7 @@ func (m *MetaClient) scheduleE2EEReconnect() {
 		case <-ctx.Done():
 			return
 		}
-		if m.stopE2EEReconnect.CompareAndSwap(&cancel, nil) && m.Client != nil && m.waState.StateEvent == status.StateUnknownError {
+		if m.stopE2EEReconnect.CompareAndSwap(&cancel, nil) && m.Client != nil && m.getWAState().StateEvent == status.StateUnknownError {
 			m.reconnectE2EE()
 		}
 	}()
@@ -610,54 +646,105 @@ func (m *MetaClient) connectE2EE() error {
 	return nil
 }
 
+// saveConnectionState persists a reusable connection state. When state is
+// nil the live Meta client dumps it (the table-drain path). All writes go
+// through the dualchannel cache coordinator so the one-write-per-minute limit
+// and the progress consistency rules are enforced on every path, including
+// the pre-dumped state from Disconnect.
 func (m *MetaClient) saveConnectionState(ctx context.Context, state json.RawMessage) {
-	if !m.Main.Config.CacheConnectionState {
+	if m.dualCache == nil || !m.Main.Config.CacheConnectionState {
 		return
 	}
-	m.lastStateSaveLock.Lock()
-	ratelimited := time.Since(m.lastStateSave) < time.Minute
-	if !ratelimited {
-		m.lastStateSave = time.Now()
-	}
-	m.lastStateSaveLock.Unlock()
-	if state == nil {
-		if ratelimited {
-			return
+	if state != nil {
+		if d := m.dualCache.SaveState(ctx, []byte(state)); d == dualchannel.CacheWriteFailed {
+			zerolog.Ctx(ctx).Error().Msg("Failed to save reconnection state")
+		} else if d == dualchannel.CacheSave {
+			zerolog.Ctx(ctx).Debug().Msg("Saved reconnection state")
 		}
-		state, _ = m.Client.DumpState()
-		if state == nil {
-			return
+		return
+	}
+	m.dualCache.SaveDumped(ctx, func() ([]byte, error) {
+		if m.Client == nil {
+			return nil, nil
 		}
-	}
-	err := m.Main.DB.PutReconnectionState(ctx, m.UserLogin.ID, state)
-	if err != nil {
-		zerolog.Ctx(ctx).Err(err).Msg("Failed to save reconnection state")
-	} else {
-		zerolog.Ctx(ctx).Debug().Msg("Saved reconnection state")
-	}
+		return m.Client.DumpState()
+	})
+}
+
+// setMetaState / setWAState / getMetaState / getWAState serialize access to
+// the two channel state snapshots merged by FillBridgeState.
+func (m *MetaClient) setMetaState(s status.BridgeState) {
+	m.stateMu.Lock()
+	m.metaState = s
+	m.stateMu.Unlock()
+}
+
+func (m *MetaClient) setWAState(s status.BridgeState) {
+	m.stateMu.Lock()
+	m.waState = s
+	m.stateMu.Unlock()
+}
+
+func (m *MetaClient) getMetaState() status.BridgeState {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	return m.metaState
+}
+
+func (m *MetaClient) getWAState() status.BridgeState {
+	m.stateMu.RLock()
+	defer m.stateMu.RUnlock()
+	return m.waState
+}
+
+func (m *MetaClient) resetBridgeStates() {
+	m.stateMu.Lock()
+	m.metaState = status.BridgeState{}
+	m.waState = status.BridgeState{}
+	m.stateMu.Unlock()
 }
 
 func (m *MetaClient) Disconnect() {
+	// Capture the terminal-credential/error flag before disconnect() resets it.
+	terminal := m.permanentErrored.Load()
 	state := m.disconnect(true)
-	if !m.initialTableHandled.Load() {
-		if state != nil {
-			m.UserLogin.Log.Warn().Msg("Initial table wasn't handled before disconnect, not saving reconnection state")
-		}
-	} else if m.unhandledTables.Load() > 0 {
-		if state != nil {
-			m.UserLogin.Log.Warn().Msg("Some tables weren't handled before disconnect, not saving reconnection state")
-		}
-	} else if state != nil {
-		saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		m.saveConnectionState(m.UserLogin.Log.WithContext(saveCtx), state)
+
+	progress := dualchannel.Progress{
+		InitialTableHandled: m.initialTableHandled.Load(),
+		UnhandledTables:     int(m.unhandledTables.Load()),
+		TerminalFailure:     terminal,
 	}
-	m.metaState = status.BridgeState{}
-	m.waState = status.BridgeState{}
+	if m.dualCache != nil {
+		saveCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		decision := m.dualCache.SaveOnDisconnect(saveCtx, progress, []byte(state))
+		cancel()
+		switch decision {
+		case dualchannel.CacheSave:
+			m.UserLogin.Log.Debug().Msg("Saved reconnection state after disconnect")
+		case dualchannel.CacheRateLimited:
+			m.UserLogin.Log.Debug().Msg("Reconnection state save skipped due to write rate limit")
+		case dualchannel.CacheSkippedTerminal:
+			m.UserLogin.Log.Warn().Msg("Terminal failure state at disconnect, abandoning and invalidating reconnection cache")
+		case dualchannel.CacheSkippedProgress:
+			if !progress.InitialTableHandled {
+				m.UserLogin.Log.Warn().Msg("Initial table wasn't handled before disconnect, abandoning reconnection state cache")
+			} else if progress.UnhandledTables > 0 {
+				m.UserLogin.Log.Warn().Msg("Some tables weren't handled before disconnect, abandoning reconnection state cache")
+			} else if state == nil {
+				m.UserLogin.Log.Warn().Msg("No reconnection state dumped at disconnect, nothing to save")
+			}
+		case dualchannel.CacheWriteFailed, dualchannel.CacheDumpFailed:
+			m.UserLogin.Log.Error().Msg("Failed to persist reconnection state cache")
+		}
+	}
+	m.resetBridgeStates()
 }
 
 func (m *MetaClient) disconnect(dumpState bool) (state json.RawMessage) {
 	m.permanentErrored.Store(false)
+	// Invalidate every in-flight E2EE connect attempt: its result belongs to
+	// the generation being torn down and must not write state or reschedule.
+	m.e2eeLifeEpoch.Add(1)
 	if stopConnectAttempt := m.stopConnectAttempt.Swap(nil); stopConnectAttempt != nil {
 		(*stopConnectAttempt)()
 	}
@@ -741,8 +828,7 @@ func (m *MetaClient) LogoutRemote(ctx context.Context) {
 		}
 	}
 	m.resetWADevice()
-	m.metaState = status.BridgeState{}
-	m.waState = status.BridgeState{}
+	m.resetBridgeStates()
 	m.LoginMeta.Cookies = nil
 	m.lastFullReconnect = time.Time{}
 }
@@ -782,9 +868,10 @@ func (m *MetaClient) FullReconnect() {
 	m.connectWaiter.Clear()
 	m.e2eeConnectWaiter.Clear()
 	m.disconnect(false)
-	m.metaState = status.BridgeState{StateEvent: status.StateConnecting}
-	m.waState = status.BridgeState{StateEvent: status.StateConnecting}
-	m.sendBridgeState(m.metaState)
+	connecting := status.BridgeState{StateEvent: status.StateConnecting}
+	m.setMetaState(connecting)
+	m.setWAState(connecting)
+	m.sendBridgeState(connecting)
 	err := m.Main.DB.DeleteReconnectionState(ctx, m.UserLogin.ID)
 	if err != nil {
 		m.UserLogin.Log.Err(err).Msg("Failed to delete cached reconnection state for full reconnect")
@@ -800,72 +887,33 @@ func (m *MetaClient) resetWADevice() {
 	m.LoginMeta.WADeviceID = 0
 }
 
+// FillBridgeState merges the two internally maintained channel states (Meta
+// main channel and WhatsApp E2EE channel) into the single account state sent
+// to the bridge state queue. The merge contract and its edge cases are
+// implemented and tested in pkg/dualchannel and pkg/connector/dualstate.go:
+// a Meta credential failure is the only account-level BAD_CREDENTIALS; a
+// healthy Meta channel with a faulty E2EE channel stays CONNECTED and carries
+// the E2EE diagnostic.
 func (m *MetaClient) FillBridgeState(state status.BridgeState) status.BridgeState {
-	// The Meta bridge internally has two states - one for connection to meta and one for whatsapp;
-	// as such we need to merge the two states when sending updates and pick the "worst case".
-	// A whatsapp failure only affects encrypted chats, so it's reported on top of a connected meta state
-	// instead of making the whole login look broken.
+	m.stateMu.RLock()
+	metaState := m.metaState
 	waState := m.waState
-	waFailed := waState.StateEvent == status.StateUnknownError
-	if waFailed {
-		waState.StateEvent = status.StateConnected
-		if state.StateEvent == status.StateUnknownError && state.Error == waState.Error {
-			state.StateEvent = status.StateConnected
-		}
-	}
-	copyFrom := m.pickWorstCaseBridgeState(state, &waState)
-	if copyFrom != nil {
-		state.StateEvent = copyFrom.StateEvent
-		state.Error = copyFrom.Error
-		state.Message = copyFrom.Message
-		state.UserAction = copyFrom.UserAction
-		state.Info = maps.Clone(copyFrom.Info)
-	}
-	if waFailed && state.StateEvent == status.StateConnected {
-		state.Error = waState.Error
-		state.Message = waState.Message
-		state.Info = maps.Clone(waState.Info)
-	}
+	m.stateMu.RUnlock()
 
-	if state.Info == nil {
-		state.Info = make(map[string]any)
+	filled := mergeBridgeState(state, metaState, waState)
+	if filled.Info == nil {
+		filled.Info = make(map[string]any)
 	}
-	state.Info["mode"] = m.LoginMeta.Platform.String()
+	filled.Info["mode"] = m.LoginMeta.Platform.String()
 	if m.LoginMeta.LoginUA != "" {
-		state.Info["login_user_agent"] = m.LoginMeta.LoginUA
+		filled.Info["login_user_agent"] = m.LoginMeta.LoginUA
 	}
-	return state
+	return filled
 }
 
 func (m *MetaClient) sendBridgeState(state status.BridgeState) {
 	state.Info = maps.Clone(state.Info)
 	m.UserLogin.BridgeState.Send(state)
-}
-
-func (m *MetaClient) pickWorstCaseBridgeState(state status.BridgeState, waState *status.BridgeState) *status.BridgeState {
-	if state.StateEvent == waState.StateEvent && state.StateEvent == m.metaState.StateEvent {
-		// If both states are the same as the input, we can use as-is
-		return nil
-	}
-
-	// Now find the worst case state in order (BAD_CREDENTIALS being worst), prefer the input state
-	// if matches or fallback to either metaState or waState.
-	for _, status := range []status.BridgeStateEvent{
-		status.StateBadCredentials,
-		status.StateUnknownError,
-		status.StateTransientDisconnect,
-		status.StateConnecting,
-	} {
-		if state.StateEvent == status {
-			return nil
-		} else if waState.StateEvent == status {
-			return waState
-		} else if m.metaState.StateEvent == status {
-			return &m.metaState
-		}
-	}
-
-	return nil
 }
 
 func (m *MetaClient) updateWAPresence(ctx context.Context, presence waTypes.Presence) error {

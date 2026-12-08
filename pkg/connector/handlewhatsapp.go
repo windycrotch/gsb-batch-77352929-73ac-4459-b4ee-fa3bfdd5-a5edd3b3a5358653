@@ -106,8 +106,9 @@ func (m *MetaClient) e2eeEventHandler(rawEvt any) bool {
 		log.Debug().Msg("Connected to WhatsApp socket")
 		m.e2eeConnectWaiter.Set()
 		m.e2eeLogoutRetried.Store(false)
-		m.waState = status.BridgeState{StateEvent: status.StateConnected}
-		m.sendBridgeState(m.waState)
+		waState := status.BridgeState{StateEvent: status.StateConnected}
+		m.setWAState(waState)
+		m.sendBridgeState(waState)
 		if m.waLastPresence == waTypes.PresenceAvailable {
 			go func() {
 				err := m.updateWAPresence(m.Main.Bridge.BackgroundCtx, waTypes.PresenceAvailable)
@@ -119,23 +120,25 @@ func (m *MetaClient) e2eeEventHandler(rawEvt any) bool {
 	case *events.Disconnected:
 		log.Debug().Msg("Disconnected from WhatsApp socket")
 		m.e2eeConnectWaiter.Clear()
-		m.waState = status.BridgeState{
+		waState := status.BridgeState{
 			StateEvent: status.StateTransientDisconnect,
 			Error:      WADisconnected,
 		}
-		m.sendBridgeState(m.waState)
+		m.setWAState(waState)
+		m.sendBridgeState(waState)
 	case *events.CATRefreshError:
 		if errors.Is(evt.Error, types.ErrPleaseReloadPage) && m.canReconnect() {
 			log.Err(evt.Error).Msg("Got CATRefreshError, reloading page")
 			go m.FullReconnect()
 			return true
 		}
-		m.waState = status.BridgeState{
+		waState := status.BridgeState{
 			StateEvent: status.StateUnknownError,
 			Error:      WACATError,
 			Message:    evt.PermanentDisconnectDescription(),
 		}
-		m.sendBridgeState(m.waState)
+		m.setWAState(waState)
+		m.sendBridgeState(waState)
 		if m.canReconnect() {
 			go m.FullReconnect()
 		} else {
@@ -180,12 +183,13 @@ func (m *MetaClient) e2eeEventHandler(rawEvt any) bool {
 			}
 		}
 
-		m.waState = status.BridgeState{
+		waState := status.BridgeState{
 			StateEvent: status.StateUnknownError,
 			Error:      WAPermanentError,
 			Message:    evt.PermanentDisconnectDescription(),
 		}
-		m.sendBridgeState(m.waState)
+		m.setWAState(waState)
+		m.sendBridgeState(waState)
 		if retryE2EE {
 			m.scheduleE2EEReconnect()
 		}
