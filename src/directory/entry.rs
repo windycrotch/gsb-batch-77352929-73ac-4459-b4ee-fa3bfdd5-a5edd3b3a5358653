@@ -56,7 +56,7 @@ impl AttributeValue {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LdapAttribute {
     pub name: String,
     pub values: Vec<AttributeValue>,
@@ -64,7 +64,7 @@ pub struct LdapAttribute {
     pub syntax: AttributeSyntax,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct LdapEntry {
     pub dn: String,
     pub attributes: HashMap<String, LdapAttribute>,

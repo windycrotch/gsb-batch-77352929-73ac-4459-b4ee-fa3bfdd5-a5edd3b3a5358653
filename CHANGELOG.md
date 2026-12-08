@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Pin each LDAP operation to one immutable directory snapshot so a connection can never mix entries from the old and new directory across a hot reload.
+- Compile reloads off the async runtime and share unchanged entries between snapshots, keeping the accept loop responsive and the two-snapshot memory peak bounded.
+- Drain idle connections immediately on shutdown and honour SIGTERM / Ctrl+Break, so the process exits within the grace period instead of waiting out the idle timeout.
+
+### Added
+
+- `verify/hot_reload_verify.py`: reproducible local harness for session version consistency, failed-reload fallback, shutdown draining, and the latency / memory budgets.
+
 ## [0.2.1](https://github.com/rvben/yamldap/compare/v0.2.0...v0.2.1) - 2026-10-28
 
 ### Fixed

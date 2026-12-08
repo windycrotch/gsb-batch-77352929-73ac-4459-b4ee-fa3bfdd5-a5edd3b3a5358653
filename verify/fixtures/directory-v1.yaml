@@ -1,0 +1,31 @@
+directory:
+  base_dn: dc=example,dc=com
+
+# Version 1: the "old" snapshot.
+# uid=alice and uid=bob authenticate with the passwords below.
+# A marker attribute (description) lets a search distinguish snapshot versions.
+
+entries:
+  - dn: dc=example,dc=com
+    objectClass: [top, domain]
+    dc: example
+
+  - dn: ou=people,dc=example,dc=com
+    objectClass: [top, organizationalUnit]
+    ou: people
+
+  - dn: uid=alice,ou=people,dc=example,dc=com
+    objectClass: [top, person, inetOrgPerson]
+    uid: alice
+    cn: Alice
+    sn: Example
+    userPassword: alice-v1
+    description: "version=1"
+
+  - dn: uid=bob,ou=people,dc=example,dc=com
+    objectClass: [top, person, inetOrgPerson]
+    uid: bob
+    cn: Bob
+    sn: Example
+    userPassword: bob-v1
+    description: "version=1"

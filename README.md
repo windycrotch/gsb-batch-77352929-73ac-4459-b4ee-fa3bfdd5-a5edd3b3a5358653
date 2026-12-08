@@ -172,6 +172,32 @@ load. A failed hot reload leaves the previous complete snapshot active.
 external DN references remain unchanged. RootDSE, bind, search, and returned
 DNs therefore describe the same relocated tree.
 
+### Hot reload consistency
+
+Directory snapshots are immutable. Each LDAP operation captures exactly one
+snapshot when it begins and completes against only that snapshot, so a search
+and a bind in the same session can never observe different directory versions.
+A successful reload compiles the whole new tree off the runtime and installs
+it with a single atomic swap; every operation that starts afterwards sees the
+new version, and an operation already in flight finishes on its old version.
+
+A failed reload (bad syntax or an entry outside the base) is discarded before
+the swap, so the previous complete snapshot keeps serving and open connections
+stay usable; consecutive failures do not accumulate any partial state, and a
+later valid file still switches the server. Unchanged entries are shared
+between the outgoing and incoming snapshots, so the brief period where two
+versions are resident does not duplicate the directory payload.
+
+Shutdown stops accepting new connections first, then drains established ones:
+idle connections close immediately, and an operation already in progress
+completes before the connection closes. Connections still open after the grace
+period are aborted, and the process exits within grace plus one second. `SIGTERM`
+(Unix) and `Ctrl+Break` (Windows) both trigger this path; `Ctrl+C` is always
+honoured.
+
+See `verify/hot_reload_verify.py` for a reproducible harness that exercises
+these guarantees plus the latency and memory budgets.
+
 ### Basic Structure
 ```yaml
 directory:

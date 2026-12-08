@@ -5,10 +5,18 @@ use std::path::Path;
 
 pub async fn parse_directory_file(path: &Path) -> crate::Result<(YamlDirectory, YamlSchema)> {
     let content = tokio::fs::read_to_string(path).await?;
+    parse_directory_content(&content)
+}
+
+/// Parse and validate directory text without performing I/O.
+///
+/// This is the synchronous core of [`parse_directory_file`], usable from a
+/// blocking worker so a reload never stalls the server's async accept loop.
+pub fn parse_directory_content(content: &str) -> crate::Result<(YamlDirectory, YamlSchema)> {
     // Materialize a Value first: serde_norway's Mapping rejects duplicate
     // keys, while deserializing directly into HashMap-backed fields can hide
     // an earlier occurrence.
-    let document: serde_norway::Value = serde_norway::from_str(&content)?;
+    let document: serde_norway::Value = serde_norway::from_str(content)?;
     let yaml_dir: YamlDirectory = serde_norway::from_value(document)?;
 
     // Validate base DN

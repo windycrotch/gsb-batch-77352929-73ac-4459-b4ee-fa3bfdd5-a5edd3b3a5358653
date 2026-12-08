@@ -3,35 +3,50 @@ use super::entry::LdapEntry;
 use super::{DistinguishedName, DnKey};
 use crate::yaml::{YamlDirectory, YamlSchema};
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug)]
 pub struct SearchEntriesResult {
-    pub entries: Vec<LdapEntry>,
+    pub entries: Vec<Arc<LdapEntry>>,
     pub size_limit_exceeded: bool,
     pub time_limit_exceeded: bool,
 }
 
+/// An immutable, fully validated directory snapshot.
+///
+/// Entries are shared with the previous snapshot when a hot reload produces an
+/// identical entry, so holding two snapshots during a switch does not duplicate
+/// the directory payload in memory.
 #[derive(Debug, Clone)]
 pub struct Directory {
     pub base_dn: String,
-    entries: HashMap<DnKey, LdapEntry>,
+    /// The map key is the precomputed semantic DN key, so a search never has
+    /// to re-parse an entry's DN. Entry payloads are shared via `Arc`.
+    entries: HashMap<DnKey, Arc<LdapEntry>>,
+    /// Union of every attribute name in the snapshot, computed once at build
+    /// time so a search never has to rescan the whole directory first.
+    existing_attributes: std::collections::HashSet<String>,
     #[cfg_attr(not(feature = "unstable-internals"), allow(dead_code))]
-    pub schema: YamlSchema,
+    pub schema: Arc<YamlSchema>,
 }
 
 impl Directory {
-    fn empty(base_dn: String, schema: YamlSchema) -> Self {
+    fn empty(base_dn: String, schema: Arc<YamlSchema>) -> Self {
+        let mut existing_attributes = std::collections::HashSet::new();
+        existing_attributes.insert("objectclass".to_string());
+        existing_attributes.insert("dn".to_string());
         Self {
             base_dn,
             entries: HashMap::new(),
+            existing_attributes,
             schema,
         }
     }
 
     #[cfg(test)]
     pub(crate) fn new(base_dn: String, schema: YamlSchema) -> Self {
-        Self::empty(base_dn, schema)
+        Self::empty(base_dn, Arc::new(schema))
     }
 
     #[cfg(test)]
@@ -40,9 +55,20 @@ impl Directory {
             .expect("invalid YAML directory passed to infallible compatibility conversion")
     }
 
+    #[cfg(test)]
     pub(crate) fn try_from_yaml(
         yaml_dir: YamlDirectory,
         schema: YamlSchema,
+    ) -> crate::Result<Self> {
+        Self::try_from_yaml_reusing(yaml_dir, schema, None)
+    }
+
+    /// Compile a new immutable snapshot, reusing entry payloads from `previous`
+    /// whenever the freshly compiled entry is identical.
+    pub(crate) fn try_from_yaml_reusing(
+        yaml_dir: YamlDirectory,
+        schema: YamlSchema,
+        previous: Option<&Directory>,
     ) -> crate::Result<Self> {
         let base_dn = DistinguishedName::parse(&yaml_dir.directory.base_dn)
             .map_err(|error| crate::YamlLdapError::Config(format!("Invalid base DN: {error}")))?;
@@ -51,7 +77,8 @@ impl Directory {
                 "Base DN cannot be empty".to_string(),
             ));
         }
-        let mut dir = Self::empty(yaml_dir.directory.base_dn, schema.clone());
+        let schema = Arc::new(schema);
+        let mut dir = Self::empty(yaml_dir.directory.base_dn, Arc::clone(&schema));
 
         for yaml_entry in yaml_dir.entries {
             let entry = LdapEntry::try_from_yaml(yaml_entry, &schema)?;
@@ -68,7 +95,7 @@ impl Directory {
                 )));
             }
             validate_rdn_values(&entry, &parsed_dn)?;
-            dir.insert_entry(entry)?;
+            dir.insert_entry(entry, previous)?;
         }
 
         Ok(dir)
@@ -76,11 +103,15 @@ impl Directory {
 
     #[cfg(test)]
     pub(crate) fn add_entry(&mut self, entry: LdapEntry) {
-        self.insert_entry(entry)
+        self.insert_entry(entry, None)
             .expect("invalid entry passed to infallible compatibility insertion");
     }
 
-    fn insert_entry(&mut self, entry: LdapEntry) -> crate::Result<()> {
+    fn insert_entry(
+        &mut self,
+        entry: LdapEntry,
+        previous: Option<&Directory>,
+    ) -> crate::Result<()> {
         let parsed_dn = DistinguishedName::parse(&entry.dn).map_err(|error| {
             crate::YamlLdapError::Directory(format!("Invalid entry DN {}: {error}", entry.dn))
         })?;
@@ -91,17 +122,29 @@ impl Directory {
                 entry.dn
             )));
         }
+        let entry = previous
+            .and_then(|previous| previous.entries.get(&dn_key))
+            .filter(|existing| existing.as_ref() == &entry)
+            .map_or_else(|| Arc::new(entry), Arc::clone);
+        for attr_name in entry.attributes.keys() {
+            self.existing_attributes.insert(attr_name.to_lowercase());
+        }
         self.entries.insert(dn_key, entry);
         Ok(())
     }
 
-    pub fn get_entry(&self, dn: &str) -> Option<LdapEntry> {
+    pub fn get_entry(&self, dn: &str) -> Option<Arc<LdapEntry>> {
         let key = DistinguishedName::parse(dn).ok()?.key();
-        self.entries.get(&key).cloned()
+        self.entries.get(&key).map(Arc::clone)
     }
 
     #[cfg(any(test, feature = "unstable-internals"))]
-    pub fn search_entries<F>(&self, base_dn: &str, scope: SearchScope, filter: F) -> Vec<LdapEntry>
+    pub fn search_entries<F>(
+        &self,
+        base_dn: &str,
+        scope: SearchScope,
+        filter: F,
+    ) -> Vec<Arc<LdapEntry>>
     where
         F: Fn(&LdapEntry) -> bool,
     {
@@ -139,15 +182,12 @@ impl Directory {
                 break;
             }
 
-            let Ok(entry_dn) = DistinguishedName::parse(&entry.dn) else {
-                continue;
-            };
             // Check if entry is in scope
             let in_scope = match scope {
                 SearchScope::BaseObject => entry_key == &base_key,
-                SearchScope::SingleLevel => entry_dn.is_direct_child_of(&base_dn),
+                SearchScope::SingleLevel => entry_key.is_direct_child_of(&base_key),
                 SearchScope::WholeSubtree => {
-                    entry_key == &base_key || entry_dn.is_descendant_of(&base_dn)
+                    entry_key == &base_key || entry_key.is_descendant_of(&base_key)
                 }
             };
 
@@ -156,7 +196,7 @@ impl Directory {
                     size_limit_exceeded = true;
                     break;
                 }
-                results.push(entry.clone());
+                results.push(Arc::clone(entry));
             }
         }
 
@@ -174,22 +214,9 @@ impl Directory {
             .unwrap_or(false)
     }
 
-    /// Get all attributes that exist in any entry in the directory
+    /// Get all attributes that exist in any entry in the directory.
     pub fn get_all_existing_attributes(&self) -> std::collections::HashSet<String> {
-        let mut attributes = std::collections::HashSet::new();
-
-        // Always include standard attributes
-        attributes.insert("objectclass".to_string());
-        attributes.insert("dn".to_string());
-
-        // Collect attributes from all entries
-        for entry in self.entries.values() {
-            for attr_name in entry.attributes.keys() {
-                attributes.insert(attr_name.to_lowercase());
-            }
-        }
-
-        attributes
+        self.existing_attributes.clone()
     }
 }
 

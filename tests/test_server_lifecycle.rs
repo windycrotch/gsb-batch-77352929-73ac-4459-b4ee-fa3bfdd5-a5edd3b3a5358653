@@ -1,5 +1,6 @@
 use std::io::Write;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
 use tokio::io::AsyncReadExt;
 use tokio::net::{TcpListener, TcpStream};
@@ -140,4 +141,65 @@ entries:
     let handle = server.start().await.unwrap();
     TcpStream::connect(handle.local_addr()).await.unwrap();
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn shutdown_drains_idle_connections_within_the_grace_period() {
+    let yaml_file = create_yaml_file();
+    let mut limits = ResourceLimits::default();
+    limits.shutdown_grace = Duration::from_secs(2);
+    let server = Server::new(create_test_config(yaml_file.path().to_path_buf()))
+        .await
+        .unwrap()
+        .with_resource_limits(limits)
+        .unwrap();
+    let handle = server.start().await.unwrap();
+
+    // Open an idle connection and then request shutdown. Even though the
+    // idle timeout is minutes away, the connection must be drained promptly.
+    let mut idle = TcpStream::connect(handle.local_addr()).await.unwrap();
+
+    let started = Instant::now();
+    handle.shutdown().await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "idle connection should not consume the whole grace period"
+    );
+
+    let mut byte = [0_u8; 1];
+    let read = tokio::time::timeout(Duration::from_secs(1), idle.read(&mut byte)).await;
+    match read {
+        Ok(Ok(0)) | Ok(Err(_)) => {}
+        other => panic!("idle connection was not closed on shutdown: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn shutdown_rejects_new_connections_and_exits_within_grace_plus_one() {
+    let yaml_file = create_yaml_file();
+    let mut limits = ResourceLimits::default();
+    limits.shutdown_grace = Duration::from_secs(1);
+    let server = Server::new(create_test_config(yaml_file.path().to_path_buf()))
+        .await
+        .unwrap()
+        .with_resource_limits(limits)
+        .unwrap();
+    let handle = server.start().await.unwrap();
+    let address = handle.local_addr();
+
+    // A connection that never sends a request must not delay shutdown.
+    let _held = TcpStream::connect(address).await.unwrap();
+
+    let started = Instant::now();
+    handle.shutdown().await.unwrap();
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "process must exit within grace + 1s"
+    );
+
+    let reconnected = TcpStream::connect(address).await;
+    assert!(
+        reconnected.is_err(),
+        "listener must be closed while/after shutdown"
+    );
 }

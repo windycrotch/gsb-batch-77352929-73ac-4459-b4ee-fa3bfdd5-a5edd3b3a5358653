@@ -50,7 +50,7 @@ pub(crate) fn evaluate_bind(
                 directory.get_entry(dn)
             };
 
-            match auth_handler.authenticate(entry.as_ref(), &password) {
+            match auth_handler.authenticate(entry.as_deref(), &password) {
                 Ok(true) => LdapResult::success(),
                 Ok(false) => LdapResult::error(
                     LdapResultCode::InvalidCredentials,

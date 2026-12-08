@@ -1,0 +1,31 @@
+directory:
+  base_dn: dc=example,dc=com
+
+# Version 2: the "new" snapshot.
+# Alice's and Bob's passwords rotate and the marker changes to version=2, so
+# a search response and a subsequent bind can be checked for version skew.
+
+entries:
+  - dn: dc=example,dc=com
+    objectClass: [top, domain]
+    dc: example
+
+  - dn: ou=people,dc=example,dc=com
+    objectClass: [top, organizationalUnit]
+    ou: people
+
+  - dn: uid=alice,ou=people,dc=example,dc=com
+    objectClass: [top, person, inetOrgPerson]
+    uid: alice
+    cn: Alice
+    sn: Example
+    userPassword: alice-v2
+    description: "version=2"
+
+  - dn: uid=bob,ou=people,dc=example,dc=com
+    objectClass: [top, person, inetOrgPerson]
+    uid: bob
+    cn: Bob
+    sn: Example
+    userPassword: bob-v2
+    description: "version=2"

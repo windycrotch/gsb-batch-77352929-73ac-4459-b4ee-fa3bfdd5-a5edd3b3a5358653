@@ -12,15 +12,29 @@ use tokio::time::timeout;
 use tokio_util::codec::Framed;
 use tracing::{debug, info};
 
+/// Everything a connection task needs besides its socket and shutdown signal.
+pub(crate) struct ConnectionContext {
+    pub directory: DirectoryStore,
+    pub auth_handler: Arc<AuthHandler>,
+    pub ad_compat: bool,
+    pub limits: ResourceLimits,
+    pub blocking_operations: Arc<Semaphore>,
+    pub password_operations: Arc<Semaphore>,
+}
+
 pub(crate) async fn handle_connection(
     socket: TcpStream,
-    directory: DirectoryStore,
-    auth_handler: Arc<AuthHandler>,
-    ad_compat: bool,
-    limits: ResourceLimits,
-    blocking_operations: Arc<Semaphore>,
-    password_operations: Arc<Semaphore>,
+    context: ConnectionContext,
+    shutdown: &mut tokio::sync::watch::Receiver<bool>,
 ) -> crate::Result<()> {
+    let ConnectionContext {
+        directory,
+        auth_handler,
+        ad_compat,
+        limits,
+        blocking_operations,
+        password_operations,
+    } = context;
     let peer_addr = socket.peer_addr()?;
     info!(%peer_addr, "handling LDAP connection");
 
@@ -28,14 +42,33 @@ pub(crate) async fn handle_connection(
     let mut framed = Framed::new(socket, codec);
     let mut session = LdapSession::new();
 
-    loop {
-        let next = timeout(limits.idle_timeout, framed.next())
-            .await
-            .map_err(|_| timed_out("LDAP connection idle timeout"))?;
-        let Some(message) = next else {
-            break;
+    // Wait for the next request or a shutdown signal, whichever comes first.
+    // The request branch is polled first so a query the client already sent is
+    // still answered during a drain; only when no request is pending does the
+    // shutdown signal close the connection. Idle connections therefore leave
+    // immediately instead of waiting out `idle_timeout`.
+    macro_rules! next_request {
+        () => {
+            tokio::select! {
+                biased;
+                next = timeout(limits.idle_timeout, framed.next()) => {
+                    match next {
+                        Err(_) => return Err(timed_out("LDAP connection idle timeout")),
+                        Ok(None) => return Ok(()),
+                        Ok(Some(Err(error))) => return Err(error.into()),
+                        Ok(Some(Ok(message))) => message,
+                    }
+                }
+                _ = shutdown.changed() => {
+                    return Ok(());
+                }
+            }
         };
-        let message = message?;
+    }
+
+    loop {
+        let message = next_request!();
+
         let operation_name = request_name(&message.protocol_op);
         debug!(
             message_id = message.message_id,
@@ -64,6 +97,9 @@ pub(crate) async fn handle_connection(
             .await
             .map_err(|_| unavailable("blocking-operation limiter closed"))?;
 
+        // Capture exactly one immutable snapshot for this operation. The bind
+        // or search that follows therefore observes a single directory version,
+        // never a mix of the old and new snapshot.
         let snapshot = directory.snapshot()?;
         let auth_handler = Arc::clone(&auth_handler);
         let operation_limits = OperationLimits {
@@ -162,20 +198,21 @@ mod tests {
         let limits = ResourceLimits::default();
         let blocking = Arc::new(Semaphore::new(limits.max_blocking_operations));
         let passwords = Arc::new(Semaphore::new(limits.max_password_operations));
+        let (_close_tx, mut close_rx) = tokio::sync::watch::channel(false);
+        let context = ConnectionContext {
+            directory,
+            auth_handler: Arc::new(AuthHandler::new(true)),
+            ad_compat: false,
+            limits,
+            blocking_operations: blocking,
+            password_operations: passwords,
+        };
 
         let server = tokio::spawn(async move {
             let (socket, _) = listener.accept().await.unwrap();
-            handle_connection(
-                socket,
-                directory,
-                Arc::new(AuthHandler::new(true)),
-                false,
-                limits,
-                blocking,
-                passwords,
-            )
-            .await
-            .unwrap();
+            handle_connection(socket, context, &mut close_rx)
+                .await
+                .unwrap();
         });
 
         let mut client = TcpStream::connect(address).await.unwrap();

@@ -350,3 +350,117 @@ async fn rootdse_reports_the_naming_context_without_polluting_directory_searches
         .map(SearchEntry::construct)
         .all(|entry| !entry.dn.is_empty()));
 }
+
+/// After a hot reload, a bind for the stale password must fail with the same
+/// outcome that a subtree search sees: the connection never observes a mix of
+/// the old entries and the new password.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn each_operation_uses_one_complete_snapshot_across_a_reload() {
+    let mut server = TestServer::start(false, true).await;
+    let mut ldap = server.connect().await;
+
+    // Baseline: original password binds, search sees the entry.
+    ldap.simple_bind(USER_DN, ORIGINAL_PASSWORD)
+        .await
+        .unwrap()
+        .success()
+        .unwrap();
+    let (entries, _) = ldap
+        .search(USER_DN, Scope::Base, "(objectClass=*)", vec!["uid"])
+        .await
+        .unwrap()
+        .success()
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+
+    // Publish a valid rotated snapshot.
+    write_directory(&mut server.yaml_file, ROTATED_PASSWORD);
+    wait_until(&mut ldap, USER_DN, ROTATED_PASSWORD).await;
+
+    // The old password no longer authenticates against the new snapshot, and a
+    // sequential search on the very same connection reflects the same version.
+    assert!(ldap
+        .simple_bind(USER_DN, ORIGINAL_PASSWORD)
+        .await
+        .unwrap()
+        .success()
+        .is_err());
+    assert!(ldap
+        .simple_bind(USER_DN, ROTATED_PASSWORD)
+        .await
+        .unwrap()
+        .success()
+        .is_ok());
+    let (entries, _) = ldap
+        .search(USER_DN, Scope::Base, "(objectClass=*)", vec!["uid"])
+        .await
+        .unwrap()
+        .success()
+        .unwrap();
+    assert_eq!(entries.len(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_reloads_never_break_a_live_connection_and_recovery_succeeds() {
+    let mut server = TestServer::start(false, true).await;
+    let mut ldap = server.connect().await;
+
+    ldap.simple_bind(USER_DN, ORIGINAL_PASSWORD)
+        .await
+        .unwrap()
+        .success()
+        .unwrap();
+
+    // Submit several malformed/out-of-bounds files in a row. The server must
+    // keep serving the last good snapshot and the connection must stay usable.
+    let broken_files = [
+        "directory:\n  base_dn: dc=example,dc=com\nentries:\n  - dn: uid=test,dc=example,dc=com\n    objectClass: [top, person]\n    cn: [unterminated\n",
+        "directory:\n  base_dn: dc=example,dc=com\nentries:\n  - dn: uid=out,dc=other,dc=com\n    objectClass: [top, person]\n    cn: out\n    sn: Out\n",
+        "this: is not: a: directory\n",
+    ];
+    for broken in broken_files {
+        server.yaml_file.as_file_mut().set_len(0).unwrap();
+        use std::io::Seek;
+        server.yaml_file.rewind().unwrap();
+        writeln!(server.yaml_file, "{broken}").unwrap();
+        server.yaml_file.flush().unwrap();
+        tokio::time::sleep(Duration::from_millis(700)).await;
+
+        // Still bound and still able to search the original snapshot.
+        let (entries, _) = ldap
+            .search(USER_DN, Scope::Base, "(objectClass=*)", vec!["uid"])
+            .await
+            .unwrap()
+            .success()
+            .unwrap();
+        assert_eq!(entries.len(), 1, "original snapshot must remain served");
+    }
+
+    // A subsequent valid file must still switch the running server.
+    write_directory(&mut server.yaml_file, ROTATED_PASSWORD);
+    wait_until(&mut ldap, USER_DN, ROTATED_PASSWORD).await;
+    assert!(ldap
+        .simple_bind(USER_DN, ROTATED_PASSWORD)
+        .await
+        .unwrap()
+        .success()
+        .is_ok());
+}
+
+async fn wait_until(ldap: &mut ldap3::Ldap, user_dn: &str, password: &str) {
+    let mut bound = false;
+    for _ in 0..100 {
+        if ldap
+            .simple_bind(user_dn, password)
+            .await
+            .unwrap()
+            .success()
+            .is_ok()
+        {
+            bound = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(bound, "hot reload did not publish the new snapshot");
+}

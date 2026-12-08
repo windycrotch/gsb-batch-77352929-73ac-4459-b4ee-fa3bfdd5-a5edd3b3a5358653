@@ -36,6 +36,25 @@ enum DnValue {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct DnKey(Vec<RdnKey>);
 
+impl DnKey {
+    /// True when this key ends with `suffix`, comparing normalized RDN keys
+    /// directly so a hot search loop never re-allocates a parsed DN.
+    pub(crate) fn ends_with(&self, suffix: &DnKey) -> bool {
+        if self.0.len() < suffix.0.len() {
+            return false;
+        }
+        self.0[self.0.len() - suffix.0.len()..] == suffix.0[..]
+    }
+
+    pub(crate) fn is_descendant_of(&self, parent: &DnKey) -> bool {
+        self.0.len() > parent.0.len() && self.ends_with(parent)
+    }
+
+    pub(crate) fn is_direct_child_of(&self, parent: &DnKey) -> bool {
+        self.0.len() == parent.0.len() + 1 && self.ends_with(parent)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct RdnKey(Vec<AvaKey>);
 
@@ -160,10 +179,12 @@ impl DistinguishedName {
         self.rdns.first()
     }
 
+    #[cfg(test)]
     pub fn is_descendant_of(&self, parent: &Self) -> bool {
         self.rdns.len() > parent.rdns.len() && self.has_suffix(parent)
     }
 
+    #[cfg(test)]
     pub fn is_direct_child_of(&self, parent: &Self) -> bool {
         self.rdns.len() == parent.rdns.len() + 1 && self.has_suffix(parent)
     }
@@ -183,12 +204,7 @@ impl DistinguishedName {
     }
 
     fn has_suffix(&self, suffix: &Self) -> bool {
-        let self_key = self.key();
-        let suffix_key = suffix.key();
-        self_key
-            .0
-            .get(self_key.0.len().saturating_sub(suffix_key.0.len())..)
-            == Some(suffix_key.0.as_slice())
+        self.key().ends_with(&suffix.key())
     }
 }
 

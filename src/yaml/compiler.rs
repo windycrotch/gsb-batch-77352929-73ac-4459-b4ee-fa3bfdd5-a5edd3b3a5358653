@@ -11,14 +11,33 @@ pub async fn compile_directory_file(
     path: &Path,
     base_dn_override: Option<&str>,
 ) -> crate::Result<Directory> {
+    compile_directory_file_reusing(path, base_dn_override, None).await
+}
+
+/// Like [`compile_directory_file`], but shares unchanged entry payloads with
+/// `previous` so two snapshots alive at once do not duplicate entries.
+pub async fn compile_directory_file_reusing(
+    path: &Path,
+    base_dn_override: Option<&str>,
+    previous: Option<&Directory>,
+) -> crate::Result<Directory> {
     let (yaml_directory, schema) = parse_directory_file(path).await?;
-    compile_directory(yaml_directory, schema, base_dn_override)
+    compile_directory_reusing(yaml_directory, schema, base_dn_override, previous)
 }
 
 pub fn compile_directory(
+    yaml_directory: YamlDirectory,
+    schema: YamlSchema,
+    base_dn_override: Option<&str>,
+) -> crate::Result<Directory> {
+    compile_directory_reusing(yaml_directory, schema, base_dn_override, None)
+}
+
+pub fn compile_directory_reusing(
     mut yaml_directory: YamlDirectory,
     schema: YamlSchema,
     base_dn_override: Option<&str>,
+    previous: Option<&Directory>,
 ) -> crate::Result<Directory> {
     super::parser::validate_entries(&yaml_directory.entries, &schema)?;
 
@@ -58,7 +77,7 @@ pub fn compile_directory(
         yaml_directory.directory.base_dn = new_base.to_string();
     }
 
-    Directory::try_from_yaml(yaml_directory, schema)
+    Directory::try_from_yaml_reusing(yaml_directory, schema, previous)
 }
 
 fn update_context_root_naming_attributes(

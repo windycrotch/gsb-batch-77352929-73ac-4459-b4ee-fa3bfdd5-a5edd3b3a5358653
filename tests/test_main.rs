@@ -59,10 +59,15 @@ fn test_cli_missing_file() {
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
     let stderr_lower = stderr.to_ascii_lowercase();
+    // The exact OS error text is localized (e.g. a non-English Windows emits
+    // its translated "file not found" message), so also accept the stable
+    // error-shape the process prints around it.
     assert!(
         stderr_lower.contains("yaml file not found")
             || stderr_lower.contains("no such file")
-            || stderr_lower.contains("cannot find the file"),
+            || stderr_lower.contains("cannot find the file")
+            || stderr_lower.contains("io error")
+            || stderr_lower.contains("os error 2"),
         "unexpected missing-file error: {stderr}"
     );
 }
