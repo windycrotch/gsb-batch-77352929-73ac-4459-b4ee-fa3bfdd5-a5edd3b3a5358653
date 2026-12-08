@@ -530,11 +530,11 @@ func (m *Master) HandleMCPToolsCall(w http.ResponseWriter, req MCPRequest) {
 
 	switch params.Name {
 	case "list_instances":
-		var instances []*Instance
+		var instances []*InstanceSnapshot
 		m.Instances.Range(func(_, value any) bool {
 			instance := value.(*Instance)
 			if instance.ID != APIKeyID {
-				instances = append(instances, instance)
+				instances = append(instances, instance.Snapshot())
 			}
 			return true
 		})
@@ -553,9 +553,10 @@ func (m *Master) HandleMCPToolsCall(w http.ResponseWriter, req MCPRequest) {
 			m.WriteMCPError(w, req.ID, -32602, "Invalid params", "instance not found")
 			return
 		}
+		snapshot := instance.Snapshot()
 		m.WriteMCPResponse(w, req.ID, map[string]any{
-			"content":  []map[string]any{{"type": "text", "text": fmt.Sprintf("Instance: %s (%s)", instance.Alias, instance.Status)}},
-			"instance": instance,
+			"content":  []map[string]any{{"type": "text", "text": fmt.Sprintf("Instance: %s (%s)", snapshot.Alias, snapshot.Status)}},
+			"instance": snapshot,
 		})
 	case "create_instance":
 		instanceType, _ := params.Arguments["type"].(string)
@@ -626,21 +627,25 @@ func (m *Master) HandleMCPToolsCall(w http.ResponseWriter, req MCPRequest) {
 			Status:  "stopped",
 			Restart: true,
 			Meta:    Meta{Tags: make(map[string]string)},
-			stopped: make(chan struct{}),
 		}
+		instance.initRuntime()
 		instance.Config = m.GenerateConfigURL(instance)
 		m.Instances.Store(id, instance)
 
-		go m.StartInstance(instance)
+		m.ensureController(instance)
+		if err := m.SubmitAction(instance, "start"); err != nil {
+			m.Logger.Error("create_instance: start failed: %v [%v]", err, id)
+		}
 		go func() {
 			time.Sleep(BaseDuration)
 			m.SaveState()
 		}()
 
-		m.SendSSEEvent("create", instance)
+		snapshot := instance.Snapshot()
+		m.SendSSEEvent("create", snapshot)
 		m.WriteMCPResponse(w, req.ID, map[string]any{
 			"content":  []map[string]any{{"type": "text", "text": fmt.Sprintf("Created instance %s", id)}},
-			"instance": instance,
+			"instance": snapshot,
 		})
 	case "update_instance":
 		id, _ := params.Arguments["id"].(string)
@@ -659,22 +664,36 @@ func (m *Master) HandleMCPToolsCall(w http.ResponseWriter, req MCPRequest) {
 			return
 		}
 
-		if alias, ok := params.Arguments["alias"].(string); ok && alias != "" && instance.Alias != alias {
+		if alias, ok := params.Arguments["alias"].(string); ok && alias != "" {
 			if len(alias) > MaxValueLen {
 				m.WriteMCPError(w, req.ID, -32602, "Invalid params", fmt.Sprintf("alias exceeds max length %d", MaxValueLen))
 				return
 			}
-			instance.Alias = alias
-			m.Instances.Store(id, instance)
-			go m.SaveState()
-			m.SendSSEEvent("update", instance)
+			instance.mu.Lock()
+			changed := instance.Alias != alias
+			if changed {
+				instance.Alias = alias
+			}
+			instance.mu.Unlock()
+			if changed {
+				m.Instances.Store(id, instance)
+				go m.SaveState()
+				m.SendSSEEvent("update", instance.Snapshot())
+			}
 		}
 
-		if restart, ok := params.Arguments["restart"].(bool); ok && instance.Restart != restart {
-			instance.Restart = restart
-			m.Instances.Store(id, instance)
-			go m.SaveState()
-			m.SendSSEEvent("update", instance)
+		if restart, ok := params.Arguments["restart"].(bool); ok {
+			instance.mu.Lock()
+			changed := instance.Restart != restart
+			if changed {
+				instance.Restart = restart
+			}
+			instance.mu.Unlock()
+			if changed {
+				m.Instances.Store(id, instance)
+				go m.SaveState()
+				m.SendSSEEvent("update", instance.Snapshot())
+			}
 		}
 
 		if peer, ok := params.Arguments["peer"].(map[string]any); ok {
@@ -683,25 +702,33 @@ func (m *Master) HandleMCPToolsCall(w http.ResponseWriter, req MCPRequest) {
 					m.WriteMCPError(w, req.ID, -32602, "Invalid params", fmt.Sprintf("peer.sid exceeds max length %d", MaxValueLen))
 					return
 				}
-				instance.Meta.Peer.SID = sid
 			}
 			if peerType, ok := peer["type"].(string); ok {
 				if len(peerType) > MaxValueLen {
 					m.WriteMCPError(w, req.ID, -32602, "Invalid params", fmt.Sprintf("peer.type exceeds max length %d", MaxValueLen))
 					return
 				}
-				instance.Meta.Peer.Type = peerType
 			}
 			if peerAlias, ok := peer["alias"].(string); ok {
 				if len(peerAlias) > MaxValueLen {
 					m.WriteMCPError(w, req.ID, -32602, "Invalid params", fmt.Sprintf("peer.alias exceeds max length %d", MaxValueLen))
 					return
 				}
+			}
+			instance.mu.Lock()
+			if sid, ok := peer["sid"].(string); ok {
+				instance.Meta.Peer.SID = sid
+			}
+			if peerType, ok := peer["type"].(string); ok {
+				instance.Meta.Peer.Type = peerType
+			}
+			if peerAlias, ok := peer["alias"].(string); ok {
 				instance.Meta.Peer.Alias = peerAlias
 			}
+			instance.mu.Unlock()
 			m.Instances.Store(id, instance)
 			go m.SaveState()
-			m.SendSSEEvent("update", instance)
+			m.SendSSEEvent("update", instance.Snapshot())
 		}
 
 		if tags, ok := params.Arguments["tags"].(map[string]any); ok {
@@ -718,15 +745,17 @@ func (m *Master) HandleMCPToolsCall(w http.ResponseWriter, req MCPRequest) {
 				}
 				tagsMap[k] = valStr
 			}
+			instance.mu.Lock()
 			instance.Meta.Tags = tagsMap
+			instance.mu.Unlock()
 			m.Instances.Store(id, instance)
 			go m.SaveState()
-			m.SendSSEEvent("update", instance)
+			m.SendSSEEvent("update", instance.Snapshot())
 		}
 
 		m.WriteMCPResponse(w, req.ID, map[string]any{
 			"content":  []map[string]any{{"type": "text", "text": fmt.Sprintf("Updated instance %s", id)}},
-			"instance": instance,
+			"instance": instance.Snapshot(),
 		})
 	case "control_instance":
 		id, _ := params.Arguments["id"].(string)
@@ -753,6 +782,7 @@ func (m *Master) HandleMCPToolsCall(w http.ResponseWriter, req MCPRequest) {
 		}
 
 		if action == "reset" {
+			instance.mu.Lock()
 			instance.tcpRXReset = instance.TCPRX - instance.tcpRXBase
 			instance.tcpTXReset = instance.TCPTX - instance.tcpTXBase
 			instance.udpRXReset = instance.UDPRX - instance.udpRXBase
@@ -765,16 +795,21 @@ func (m *Master) HandleMCPToolsCall(w http.ResponseWriter, req MCPRequest) {
 			instance.tcpTXBase = 0
 			instance.udpRXBase = 0
 			instance.udpTXBase = 0
+			snapshot := instance.snapshotLocked()
+			instance.mu.Unlock()
 			m.Instances.Store(id, instance)
 			go m.SaveState()
-			m.SendSSEEvent("update", instance)
+			m.SendSSEEvent("update", snapshot)
 		} else {
-			m.ProcessInstanceAction(instance, action)
+			if err := m.SubmitAction(instance, action); err != nil {
+				m.WriteMCPError(w, req.ID, -32602, "Invalid params", err.Error())
+				return
+			}
 		}
 
 		m.WriteMCPResponse(w, req.ID, map[string]any{
 			"content":  []map[string]any{{"type": "text", "text": fmt.Sprintf("Controlled instance %s: %s", id, action)}},
-			"instance": instance,
+			"instance": instance.Snapshot(),
 		})
 	case "set_instance_basic":
 		id, _ := params.Arguments["id"].(string)
@@ -1102,7 +1137,7 @@ func (m *Master) HandleMCPToolsCall(w http.ResponseWriter, req MCPRequest) {
 			return
 		}
 
-		parsedURL, err := url.Parse(instance.Config)
+		parsedURL, err := url.Parse(instance.Snapshot().Config)
 		if err != nil {
 			m.WriteMCPError(w, req.ID, -32602, "Invalid params", "failed to parse config URL")
 			return
@@ -1166,15 +1201,20 @@ func (m *Master) HandleMCPToolsCall(w http.ResponseWriter, req MCPRequest) {
 			return
 		}
 
+		instance.mu.Lock()
+		alreadyDeleted := instance.deleted
 		instance.deleted = true
-		m.Instances.Store(id, instance)
+		snapshot := instance.snapshotLocked()
+		instance.mu.Unlock()
 
-		if instance.Status != "stopped" {
-			m.StopInstance(instance)
+		if !alreadyDeleted {
+			if err := m.submit(instance, opDelete, true); err != nil {
+				m.WriteMCPError(w, req.ID, -32603, "Internal error", err.Error())
+				return
+			}
+			go m.SaveState()
+			m.SendSSEEvent("delete", snapshot)
 		}
-		m.Instances.Delete(id)
-		go m.SaveState()
-		m.SendSSEEvent("delete", instance)
 
 		m.WriteMCPResponse(w, req.ID, map[string]any{
 			"content": []map[string]any{{"type": "text", "text": fmt.Sprintf("Deleted instance %s", id)}},
@@ -1183,17 +1223,17 @@ func (m *Master) HandleMCPToolsCall(w http.ResponseWriter, req MCPRequest) {
 		exportPath := filepath.Join(filepath.Dir(m.StatePath), ExportFileName)
 		var exports []map[string]any
 		m.Instances.Range(func(_, value any) bool {
-			instance := value.(*Instance)
-			if instance.ID != APIKeyID {
+			snap := value.(*Instance).Snapshot()
+			if snap.ID != APIKeyID {
 				exports = append(exports, map[string]any{
-					"alias":   instance.Alias,
-					"url":     instance.URL,
-					"restart": instance.Restart,
-					"meta":    instance.Meta,
-					"tcprx":   instance.TCPRX,
-					"tcptx":   instance.TCPTX,
-					"udprx":   instance.UDPRX,
-					"udptx":   instance.UDPTX,
+					"alias":   snap.Alias,
+					"url":     snap.URL,
+					"restart": snap.Restart,
+					"meta":    snap.Meta,
+					"tcprx":   snap.TCPRX,
+					"tcptx":   snap.TCPTX,
+					"udprx":   snap.UDPRX,
+					"udptx":   snap.UDPTX,
 				})
 			}
 			return true
@@ -1253,8 +1293,8 @@ func (m *Master) HandleMCPToolsCall(w http.ResponseWriter, req MCPRequest) {
 				Status:  "stopped",
 				Restart: true,
 				Meta:    Meta{Tags: make(map[string]string)},
-				stopped: make(chan struct{}),
 			}
+			instance.initRuntime()
 
 			if alias, ok := imp["alias"].(string); ok {
 				instance.Alias = alias
@@ -1282,8 +1322,11 @@ func (m *Master) HandleMCPToolsCall(w http.ResponseWriter, req MCPRequest) {
 
 			instance.Config = m.GenerateConfigURL(instance)
 			m.Instances.Store(id, instance)
+			m.ensureController(instance)
 			if instance.Restart {
-				go m.StartInstance(instance)
+				if err := m.SubmitAction(instance, "start"); err != nil {
+					m.Logger.Error("import_instances: start failed: %v [%v]", err, id)
+				}
 			}
 			created++
 		}

@@ -284,16 +284,15 @@ func (m *Master) Run() {
 }
 
 // MasterShutdown tears down all master resources: closes SSE connections,
-// stops all child-process instances, closes the notify channel, persists
+// stops all child-process instances, persists the pre-shutdown desired
 // state, and shuts down the HTTP server — all bounded by ctx.
 //
-// Performs an ordered shutdown: first notifies all SSE subscribers, then
-// gracefully stops each running instance in parallel using StopInstance.
-// The notify channel is closed to stop the event dispatcher. The instance
-// registry is persisted to disk (GOB format) for crash recovery. Finally,
-// the HTTP server is shut down with the given context deadline. Any errors
-// during persistence or server shutdown are logged but do not prevent
-// continuation of the shutdown sequence.
+// The desired (in-memory) status of every instance is snapshotted before any
+// child process is touched and written to the state file, so restarting the
+// master restores exactly what the operator saw: previously running instances
+// come back, stopped ones stay stopped. Every instance stop runs through its
+// serialized controller (parallel across instances), which guarantees each
+// child is fully reaped — no orphan processes.
 //
 // Parameters:
 //   - ctx: Context with timeout controlling the maximum shutdown duration
@@ -303,33 +302,46 @@ func (m *Master) MasterShutdown(ctx context.Context) error {
 	return m.CommonShutdown(ctx, func() {
 		m.ShutdownSSEConnections()
 
-		var wg sync.WaitGroup
-		m.Instances.Range(func(key, value any) bool {
-			instance := value.(*Instance)
-			if instance.Status != "stopped" && instance.cmd != nil && instance.cmd.Process != nil {
-				wg.Add(1)
-				go func(inst *Instance) {
-					defer wg.Done()
-					m.StopInstance(inst)
-				}(instance)
+		// 1. Stop accepting API requests first so no handler can issue a
+		//    concurrent SaveState that would overwrite the desired state we
+		//    are about to persist. In-flight requests are allowed to finish.
+		if m.Server != nil {
+			if err := m.Server.Shutdown(ctx); err != nil {
+				m.Logger.Error("MasterShutdown: api shutdown error: %v", err)
 			}
+		}
+
+		// 2. Capture desired states before stopping any child process.
+		desired := m.snapshotRegistry()
+
+		// 3. Stop every instance in-band (parallel across controllers). The
+		//    shutdown stop is silent: it reaps the child but never triggers an
+		//    asynchronous SaveState, so the desired snapshot stays authoritative.
+		var wg sync.WaitGroup
+		m.InstanceControllers.Range(func(_, value any) bool {
+			ctrl := value.(*instanceController)
+			wg.Add(1)
+			go func(c *instanceController) {
+				defer wg.Done()
+				c.beginShutdown()
+			}(ctrl)
 			return true
 		})
-
 		wg.Wait()
 
-		close(m.PeriodicDone)
+		// 4. All lifecycle workers have parked; wait for any remaining
+		//    worker goroutines (defensive — beginShutdown already joined).
+		m.WorkerWG.Wait()
 
-		close(m.NotifyChannel)
+		m.periodicStopOnce.Do(func() { close(m.PeriodicDone) })
 
-		if err := m.SaveState(); err != nil {
+		// 5. Persist the pre-shutdown desired state (running stays running).
+		if err := m.SaveStateSnapshot(m.StatePath, desired); err != nil {
 			m.Logger.Error("MasterShutdown: save gob failed: %v", err)
 		} else {
 			m.Logger.Info("Instances saved: %v", m.StatePath)
 		}
 
-		if err := m.Server.Shutdown(ctx); err != nil {
-			m.Logger.Error("MasterShutdown: api shutdown error: %v", err)
-		}
+		m.notifyCloseOnce.Do(func() { close(m.NotifyChannel) })
 	})
 }

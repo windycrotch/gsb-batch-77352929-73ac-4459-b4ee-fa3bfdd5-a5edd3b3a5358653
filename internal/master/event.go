@@ -66,6 +66,9 @@ func (w *InstanceLogWriter) Write(p []byte) (n int, err error) {
 	for scanner.Scan() {
 		line := scanner.Text()
 		if matches := w.CheckPoint.FindStringSubmatch(line); len(matches) == 10 {
+			// All instance mutations happen under the instance lock so the
+			// log writer cannot race with lifecycle transitions or queries.
+			w.Instance.mu.Lock()
 			if mode, err := strconv.ParseInt(matches[1], 10, 32); err == nil {
 				w.Instance.Mode = int32(mode)
 			}
@@ -101,28 +104,47 @@ func (w *InstanceLogWriter) Write(p []byte) (n int, err error) {
 			if w.Instance.Status == "error" {
 				w.Instance.Status = "running"
 			}
+			deleted := w.Instance.deleted
+			snapshot := (*InstanceSnapshot)(nil)
+			if !deleted {
+				snapshot = w.Instance.snapshotLocked()
+			}
+			w.Instance.mu.Unlock()
 
-			if !w.Instance.deleted {
+			if !deleted {
 				w.Master.Instances.Store(w.InstanceID, w.Instance)
-				w.Master.SendSSEEvent("update", w.Instance)
+				w.Master.SendSSEEvent("update", snapshot)
 			}
 			continue
 		}
 
-		if w.Instance.Status != "error" && !w.Instance.deleted &&
-			(strings.Contains(line, "Server error:") || strings.Contains(line, "Client error:")) {
+		w.Instance.mu.Lock()
+		isErrorLine := w.Instance.Status != "error" && !w.Instance.deleted &&
+			(strings.Contains(line, "Server error:") || strings.Contains(line, "Client error:"))
+		if isErrorLine {
 			w.Instance.Status = "error"
 			w.Instance.Ping = 0
 			w.Instance.Pool = 0
 			w.Instance.TCPS = 0
 			w.Instance.UDPS = 0
+		}
+		deleted := w.Instance.deleted
+		var snapshot *InstanceSnapshot
+		if isErrorLine {
+			snapshot = w.Instance.snapshotLocked()
+		}
+		logSnapshot := w.Instance.snapshotLocked()
+		w.Instance.mu.Unlock()
+
+		if isErrorLine {
 			w.Master.Instances.Store(w.InstanceID, w.Instance)
+			w.Master.SendSSEEvent("update", snapshot)
 		}
 
 		fmt.Fprintf(w.Target, "%s [%s]\n", line, w.InstanceID)
 
-		if !w.Instance.deleted {
-			w.Master.SendSSEEvent("log", w.Instance, line)
+		if !deleted {
+			w.Master.SendSSEEvent("log", logSnapshot, line)
 		}
 	}
 
@@ -169,7 +191,7 @@ func (m *Master) HandleSSE(w http.ResponseWriter, r *http.Request) {
 		event := &InstanceEvent{
 			Type:     "initial",
 			Time:     time.Now(),
-			Instance: instance,
+			Snapshot: instance.Snapshot(),
 		}
 
 		data, err := json.Marshal(event)
@@ -215,7 +237,7 @@ func (m *Master) HandleSSE(w http.ResponseWriter, r *http.Request) {
 }
 
 // SendSSEEvent sends an event to the notification channel for broadcasting to all SSE subscribers.
-// It includes the event type, instance state, and optional log messages.
+// It includes the event type, a detached instance snapshot, and optional log messages.
 //
 // Constructs an InstanceEvent with the given type and timestamp. If a log message
 // is provided, it is included in the event (only the first log message is used).
@@ -226,19 +248,22 @@ func (m *Master) HandleSSE(w http.ResponseWriter, r *http.Request) {
 //
 // Parameters:
 //   - eventType: Type of event (e.g., "create", "update", "delete", "log")
-//   - instance: The instance associated with the event
+//   - snapshot: Detached instance state associated with the event (may be nil for shutdown)
 //   - logs: Optional log message(s); only the first is used
-func (m *Master) SendSSEEvent(eventType string, instance *Instance, logs ...string) {
+func (m *Master) SendSSEEvent(eventType string, snapshot *InstanceSnapshot, logs ...string) {
 	event := &InstanceEvent{
 		Type:     eventType,
 		Time:     time.Now(),
-		Instance: instance,
+		Snapshot: snapshot,
 	}
 
 	if len(logs) > 0 {
 		event.Logs = logs[0]
 	}
 
+	// Non-blocking send, guarded against a channel closed during shutdown so
+	// a late lifecycle event can never panic the process.
+	defer func() { _ = recover() }()
 	select {
 	case m.NotifyChannel <- event:
 	default:

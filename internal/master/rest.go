@@ -32,9 +32,9 @@ import (
 func (m *Master) HandleInstances(w http.ResponseWriter, r *http.Request) {
 	switch r.Method {
 	case http.MethodGet:
-		instances := []*Instance{}
+		instances := []*InstanceSnapshot{}
 		m.Instances.Range(func(_, value any) bool {
-			instances = append(instances, value.(*Instance))
+			instances = append(instances, value.(*Instance).Snapshot())
 			return true
 		})
 		WriteJSON(w, http.StatusOK, instances)
@@ -75,21 +75,26 @@ func (m *Master) HandleInstances(w http.ResponseWriter, r *http.Request) {
 			Status:  "stopped",
 			Restart: true,
 			Meta:    Meta{Tags: make(map[string]string)},
-			stopped: make(chan struct{}),
 		}
+		instance.initRuntime()
 
 		instance.Config = m.GenerateConfigURL(instance)
 		m.Instances.Store(id, instance)
 
-		go m.StartInstance(instance)
+		// Register the controller before publishing any start so concurrent
+		// requests are serialized from the very first transition.
+		m.ensureController(instance)
+		if err := m.SubmitAction(instance, "start"); err != nil {
+			m.Logger.Error("HandleInstances: start failed: %v [%v]", err, id)
+		}
 
 		go func() {
 			time.Sleep(BaseDuration)
 			m.SaveState()
 		}()
-		WriteJSON(w, http.StatusCreated, instance)
+		WriteJSON(w, http.StatusCreated, instance.Snapshot())
 
-		m.SendSSEEvent("create", instance)
+		m.SendSSEEvent("create", instance.Snapshot())
 
 	default:
 		HTTPError(w, "Method not allowed", http.StatusMethodNotAllowed)
@@ -136,10 +141,10 @@ func (m *Master) HandleInstanceDetail(w http.ResponseWriter, r *http.Request) {
 
 // HandleGetInstance retrieves and returns the details of a specific instance.
 //
-// Returns the instance as a JSON object with all current state (status, metrics, config).
-// Status 200 on success.
+// Returns a detached snapshot of the instance with all current state (status,
+// metrics, config). Status 200 on success.
 func (m *Master) HandleGetInstance(w http.ResponseWriter, instance *Instance) {
-	WriteJSON(w, http.StatusOK, instance)
+	WriteJSON(w, http.StatusOK, instance.Snapshot())
 }
 
 // HandlePatchInstance partially updates instance configuration including alias, actions, restart policy, and metadata.
@@ -170,20 +175,28 @@ func (m *Master) HandlePatchInstance(w http.ResponseWriter, r *http.Request, id 
 		if id == APIKeyID {
 			if reqData.Action == "restart" {
 				m.ReGenerateAPIKey(instance)
-				m.SendSSEEvent("update", instance)
+				m.SendSSEEvent("update", instance.Snapshot())
 			}
 		} else {
-			if reqData.Alias != "" && instance.Alias != reqData.Alias {
+			if reqData.Alias != "" {
+				instance.mu.Lock()
 				if len(reqData.Alias) > MaxValueLen {
+					instance.mu.Unlock()
 					HTTPError(w, fmt.Sprintf("Instance alias exceeds maximum length %d", MaxValueLen), http.StatusBadRequest)
 					return
 				}
-				instance.Alias = reqData.Alias
-				m.Instances.Store(id, instance)
-				go m.SaveState()
-				m.Logger.Info("Alias updated: %v [%v]", reqData.Alias, instance.ID)
-
-				m.SendSSEEvent("update", instance)
+				changed := instance.Alias != reqData.Alias
+				if changed {
+					instance.Alias = reqData.Alias
+				}
+				snapshot := instance.snapshotLocked()
+				instance.mu.Unlock()
+				if changed {
+					m.Instances.Store(id, instance)
+					go m.SaveState()
+					m.Logger.Info("Alias updated: %v [%v]", reqData.Alias, instance.ID)
+					m.SendSSEEvent("update", snapshot)
+				}
 			}
 
 			if reqData.Action != "" {
@@ -199,6 +212,7 @@ func (m *Master) HandlePatchInstance(w http.ResponseWriter, r *http.Request, id 
 				}
 
 				if reqData.Action == "reset" {
+					instance.mu.Lock()
 					instance.tcpRXReset = instance.TCPRX - instance.tcpRXBase
 					instance.tcpTXReset = instance.TCPTX - instance.tcpTXBase
 					instance.udpRXReset = instance.UDPRX - instance.udpRXBase
@@ -211,23 +225,35 @@ func (m *Master) HandlePatchInstance(w http.ResponseWriter, r *http.Request, id 
 					instance.tcpTXBase = 0
 					instance.udpRXBase = 0
 					instance.udpTXBase = 0
+					snapshot := instance.snapshotLocked()
+					instance.mu.Unlock()
+
 					m.Instances.Store(id, instance)
 					go m.SaveState()
 					m.Logger.Info("Traffic stats reset: 0 [%v]", instance.ID)
-
-					m.SendSSEEvent("update", instance)
+					m.SendSSEEvent("update", snapshot)
 				} else {
-					m.ProcessInstanceAction(instance, reqData.Action)
+					if err := m.SubmitAction(instance, reqData.Action); err != nil {
+						HTTPError(w, fmt.Sprintf("Action rejected: %v", err), http.StatusConflict)
+						return
+					}
 				}
 			}
 
-			if reqData.Restart != nil && instance.Restart != *reqData.Restart {
-				instance.Restart = *reqData.Restart
-				m.Instances.Store(id, instance)
-				go m.SaveState()
-				m.Logger.Info("Restart policy updated: %v [%v]", *reqData.Restart, instance.ID)
-
-				m.SendSSEEvent("update", instance)
+			if reqData.Restart != nil {
+				instance.mu.Lock()
+				changed := instance.Restart != *reqData.Restart
+				if changed {
+					instance.Restart = *reqData.Restart
+				}
+				snapshot := instance.snapshotLocked()
+				instance.mu.Unlock()
+				if changed {
+					m.Instances.Store(id, instance)
+					go m.SaveState()
+					m.Logger.Info("Restart policy updated: %v [%v]", *reqData.Restart, instance.ID)
+					m.SendSSEEvent("update", snapshot)
+				}
 			}
 
 			if reqData.Meta != nil {
@@ -244,7 +270,6 @@ func (m *Master) HandlePatchInstance(w http.ResponseWriter, r *http.Request, id 
 						HTTPError(w, fmt.Sprintf("Meta peer.alias exceeds maximum length %d", MaxValueLen), http.StatusBadRequest)
 						return
 					}
-					instance.Meta.Peer = *reqData.Meta.Peer
 				}
 
 				if reqData.Meta.Tags != nil {
@@ -264,18 +289,26 @@ func (m *Master) HandlePatchInstance(w http.ResponseWriter, r *http.Request, id 
 						}
 						seen[key] = true
 					}
+				}
+
+				instance.mu.Lock()
+				if reqData.Meta.Peer != nil {
+					instance.Meta.Peer = *reqData.Meta.Peer
+				}
+				if reqData.Meta.Tags != nil {
 					instance.Meta.Tags = reqData.Meta.Tags
 				}
+				snapshot := instance.snapshotLocked()
+				instance.mu.Unlock()
 
 				m.Instances.Store(id, instance)
 				go m.SaveState()
 				m.Logger.Info("Meta updated [%v]", instance.ID)
-				m.SendSSEEvent("update", instance)
+				m.SendSSEEvent("update", snapshot)
 			}
-
 		}
 	}
-	WriteJSON(w, http.StatusOK, instance)
+	WriteJSON(w, http.StatusOK, instance.Snapshot())
 }
 
 // HandlePutInstance replaces the instance URL configuration and restarts the instance with new settings.
@@ -317,56 +350,77 @@ func (m *Master) HandlePutInstance(w http.ResponseWriter, r *http.Request, id st
 
 	enhancedURL := m.EnhanceURL(reqData.URL, instanceType)
 
+	instance.mu.Lock()
 	if instance.URL == enhancedURL {
+		instance.mu.Unlock()
 		HTTPError(w, "Instance URL conflict", http.StatusConflict)
 		return
 	}
 
-	if instance.Status != "stopped" {
-		m.StopInstance(instance)
-		time.Sleep(BaseDuration)
-	}
-
+	wasRunning := instance.Status == "running"
 	instance.URL = enhancedURL
 	instance.Type = instanceType
 	instance.Config = m.GenerateConfigURL(instance)
-
 	instance.Status = "stopped"
+	snapshot := instance.snapshotLocked()
+	instance.mu.Unlock()
+
 	m.Instances.Store(id, instance)
 
-	go m.StartInstance(instance)
+	// Serialized stop-then-start through the controller: the old child is
+	// fully reaped before the new one is spawned, and concurrent actions stay
+	// FIFO-ordered.
+	if wasRunning {
+		if err := m.submit(instance, opStop, true); err != nil {
+			HTTPError(w, fmt.Sprintf("Stop failed: %v", err), http.StatusInternalServerError)
+			return
+		}
+		if err := m.submit(instance, opStart, true); err != nil {
+			HTTPError(w, fmt.Sprintf("Start failed: %v", err), http.StatusInternalServerError)
+			return
+		}
+	}
 
 	go func() {
 		time.Sleep(BaseDuration)
 		m.SaveState()
 	}()
-	WriteJSON(w, http.StatusOK, instance)
+	WriteJSON(w, http.StatusOK, snapshot)
 
-	m.Logger.Info("Instance URL updated: %v [%v]", instance.URL, instance.ID)
+	m.Logger.Info("Instance URL updated: %v [%v]", enhancedURL, instance.ID)
 }
 
 // HandleDeleteInstance removes an instance from the master, stops it if running, and notifies subscribers.
 //
-// Forbidden for the API key instance (403 Forbidden). Marks the instance as deleted,
-// stops it if running (this suppresses further log events), removes it from the registry,
-// and persists the new state. Responds with 204 No Content. An SSE "delete" event is sent
-// to notify subscribers of the removal.
+// Forbidden for the API key instance (403 Forbidden). The instance is tombstoned
+// and a delete op is enqueued on its controller, which stops and reaps the child
+// process before removing the registry entry and the controller itself. Because
+// every lifecycle op checks the tombstone first, a start racing with deletion can
+// never resurrect the instance or spawn an orphan process. Responds with 204 No
+// Content and sends an SSE "delete" event.
 func (m *Master) HandleDeleteInstance(w http.ResponseWriter, id string, instance *Instance) {
 	if id == APIKeyID {
 		HTTPError(w, "Forbidden: API Key", http.StatusForbidden)
 		return
 	}
 
+	instance.mu.Lock()
+	alreadyDeleted := instance.deleted
 	instance.deleted = true
-	m.Instances.Store(id, instance)
+	snapshot := instance.snapshotLocked()
+	instance.mu.Unlock()
 
-	if instance.Status != "stopped" {
-		m.StopInstance(instance)
+	if !alreadyDeleted {
+		// Synchronous: the process (if any) is stopped and reaped, and the
+		// registry entry removed, before the response returns.
+		if err := m.submit(instance, opDelete, true); err != nil {
+			HTTPError(w, fmt.Sprintf("Delete failed: %v", err), http.StatusInternalServerError)
+			return
+		}
+		go m.SaveState()
+		m.SendSSEEvent("delete", snapshot)
 	}
-	m.Instances.Delete(id)
-	go m.SaveState()
 	w.WriteHeader(http.StatusNoContent)
-	m.SendSSEEvent("delete", instance)
 }
 
 // HandleInfo handles REST API requests for retrieving and updating master information and alias.

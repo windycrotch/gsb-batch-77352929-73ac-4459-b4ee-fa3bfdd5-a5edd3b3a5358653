@@ -1,17 +1,14 @@
-// instance.go manages the lifecycle of nodepass child-process instances:
-// starting, stopping, monitoring, URL generation, and configuration updates.
+// instance.go manages configuration-level concerns of nodepass child-process
+// instances: URL generation and configuration updates. The concurrent
+// start/stop/restart lifecycle lives in lifecycle.go and is serialized per
+// instance by an instanceController.
 package master
 
 import (
-	"context"
 	"fmt"
 	"net/url"
-	"os"
-	"os/exec"
-	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 
 	"github.com/NodePassProject/nodepass/internal/common"
@@ -20,236 +17,16 @@ import (
 // FindInstance retrieves an instance from the master's instance map by ID.
 // Returns the instance and a boolean indicating whether it was found.
 //
-// Performs a thread-safe lookup in the Instances sync.Map. The returned
-// instance pointer should not be modified directly; use the update methods
-// and re-store the instance in the map to ensure changes are persisted.
-//
-// Parameters:
-//   - id: The unique instance identifier
-//
-// Returns the instance pointer (if found) and a boolean (true if found, false otherwise).
+// Performs a thread-safe lookup in the Instances sync.Map. Mutable fields of
+// the returned instance must only be accessed through its locked accessors
+// (GetStatus, Snapshot, ...) or while holding its mu lock; lifecycle changes
+// must be submitted via SubmitAction.
 func (m *Master) FindInstance(id string) (*Instance, bool) {
 	value, exists := m.Instances.Load(id)
 	if !exists {
 		return nil, false
 	}
 	return value.(*Instance), true
-}
-
-// StartInstance starts a nodepass instance as a subprocess, capturing its output and
-// managing its lifecycle. It validates the instance state and initializes metric tracking.
-//
-// Checks that the instance is in "stopped" status before starting. Saves the current
-// traffic counters as base values for delta calculations. Forks a child process running
-// the nodepass binary with the instance URL as the argument. The child's stdout and
-// stderr are attached to an InstanceLogWriter that parses metrics and forwards logs.
-// A context.WithCancel is used to allow graceful termination. On startup success, the
-// instance status is set to "running" and MonitorInstance is started in a goroutine.
-// On failure, the status is set to "error". The instance is stored back in the registry
-// and an SSE update event is sent to all subscribers.
-//
-// Parameters:
-//   - instance: The instance to start (must be in stopped status)
-func (m *Master) StartInstance(instance *Instance) {
-	if value, exists := m.Instances.Load(instance.ID); exists {
-		instance = value.(*Instance)
-		if instance.Status != "stopped" {
-			return
-		}
-	}
-
-	instance.tcpRXBase = instance.TCPRX
-	instance.tcpTXBase = instance.TCPTX
-	instance.udpRXBase = instance.UDPRX
-	instance.udpTXBase = instance.UDPTX
-
-	execPath, err := os.Executable()
-	if err != nil {
-		m.Logger.Error("StartInstance: get path failed: %v [%v]", err, instance.ID)
-		instance.Status = "error"
-		m.Instances.Store(instance.ID, instance)
-		m.SendSSEEvent("update", instance)
-		return
-	}
-
-	ctx, cancel := context.WithCancel(context.Background())
-	cmd := exec.CommandContext(ctx, execPath, instance.URL)
-	instance.cancelFunc = cancel
-
-	writer := NewInstanceLogWriter(instance.ID, instance, os.Stdout, m)
-	cmd.Stdout, cmd.Stderr = writer, writer
-
-	m.Logger.Info("Instance starting: %v [%v]", instance.URL, instance.ID)
-
-	if err := cmd.Start(); err != nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
-		if err != nil {
-			m.Logger.Error("StartInstance: instance error: %v [%v]", err, instance.ID)
-		} else {
-			m.Logger.Error("StartInstance: instance start failed [%v]", instance.ID)
-		}
-		instance.Status = "error"
-		m.Instances.Store(instance.ID, instance)
-		m.SendSSEEvent("update", instance)
-		cancel()
-		return
-	}
-
-	instance.cmd = cmd
-	instance.Status = "running"
-	go m.MonitorInstance(instance, cmd)
-
-	m.Instances.Store(instance.ID, instance)
-
-	m.SendSSEEvent("update", instance)
-}
-
-// MonitorInstance continuously monitors an instance process and updates its status.
-// It listens for process exit, context cancellation, and periodic checkpoints to detect unresponsive states.
-//
-// Waits for the process to exit via cmd.Wait(). If the process exits normally or with
-// error, the instance status is updated (to "stopped" on success or "error" on failure).
-// If the instance.stopped channel is closed (by StopInstance), this function returns.
-// Periodically checks if a CHECK_POINT event has been received; if not within 3 times
-// the report interval, marks the instance as "error" (indicating unresponsiveness).
-// Status changes are persisted via SendSSEEvent to notify subscribers.
-//
-// Parameters:
-//   - instance: The instance to monitor
-//   - cmd: The exec.Cmd for the child process
-func (m *Master) MonitorInstance(instance *Instance, cmd *exec.Cmd) {
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
-
-	for {
-		select {
-		case <-instance.stopped:
-			return
-		case err := <-done:
-			if value, exists := m.Instances.Load(instance.ID); exists {
-				instance = value.(*Instance)
-				if instance.Status == "running" {
-					if err != nil {
-						m.Logger.Error("MonitorInstance: instance error: %v [%v]", err, instance.ID)
-						instance.Status = "error"
-					} else {
-						instance.Status = "stopped"
-					}
-					m.Instances.Store(instance.ID, instance)
-					m.SendSSEEvent("update", instance)
-				}
-			}
-			return
-		case <-time.After(common.ReportInterval):
-			if !instance.lastCheckPoint.IsZero() && time.Since(instance.lastCheckPoint) > 3*common.ReportInterval {
-				instance.Status = "error"
-				m.Instances.Store(instance.ID, instance)
-				m.SendSSEEvent("update", instance)
-			}
-		}
-	}
-}
-
-// StopInstance gracefully stops an instance process with force kill timeout.
-// It checks the instance status, sends termination signals, waits for process exit,
-// and updates the instance status accordingly.
-//
-// If already stopped, returns immediately. Closes the instance.stopped channel to signal
-// MonitorInstance to return. Sends SIGTERM (or SIGINT on Windows) to the process and
-// cancels the context to initiate graceful shutdown. Waits for the process to exit
-// within GracefulTimeout (5s); if timeout expires, sends SIGKILL. Resets all metric
-// counters (ping, pool, TCP/UDP connection counts) to 0. A new stopped channel is
-// allocated for potential future restarts. The instance state is persisted and an
-// SSE update event is sent to subscribers.
-//
-// Parameters:
-//   - instance: The instance to stop
-func (m *Master) StopInstance(instance *Instance) {
-	if instance.Status == "stopped" {
-		return
-	}
-
-	if instance.cmd == nil || instance.cmd.Process == nil {
-		instance.Status = "stopped"
-		m.Instances.Store(instance.ID, instance)
-		m.SendSSEEvent("update", instance)
-		return
-	}
-
-	select {
-	case <-instance.stopped:
-	default:
-		close(instance.stopped)
-	}
-
-	process := instance.cmd.Process
-	if runtime.GOOS == "windows" {
-		process.Signal(os.Interrupt)
-	} else {
-		process.Signal(syscall.SIGTERM)
-	}
-
-	if instance.cancelFunc != nil {
-		instance.cancelFunc()
-	}
-
-	done := make(chan struct{})
-	go func() {
-		process.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		m.Logger.Info("Instance stopped [%v]", instance.ID)
-	case <-time.After(GracefulTimeout):
-		process.Kill()
-		<-done
-		m.Logger.Warn("Instance force killed [%v]", instance.ID)
-	}
-
-	instance.Status = "stopped"
-	instance.stopped = make(chan struct{})
-	instance.cancelFunc = nil
-	instance.Ping = 0
-	instance.Pool = 0
-	instance.TCPS = 0
-	instance.UDPS = 0
-	m.Instances.Store(instance.ID, instance)
-
-	go m.SaveState()
-
-	m.SendSSEEvent("update", instance)
-}
-
-// ProcessInstanceAction executes the specified action (start/stop/restart) on an instance.
-// It validates the instance state and calls the corresponding method to perform the action.
-//
-// Routes actions to the appropriate handler methods in a non-blocking manner (using
-// goroutines for stop/start/restart operations). Validates that the instance can
-// perform the action (e.g., only starts if stopped, only stops if not stopped).
-// The restart action is asynchronous: stops the instance, waits BaseDuration,
-// then starts it again.
-//
-// Parameters:
-//   - instance: The instance to control
-//   - action: One of "start", "stop", or "restart"
-func (m *Master) ProcessInstanceAction(instance *Instance, action string) {
-	switch action {
-	case "start":
-		if instance.Status == "stopped" {
-			go m.StartInstance(instance)
-		}
-	case "stop":
-		if instance.Status != "stopped" {
-			go m.StopInstance(instance)
-		}
-	case "restart":
-		go func() {
-			m.StopInstance(instance)
-			time.Sleep(BaseDuration)
-			m.StartInstance(instance)
-		}()
-	}
 }
 
 // ReGenerateAPIKey generates a new API key and notifies all SSE clients.
@@ -263,9 +40,12 @@ func (m *Master) ProcessInstanceAction(instance *Instance, action string) {
 // Parameters:
 //   - instance: The API key instance (usually the special APIKeyID entry)
 func (m *Master) ReGenerateAPIKey(instance *Instance) {
-	instance.URL = GenerateAPIKey()
+	instance.mu.Lock()
+	newKey := GenerateAPIKey()
+	instance.URL = newKey
+	instance.mu.Unlock()
 	m.Instances.Store(APIKeyID, instance)
-	fmt.Printf("%s  \033[32mINFO\033[0m  API Key regenerated: %v\n", time.Now().Format("2006-01-02 15:04:05.000"), instance.URL)
+	fmt.Printf("%s  \033[32mINFO\033[0m  API Key regenerated: %v\n", time.Now().Format("2006-01-02 15:04:05.000"), newKey)
 	go m.SaveState()
 	go m.ShutdownSSEConnections()
 }
@@ -456,12 +236,12 @@ func (m *Master) GenerateConfigURL(instance *Instance) string {
 // stops the running instance if necessary, and restarts it with the new configuration.
 //
 // Parses the instance's current URL and applies updates to the URL components or query
-// parameters. Supports updating "type" (scheme), "pool" (query type), "password" (auth), "tunnel_address",
-// "tunnel_port", "target_address", "target_port", "targets" (path), and any query
-// parameters. Query parameter values are replaced or deleted (if empty). Validates that
-// the type is "client" or "server". Returns an error if no changes are detected.
-// Stops the instance if running, replaces the URL, regenerates the config, and restarts.
-// The new state is persisted asynchronously and an SSE update event is sent.
+// parameters. Supports updating "type" (scheme), "pool" (query type), "password" (auth),
+// "tunnel_address", "tunnel_port", "target_address", "target_port", "targets" (path),
+// and any query parameters. Query parameter values are replaced or deleted (if empty).
+// Validates that the type is "client" or "server". Returns an error if no changes are
+// detected. All lifecycle transitions go through the per-instance controller so the
+// stop/start sequence cannot interleave with concurrent actions.
 //
 // Parameters:
 //   - instance: The instance to update
@@ -469,8 +249,10 @@ func (m *Master) GenerateConfigURL(instance *Instance) string {
 //
 // Returns an error if the URL is invalid, type is invalid, or no changes detected.
 func (m *Master) SetInstanceURL(instance *Instance, updates map[string]string) error {
+	instance.mu.Lock()
 	parsedURL, err := url.Parse(instance.URL)
 	if err != nil {
+		instance.mu.Unlock()
 		return fmt.Errorf("SetInstanceURL: invalid URL format: %w", err)
 	}
 
@@ -480,6 +262,7 @@ func (m *Master) SetInstanceURL(instance *Instance, updates map[string]string) e
 		switch key {
 		case "type":
 			if value != "client" && value != "server" {
+				instance.mu.Unlock()
 				return fmt.Errorf("SetInstanceURL: invalid type: must be 'client' or 'server'")
 			}
 			parsedURL.Scheme = value
@@ -525,20 +308,30 @@ func (m *Master) SetInstanceURL(instance *Instance, updates map[string]string) e
 	newURL := parsedURL.String()
 
 	if newURL == instance.URL {
+		instance.mu.Unlock()
 		return fmt.Errorf("SetInstanceURL: no changes detected")
 	}
 
-	if instance.Status != "stopped" {
-		m.StopInstance(instance)
-		time.Sleep(BaseDuration)
-	}
-
+	wasRunning := instance.Status == "running"
 	instance.URL = newURL
 	instance.Config = m.GenerateConfigURL(instance)
 	instance.Status = "stopped"
+	instance.mu.Unlock()
+
 	m.Instances.Store(instance.ID, instance)
 
-	go m.StartInstance(instance)
+	// Serialized through the controller: the stop fully reaps any existing
+	// child before the restart spawns the new one, so two processes can never
+	// coexist, and a concurrently submitted stop still wins (FIFO).
+	if wasRunning {
+		if err := m.submit(instance, opStop, true); err != nil {
+			return err
+		}
+		if err := m.submit(instance, opStart, true); err != nil {
+			return err
+		}
+	}
+
 	go func() {
 		time.Sleep(BaseDuration)
 		m.SaveState()

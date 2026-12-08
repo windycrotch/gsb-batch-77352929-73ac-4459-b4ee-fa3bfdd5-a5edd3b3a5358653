@@ -48,55 +48,217 @@ type Master struct {
 	TCPingSem     chan struct{}       // semaphore limiting concurrent TCPing operations
 	StartTime     time.Time           // when this Master instance started
 	PeriodicDone  chan struct{}       // closed when background periodic tasks finish
+
+	// InstanceControllers holds the per-instance lifecycle serializer, keyed by
+	// instance ID. Every start/stop/restart/delete op goes through the controller,
+	// which guarantees one-at-a-time transitions and at most one live child process
+	// per instance. Lifecycle goroutines (workers) register on WorkerWG so that
+	// master shutdown can deterministically wait for all of them to finish.
+	InstanceControllers sync.Map // id → *instanceController
+	WorkerWG            sync.WaitGroup
+
+	// Once-guards make channel teardown idempotent during shutdown.
+	periodicStopOnce sync.Once
+	notifyCloseOnce  sync.Once
+
+	// newInstanceCommand builds the child process command for an instance.
+	// Overridable in tests to run a local sample binary instead of the
+	// nodepass executable.
+	newInstanceCommand func(instance *Instance) (*exec.Cmd, error)
 }
 
 // Instance represents a single managed tunnel (client or server). It is
-// serialised to/from the state file and returned by the REST/MCP APIs.
-// Runtime-only fields (Cmd, Stopped, CancelFunc) are not persisted.
+// serialised to/from the state file and returned by the REST/MCP APIs through
+// detached InstanceSnapshot values.
 //
 // Exported fields are serialized to JSON and GOB for API responses and state persistence.
 // Metrics (Mode, Ping, Pool, TCPS/UDPS, TCPRX/TCPTX/UDPRX/UDPTX) are updated from
 // CHECK_POINT events parsed from instance log output. Traffic counters (TCPRX, etc.)
 // are delta-based, calculated from base values and reset values to allow counters to wrap.
-// Status can be "running", "stopped", or "error". Restart flag controls auto-restart behavior.
-// Config is a complete URL with all parameters filled in from master defaults and instance
-// settings, sent to clients for configuration. Runtime fields are re-initialized on load:
-//   - cmd: The child process handle
-//   - stopped: Channel signaling instance shutdown
-//   - deleted: Flag indicating the instance is marked for removal
-//   - cancelFunc: Function to cancel the process context
-//   - lastCheckPoint: Timestamp of last CHECK_POINT event (for heartbeat detection)
+// Status can be "running", "stopped", or "error". Restart flag controls whether the
+// instance is auto-started when the master loads its state. Config is a complete URL
+// with all parameters filled in from master defaults and instance settings.
+//
+// Every mutable field is guarded by mu. The unexported runtime fields below are not
+// persisted and are re-initialized on load via initRuntime:
+//   - controller: the per-instance lifecycle serializer (worker goroutine)
+//   - cmd/cancelFunc: the single live child process and its cancellation
+//   - lastCheckPoint: timestamp of the last CHECK_POINT (heartbeat watchdog)
+//   - deleted: tombstone flag preventing resurrection after deletion
 type Instance struct {
-	ID             string `json:"id"`
-	Alias          string `json:"alias"`
-	Type           string `json:"type"`
-	Status         string `json:"status"`
-	URL            string `json:"url"`
-	Config         string `json:"config"`
-	Restart        bool   `json:"restart"`
-	Meta           Meta   `json:"meta"`
-	Mode           int32  `json:"mode"`
-	Ping           int32  `json:"ping"`
-	Pool           int32  `json:"pool"`
-	TCPS           int32  `json:"tcps"`
-	UDPS           int32  `json:"udps"`
-	TCPRX          uint64 `json:"tcprx"`
-	TCPTX          uint64 `json:"tcptx"`
-	UDPRX          uint64 `json:"udprx"`
-	UDPTX          uint64 `json:"udptx"`
-	tcpRXBase      uint64
-	tcpTXBase      uint64
-	udpRXBase      uint64
-	udpTXBase      uint64
-	tcpRXReset     uint64
-	tcpTXReset     uint64
-	udpRXReset     uint64
-	udpTXReset     uint64
+	ID      string `json:"id"`
+	Alias   string `json:"alias"`
+	Type    string `json:"type"`
+	Status  string `json:"status"`
+	URL     string `json:"url"`
+	Config  string `json:"config"`
+	Restart bool   `json:"restart"`
+	Meta    Meta   `json:"meta"`
+	Mode    int32  `json:"mode"`
+	Ping    int32  `json:"ping"`
+	Pool    int32  `json:"pool"`
+	TCPS    int32  `json:"tcps"`
+	UDPS    int32  `json:"udps"`
+	TCPRX   uint64 `json:"tcprx"`
+	TCPTX   uint64 `json:"tcptx"`
+	UDPRX   uint64 `json:"udprx"`
+	UDPTX   uint64 `json:"udptx"`
+
+	// mu guards every mutable field of the instance (exported and
+	// unexported). All reads/writes outside of pure initialization go through
+	// Status()/setStatus()/Snapshot() or hold mu, so the REST query path, SSE
+	// broadcasts, the log writer, and the lifecycle worker can never observe a
+	// torn or contradictory state.
+	mu sync.RWMutex
+
+	// controller is the per-instance operation serializer. All lifecycle
+	// transitions are executed by its single worker goroutine, which is the
+	// only code allowed to spawn or kill the child process.
+	controller *instanceController
+
+	// --- traffic accounting deltas (not persisted) ---
+	tcpRXBase  uint64
+	tcpTXBase  uint64
+	udpRXBase  uint64
+	udpTXBase  uint64
+	tcpRXReset uint64
+	tcpTXReset uint64
+	udpRXReset uint64
+	udpTXReset uint64
+
+	// --- child-process runtime state, touched only by the worker ---
 	cmd            *exec.Cmd
-	stopped        chan struct{}
-	deleted        bool
 	cancelFunc     context.CancelFunc
-	lastCheckPoint time.Time
+	lastCheckPoint time.Time // guarded by mu; timestamp of last CHECK_POINT
+	deleted        bool      // guarded by mu; deletion tombstone
+}
+
+// InstanceSnapshot is a lock-free, serializable copy of the persisted Instance
+// fields. It is used for JSON API responses and GOB state persistence so that
+// encoding never races with concurrent in-memory updates.
+type InstanceSnapshot struct {
+	ID      string `json:"id"`
+	Alias   string `json:"alias"`
+	Type    string `json:"type"`
+	Status  string `json:"status"`
+	URL     string `json:"url"`
+	Config  string `json:"config"`
+	Restart bool   `json:"restart"`
+	Meta    Meta   `json:"meta"`
+	Mode    int32  `json:"mode"`
+	Ping    int32  `json:"ping"`
+	Pool    int32  `json:"pool"`
+	TCPS    int32  `json:"tcps"`
+	UDPS    int32  `json:"udps"`
+	TCPRX   uint64 `json:"tcprx"`
+	TCPTX   uint64 `json:"tcptx"`
+	UDPRX   uint64 `json:"udprx"`
+	UDPTX   uint64 `json:"udptx"`
+}
+
+// GetStatus returns the instance status under the read lock. Safe for
+// concurrent use from HTTP handlers, SSE, and the worker.
+func (ins *Instance) GetStatus() string {
+	ins.mu.RLock()
+	defer ins.mu.RUnlock()
+	return ins.Status
+}
+
+// IsDeleted reports whether the instance has been tombstoned.
+func (ins *Instance) IsDeleted() bool {
+	ins.mu.RLock()
+	defer ins.mu.RUnlock()
+	return ins.deleted
+}
+
+// setStatus updates the status under the write lock. Callers that need to
+// mutate several fields atomically hold mu directly instead.
+func (ins *Instance) setStatus(status string) {
+	ins.mu.Lock()
+	ins.Status = status
+	ins.mu.Unlock()
+}
+
+// snapshotLocked builds a detached snapshot while the caller already holds
+// ins.mu (read or write lock).
+func (ins *Instance) snapshotLocked() *InstanceSnapshot {
+	var tags map[string]string
+	if ins.Meta.Tags != nil {
+		tags = make(map[string]string, len(ins.Meta.Tags))
+		for k, v := range ins.Meta.Tags {
+			tags[k] = v
+		}
+	}
+	return &InstanceSnapshot{
+		ID:      ins.ID,
+		Alias:   ins.Alias,
+		Type:    ins.Type,
+		Status:  ins.Status,
+		URL:     ins.URL,
+		Config:  ins.Config,
+		Restart: ins.Restart,
+		Meta:    Meta{Peer: ins.Meta.Peer, Tags: tags},
+		Mode:    ins.Mode,
+		Ping:    ins.Ping,
+		Pool:    ins.Pool,
+		TCPS:    ins.TCPS,
+		UDPS:    ins.UDPS,
+		TCPRX:   ins.TCPRX,
+		TCPTX:   ins.TCPTX,
+		UDPRX:   ins.UDPRX,
+		UDPTX:   ins.UDPTX,
+	}
+}
+
+// Snapshot returns a detached copy of all persisted fields. The Meta.Tags map
+// is deep-copied so callers can serialize without holding the lock.
+func (ins *Instance) Snapshot() *InstanceSnapshot {
+	ins.mu.RLock()
+	defer ins.mu.RUnlock()
+	return ins.snapshotLocked()
+}
+
+// applySnapshot restores persisted fields (used when loading state). Runtime
+// fields are initialized separately via initRuntime.
+func (ins *Instance) applySnapshot(snap *InstanceSnapshot) {
+	ins.mu.Lock()
+	defer ins.mu.Unlock()
+	ins.ID = snap.ID
+	ins.Alias = snap.Alias
+	ins.Type = snap.Type
+	ins.Status = snap.Status
+	ins.URL = snap.URL
+	ins.Config = snap.Config
+	ins.Restart = snap.Restart
+	ins.Meta = snap.Meta
+	ins.Mode = snap.Mode
+	ins.Ping = snap.Ping
+	ins.Pool = snap.Pool
+	ins.TCPS = snap.TCPS
+	ins.UDPS = snap.UDPS
+	ins.TCPRX = snap.TCPRX
+	ins.TCPTX = snap.TCPTX
+	ins.UDPRX = snap.UDPRX
+	ins.UDPTX = snap.UDPTX
+}
+
+// initRuntime resets all non-persisted process/runtime fields. Called when an
+// instance is created or loaded from disk. Safe because the worker has not
+// started (or the instance is not yet published).
+func (ins *Instance) initRuntime() {
+	ins.controller = nil
+	ins.tcpRXBase = 0
+	ins.tcpTXBase = 0
+	ins.udpRXBase = 0
+	ins.udpTXBase = 0
+	ins.tcpRXReset = 0
+	ins.tcpTXReset = 0
+	ins.udpRXReset = 0
+	ins.udpTXReset = 0
+	ins.cmd = nil
+	ins.cancelFunc = nil
+	ins.lastCheckPoint = time.Time{}
+	ins.deleted = false
 }
 
 // Meta carries optional peer-linkage and free-form tag metadata for an Instance.
@@ -146,15 +308,16 @@ type InstanceLogWriter struct {
 //
 // Type categorizes the event: "initial" (initial state on SSE connection), "create" (new instance),
 // "update" (status/metric change), "delete" (instance removed), "log" (new log line), or
-// "shutdown" (master shutting down). Time records when the event occurred. Instance is the
-// current state snapshot at the time of the event. Logs contains a single log line if Type is
+// "shutdown" (master shutting down). Time records when the event occurred. Snapshot is a
+// detached, lock-free view of the instance at the time of the event, so SSE serialization can
+// never race with concurrent writes. Logs contains a single log line if Type is
 // "log"; for other types, it is empty. These events are JSON-serialized and sent to all
 // connected SSE subscribers in real-time.
 type InstanceEvent struct {
-	Type     string    `json:"type"`
-	Time     time.Time `json:"time"`
-	Instance *Instance `json:"instance"`
-	Logs     string    `json:"logs"`
+	Type     string            `json:"type"`
+	Time     time.Time         `json:"time"`
+	Snapshot *InstanceSnapshot `json:"instance"`
+	Logs     string            `json:"logs"`
 }
 
 // SystemInfo holds system resource metrics including CPU, memory, disk, and network statistics.
