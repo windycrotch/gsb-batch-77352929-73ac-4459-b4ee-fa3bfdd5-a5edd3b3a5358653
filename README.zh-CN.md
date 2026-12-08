@@ -143,6 +143,7 @@ agentsync ui
 - 只想让某个工具多看到一段规则时，在 `instructions/<runtime>.md` 写片段（例如 `instructions/pi.md`）：`agentsync` 会把它以标记块追加在主规则之后，并为该工具写入受托管的副本而不是链接，这段限制只作用于需要它的那个工具。没有片段的工具仍保持链接。Cursor 保留 `alwaysApply` frontmatter；Windsurf 的 `global_rules.md` 超过 6,000 字符时会给出警告。详见 [单工具专属规则](docs/AGENTSYNC_GUIDE.md#per-tool-instruction-fragments)。
 - 可以直接修改共享目录中的 `AGENTS.md`，也可以直接修改受托管的指令副本（如带专属片段的 `~/.pi/agent/AGENTS.md`、Cursor `.mdc` 或 Antigravity 拆分文件）：`agentsync` 与 `agentsync --watch` 会基于上次同步基线执行三方合并，把公共正文回写到 `AGENTS.md`、把专属片段回写到 `instructions/<runtime>.md`，遇到同位置冲突时生成合并草稿并停在 `blocked`，不会静默覆盖。MCP 配置仍只从 `mcp.json` 向外同步；`mcp.json` 可能含令牌与本机路径，请保留在本机。仅当配置目录已经是 Git 仓库（含 `.git`）或 Syncthing 文件夹（含 `.stfolder`）时，才会写入保护 `mcp.json` 的 `.gitignore` / `.stignore` 条目。
 - 安全检查会拒绝不支持的参数、无效 MCP 条目和不安全的 Skill 目录重叠。生成副本前先合入用户自写的个性化规则；同名的 Codex 服务器保留各自的本地限制与认证配置。回滚机制采用防冲突的独立备份快照，且 `--rollback latest` 会自动跳过无文件变更的空记录。详见 [内容保留边界](docs/AGENTSYNC_KNOWLEDGE_BASE.md)。
+- MCP 同步对所有已安装工具是全有或全无的：运行时会先规划并校验每个目标，全部通过后才写入；任一写入失败都会把已写入的目标恢复到同步前状态并以非零码退出（恢复阶段若再失败也会如实上报，绝不会伪装成成功）。对未变更的源重复同步不会产生任何写入或新备份，每个工具都会显示已是最新。
 
 遇到问题或希望支持新工具？[提交 Issue](https://github.com/x0c/agentsync/issues)，附上工具名称、系统和脱敏输出。贡献规范见 [AGENTS.md](AGENTS.md)。
 

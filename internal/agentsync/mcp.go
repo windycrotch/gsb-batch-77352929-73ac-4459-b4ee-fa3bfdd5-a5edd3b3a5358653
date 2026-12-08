@@ -2,6 +2,7 @@ package agentsync
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -44,12 +45,14 @@ func syncMCP(cfg Config, opts Options) ([]TargetResult, []string, error) {
 		return results, backups, fmt.Errorf("refusing to apply empty mcp.json while watching: installed tools still have MCP servers")
 	}
 	if opts.Check && !pathExists(cfg.MCPSource) {
+		// Missing source during a preview: describe each target's future write
+		// without planning a real transaction.
 		for _, target := range cfg.MCPTargets {
-			result, _, err := syncMCPTarget(target, nil, opts, nil)
+			plan, err := planMCPTarget(target, nil, opts, nil)
 			if err != nil {
 				return results, backups, err
 			}
-			results = append(results, result)
+			results = append(results, plan.result)
 		}
 		return results, backups, nil
 	}
@@ -60,15 +63,74 @@ func syncMCP(cfg Config, opts Options) ([]TargetResult, []string, error) {
 	}
 	results = append(results, ignoreResults...)
 
+	// Phase 1: plan every target from read-only state. No target is written
+	// until all plans render and validate, so a blocked or invalid later target
+	// can never leave earlier targets on a different server set.
+	plans := make([]mcpTargetPlan, 0, len(cfg.MCPTargets))
+	resultIdx := make([]int, 0, len(cfg.MCPTargets))
+	blocked := false
 	for _, target := range cfg.MCPTargets {
 		filtered, dropped := filterServersForPolicy(servers, policy.MCP, target.Name)
-		result, backup, err := syncMCPTarget(target, filtered, opts, dropped)
+		plan, err := planMCPTarget(target, filtered, opts, dropped)
 		if err != nil {
 			return results, backups, err
 		}
-		results = append(results, result)
+		if plan.result.Status == "blocked" {
+			blocked = true
+		}
+		plans = append(plans, plan)
+		resultIdx = append(resultIdx, len(results))
+		results = append(results, plan.result)
+	}
+	if opts.Check {
+		return results, backups, nil
+	}
+	// A blocked target makes the whole transaction unsafe: report every
+	// planned status to the caller and apply nothing, so all targets keep
+	// their pre-sync server set. The blocked result itself is the explicit
+	// failure signal (runOnce converts blocked results into a non-zero exit).
+	if blocked {
+		return results, backups, nil
+	}
+
+	// Phase 2: apply the planned changes transactionally. Any write failure
+	// restores every plan already applied to its pre-sync snapshot, and a
+	// failed restore is reported instead of being swallowed.
+	var applied []mcpTargetPlan
+	for i := range plans {
+		plan := &plans[i]
+		backup, applyErr := applyMCPPlan(plan)
 		if backup != "" {
 			backups = append(backups, backup)
+		}
+		if errors.Is(applyErr, errMCPPlanBlocked) {
+			// The dsh target already restored itself inside applyMCPPlan; only
+			// the earlier plans still need rolling back. Surface the blocked
+			// status (runOnce turns it into a non-zero exit) instead of a
+			// generic transport error.
+			if rollbackErr := rollbackMCPPlans(applied); rollbackErr != nil {
+				return results, backups, fmt.Errorf("mcp target %s blocked and rollback of earlier targets failed: %w",
+					plan.target.Path, rollbackErr)
+			}
+			results[resultIdx[i]] = plan.result
+			return results, backups, nil
+		}
+		if applyErr != nil {
+			// The failing plan may itself have partially taken effect (for
+			// example its main file was written but the opencode.jsonc overlay
+			// clear failed), so it joins the rollback set alongside the plans
+			// applied earlier.
+			rollbackSet := append(append([]mcpTargetPlan{}, applied...), *plan)
+			rollbackErr := rollbackMCPPlans(rollbackSet)
+			if rollbackErr != nil {
+				return results, backups, fmt.Errorf("mcp sync failed at %s: %w; rollback also failed: %w",
+					plan.target.Path, applyErr, rollbackErr)
+			}
+			return results, backups, fmt.Errorf("mcp sync failed at %s and all targets were restored: %w",
+				plan.target.Path, applyErr)
+		}
+		if plan.write {
+			applied = append(applied, *plan)
 		}
 	}
 	return results, backups, nil
@@ -153,115 +215,29 @@ func importMCPUnion(targets []MCPTarget) ([]mcpServer, error) {
 	return out, nil
 }
 
+// syncMCPTarget is a single-target compatibility wrapper around the
+// plan/apply transaction primitives. The multi-target syncMCP path plans all
+// targets before writing; callers that synchronize one target in isolation use
+// this wrapper, which still restores the target on write failure.
 func syncMCPTarget(target MCPTarget, servers []mcpServer, opts Options, dropped []string) (TargetResult, string, error) {
-	target = resolveMCPTarget(target)
-	if target.Dialect == "dsh" {
-		return syncDshMCPTarget(target, servers, opts, dropped)
-	}
-	result := TargetResult{Path: target.Path}
-	if target.Detect != "" && !pathExists(target.Detect) {
-		result.Status = "skipped"
-		result.Detail = "runtime not installed"
-		return result, "", nil
-	}
-	if servers == nil && opts.Check {
-		if pathExists(target.Path) {
-			result.Status = "replaceable"
-			result.Detail = formatFilteredDetail("would sync mcp config after creating canonical source", dropped)
-			return result, "", nil
-		}
-		result.Status = "missing"
-		result.Detail = formatFilteredDetail("would create mcp config", dropped)
-		return result, "", nil
-	}
-
-	existing, existingMode, err := readExistingMCP(target.Path)
+	plan, err := planMCPTarget(target, servers, opts, dropped)
 	if err != nil {
-		return result, "", err
+		return TargetResult{Path: resolveMCPTarget(target).Path}, "", err
 	}
-	next, err := applyMCPToFile(target, existing, servers)
+	if opts.Check || !plan.write {
+		return plan.result, "", nil
+	}
+	backup, err := applyMCPPlan(&plan)
+	if errors.Is(err, errMCPPlanBlocked) {
+		return plan.result, backup, nil
+	}
 	if err != nil {
-		if isCrushRejected(err) {
-			result.Status = "blocked"
-			result.Detail = err.Error()
-			return result, "", nil
+		if rollbackErr := rollbackMCPPlan(plan); rollbackErr != nil {
+			return plan.result, backup, fmt.Errorf("%w; rollback also failed: %v", err, rollbackErr)
 		}
-		if target.Mode == "key" && len(existing) > 0 {
-			return result, "", fmt.Errorf("apply mcp to %s: %w", target.Path, err)
-		}
-		return result, "", fmt.Errorf("apply mcp to %s: %w", target.Path, err)
+		return plan.result, backup, err
 	}
-
-	existingServers, extractErr := extractMCPServers(target.Dialect, target.Format, existing)
-	if extractErr != nil && target.Mode == "key" && len(existing) > 0 {
-		return result, "", fmt.Errorf("parse existing mcp config %s: %w", target.Path, extractErr)
-	}
-	nextServers, err := extractMCPServers(target.Dialect, target.Format, next)
-	if err != nil {
-		return result, "", fmt.Errorf("parse rendered mcp config %s: %w", target.Path, err)
-	}
-
-	jsoncOverlay, jsoncPath, err := openCodeJSONCOverlay(target)
-	if err != nil {
-		return result, "", err
-	}
-	matched := extractErr == nil && sameMCPServers(existingServers, nextServers) && !jsoncOverlay
-	if matched && pathExists(target.Path) {
-		result.Status = "ok"
-		result.Detail = formatFilteredDetail("mcp config", dropped)
-		return result, "", nil
-	}
-
-	if opts.Check {
-		if pathExists(target.Path) {
-			result.Status = "replaceable"
-			detail := "would update mcp config"
-			if jsoncOverlay {
-				detail = "would update mcp config and clear opencode.jsonc mcp overlay"
-			}
-			result.Detail = formatFilteredDetail(detail, dropped)
-			return result, "", nil
-		}
-		result.Status = "missing"
-		result.Detail = formatFilteredDetail("would create mcp config", dropped)
-		return result, "", nil
-	}
-
-	var backup string
-	if pathExists(target.Path) {
-		backup, err = backupFile(target.Path)
-		if err != nil {
-			return result, "", err
-		}
-		result.Status = "replaced"
-		result.Detail = formatFilteredDetail("mcp config", dropped)
-	} else {
-		result.Status = "created"
-		result.Detail = formatFilteredDetail("mcp config", dropped)
-	}
-	perm := os.FileMode(0o644)
-	if target.Dialect == "pi" || target.Name == "antigravity" {
-		perm = 0o600
-	}
-	if existingMode != 0 {
-		perm = existingMode
-	}
-	if err := writeFileAtomic(target.Path, next, perm); err != nil {
-		return result, backup, err
-	}
-	if jsoncOverlay {
-		jsoncBackup, err := clearOpenCodeJSONCMCP(jsoncPath, opts)
-		if err != nil {
-			return result, backup, err
-		}
-		if jsoncBackup != "" {
-			if backup == "" {
-				backup = jsoncBackup
-			}
-		}
-		result.Detail = formatFilteredDetail("mcp config; cleared opencode.jsonc mcp overlay", dropped)
-	}
-	return result, backup, nil
+	return plan.result, backup, nil
 }
 
 func isCrushRejected(err error) bool {
@@ -463,38 +439,6 @@ func openCodeJSONCOverlay(target MCPTarget) (bool, string, error) {
 		return false, jsoncPath, err
 	}
 	return len(servers) > 0, jsoncPath, nil
-}
-
-func clearOpenCodeJSONCMCP(path string, opts Options) (string, error) {
-	if opts.Check || !pathExists(path) {
-		return "", nil
-	}
-	existing, perm, err := readExistingMCP(path)
-	if err != nil {
-		return "", err
-	}
-	empty, err := jsonMarshalObject(map[string]any{})
-	if err != nil {
-		return "", err
-	}
-	next, err := setTopLevelJSONKey(stripJSONC(existing), "mcp", empty)
-	if err != nil {
-		return "", err
-	}
-	if len(next) > 0 && next[len(next)-1] != '\n' {
-		next = append(next, '\n')
-	}
-	backup, err := backupFile(path)
-	if err != nil {
-		return "", err
-	}
-	if perm == 0 {
-		perm = 0o644
-	}
-	if err := writeFileAtomic(path, next, perm); err != nil {
-		return backup, err
-	}
-	return backup, nil
 }
 
 func jsonMarshalObject(v any) ([]byte, error) {

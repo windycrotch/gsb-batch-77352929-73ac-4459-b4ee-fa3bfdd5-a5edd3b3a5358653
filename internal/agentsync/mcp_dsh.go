@@ -3,6 +3,7 @@ package agentsync
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -315,109 +316,33 @@ func dshProfileNames() []string {
 	return out
 }
 
+// syncDshMCPTarget is a single-target compatibility wrapper around the dsh
+// plan/apply transaction primitives.
 func syncDshMCPTarget(target MCPTarget, servers []mcpServer, opts Options, dropped []string) (TargetResult, string, error) {
-	result := TargetResult{Path: target.Path}
-	if target.Detect != "" && !pathExists(target.Detect) {
-		result.Status = "skipped"
-		result.Detail = "runtime not installed"
-		return result, "", nil
-	}
-	detail := func(base string) string { return formatFilteredDetail(base, dropped) }
-
-	// Filter Codex bundled local servers, which cannot start in dsh.
-	servers = filterServersForDialect(servers, "dsh")
-
-	depProfiles := dshClientDepProfiles()
-	if len(depProfiles) == 0 {
-		profiles := dshProfileNames()
-		hint := "dsh plugin --profile web add " + dshMCPClientName
-		if len(profiles) > 0 && profiles[0] != "web" {
-			hint = "dsh plugin --profile " + profiles[0] + " add " + dshMCPClientName
-		}
-		result.Status = "blocked"
-		result.Detail = detail("dsh-mcp-client is not in any profile's dependencies; writing the patch would break dsh startup. Run first: " + hint)
-		return result, "", nil
-	}
-
-	block, err := renderDshPatchBlock(servers)
+	plan, err := planMCPTarget(target, servers, opts, dropped)
 	if err != nil {
-		result.Status = "blocked"
-		result.Detail = detail(err.Error())
-		return result, "", nil
+		return TargetResult{Path: resolveMCPTarget(target).Path}, "", err
 	}
-
-	existing, perm, err := readExistingMCP(target.Path)
+	if opts.Check || !plan.write {
+		return plan.result, "", nil
+	}
+	backup, err := applyMCPPlan(&plan)
+	if errors.Is(err, errMCPPlanBlocked) {
+		return plan.result, backup, nil
+	}
 	if err != nil {
-		return result, "", err
-	}
-	next := spliceDshPatchBlock(existing, block)
-
-	var warnings []string
-	for _, name := range dshOutsideServerNames(next) {
-		for _, srv := range servers {
-			if srv.Name == name {
-				warnings = append(warnings, name)
-			}
+		if rollbackErr := rollbackMCPPlan(plan); rollbackErr != nil {
+			return plan.result, backup, fmt.Errorf("%w; rollback also failed: %v", err, rollbackErr)
 		}
+		return plan.result, backup, err
 	}
-	warnSuffix := ""
-	if len(warnings) > 0 {
-		warnSuffix = "; note: hand-written same-name server(s) outside the block (" + strings.Join(warnings, ", ") + ") will fail to load in the same scope; merge them into the canonical source and delete the hand-written entries if needed"
-	}
-
-	equal := false
-	if s, e, ok := dshManagedSpan(existing); ok {
-		equal = string(existing[s:e]) == string(block)
-	}
-	if equal && pathExists(target.Path) {
-		result.Status = "ok"
-		result.Detail = detail("dsh cordis patch (managed block in sync)" + warnSuffix)
-		return result, "", nil
-	}
-
-	if opts.Check {
-		if pathExists(target.Path) {
-			result.Status = "replaceable"
-			result.Detail = detail("would update dsh cordis patch managed block" + warnSuffix)
-			return result, "", nil
-		}
-		result.Status = "missing"
-		result.Detail = detail("would create dsh cordis patch" + warnSuffix)
-		return result, "", nil
-	}
-
-	var backup string
-	if pathExists(target.Path) {
-		backup, err = backupFile(target.Path)
-		if err != nil {
-			return result, "", err
-		}
-		result.Status = "replaced"
-	} else {
-		result.Status = "created"
-	}
-	writePerm := os.FileMode(0o600)
-	if perm != 0 {
-		writePerm = perm
-	}
-	if err := writeFileAtomic(target.Path, next, writePerm); err != nil {
-		return result, backup, err
-	}
-	result.Detail = detail("dsh cordis patch managed block" + warnSuffix)
-
-	if profile, ok := dshValidatePatch(); !ok {
-		restoreErr := writeFileAtomic(target.Path, existing, writePerm)
-		if restoreErr != nil {
-			return result, backup, fmt.Errorf("dsh patch failed the dsh self-check after write, and rollback failed (backup at %s): %v", backup, restoreErr)
-		}
-		result.Status = "blocked"
-		result.Detail = detail("dsh self-check (dump-config) failed; rolled back from backup. Send the failure output for a fix")
-		return result, backup, nil
-	} else if profile != "" {
-		result.Detail = detail("dsh cordis patch managed block (self-checked with the " + profile + " profile)" + warnSuffix)
-	}
-	return result, backup, nil
+	return plan.result, backup, nil
 }
+
+// dshValidatePatchFunc is a seam over the post-write dsh self-check so tests
+// can force a validation failure without a real dsh installation. Production
+// behavior lives in dshValidatePatch.
+var dshValidatePatchFunc = dshValidatePatch
 
 // dshValidatePatch checks a written patch with --dump-config without starting services.
 // An empty profile name means validation was skipped because dsh or profiles are absent.

@@ -2,7 +2,7 @@
 
 This guide describes agentsync's implemented user-level MCP targets and conversion rules. The initial path review was recorded in August 2026, with Pi compatibility added in September. Version-specific observations are compatibility evidence, not assertions that upstream formats never change. Consult current official sources before changing a contract. Instruction and skill targets are in the [path guide](agent_runtime_global_paths.md).
 
-Implementation starts at `syncMCP()` in `internal/agentsync/mcp.go`; `defaultGlobalConfig()` owns target definitions. `~` denotes the user's home directory. Missing runtime detection directories produce `skipped` without creating files.
+Implementation starts at `syncMCP()` in `internal/agentsync/mcp.go`; the two-phase plan/apply transaction, pre-sync snapshots, and rollback live in `mcp_txn.go`. `defaultGlobalConfig()` owns target definitions. `~` denotes the user's home directory. Missing runtime detection directories produce `skipped` without creating files. A synchronization applies the same server set to every installed target atomically: any write failure restores all targets written earlier in the run to their pre-sync state and returns an error.
 
 ## Canonical source and policy
 
