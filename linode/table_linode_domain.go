@@ -71,13 +71,15 @@ func listDomain(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData)
 		}
 	}
 
-	items, err := conn.ListDomains(ctx, &opts)
+	err = streamListPages(ctx, d, conn, listPageRequest{
+		Path:   "domains",
+		Filter: opts.Filter,
+	}, func(i linodego.Domain) {
+		d.StreamListItem(ctx, i)
+	})
 	if err != nil {
 		plugin.Logger(ctx).Error("linode_domain.listDomain", "query_error", err, "opts", opts)
 		return nil, err
-	}
-	for _, i := range items {
-		d.StreamListItem(ctx, i)
 	}
 	return nil, nil
 }

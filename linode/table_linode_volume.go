@@ -68,13 +68,15 @@ func listVolume(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData)
 		}
 	}
 
-	items, err := conn.ListVolumes(ctx, &opts)
+	err = streamListPages(ctx, d, conn, listPageRequest{
+		Path:   "volumes",
+		Filter: opts.Filter,
+	}, func(i linodego.Volume) {
+		d.StreamListItem(ctx, i)
+	})
 	if err != nil {
 		plugin.Logger(ctx).Error("linode_volume.listVolume", "query_error", err, "opts", opts)
 		return nil, err
-	}
-	for _, i := range items {
-		d.StreamListItem(ctx, i)
 	}
 	return nil, nil
 }

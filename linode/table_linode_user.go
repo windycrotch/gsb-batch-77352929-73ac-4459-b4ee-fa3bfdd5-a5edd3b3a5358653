@@ -59,13 +59,15 @@ func listUser(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) (
 		}
 	}
 
-	items, err := conn.ListUsers(ctx, &opts)
+	err = streamListPages(ctx, d, conn, listPageRequest{
+		Path:   "account/users",
+		Filter: opts.Filter,
+	}, func(i linodego.User) {
+		d.StreamListItem(ctx, i)
+	})
 	if err != nil {
 		plugin.Logger(ctx).Error("linode_user.listUser", "query_error", err)
 		return nil, err
-	}
-	for _, i := range items {
-		d.StreamListItem(ctx, i)
 	}
 	return nil, nil
 }

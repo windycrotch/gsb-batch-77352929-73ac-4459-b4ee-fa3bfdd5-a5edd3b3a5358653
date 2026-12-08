@@ -2,6 +2,7 @@ package linode
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/linode/linodego"
 	"github.com/turbot/steampipe-plugin-sdk/v6/grpc/proto"
@@ -60,20 +61,15 @@ func listDomainRecord(ctx context.Context, d *plugin.QueryData, _ *plugin.Hydrat
 		opts.Filter = keyQuals["filter"].GetStringValue()
 	}
 
-	var items []linodego.DomainRecord
-	if opts.Filter == "" {
-		// An empty options object causes the SDK to panic?
-		items, err = conn.ListDomainRecords(ctx, domainID, nil)
-	} else {
-		items, err = conn.ListDomainRecords(ctx, domainID, &opts)
-	}
+	err = streamListPages(ctx, d, conn, listPageRequest{
+		Path:   fmt.Sprintf("domains/%d/records", domainID),
+		Filter: opts.Filter,
+	}, func(i linodego.DomainRecord) {
+		d.StreamListItem(ctx, i)
+	})
 	if err != nil {
 		plugin.Logger(ctx).Error("linode_domain_record.listDomainRecord", "query_error", err, "domainID", domainID, "opts", opts)
 		return nil, err
-	}
-
-	for _, i := range items {
-		d.StreamListItem(ctx, i)
 	}
 	return nil, nil
 }

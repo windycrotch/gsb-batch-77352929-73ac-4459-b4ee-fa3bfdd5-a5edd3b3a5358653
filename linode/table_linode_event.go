@@ -72,13 +72,15 @@ func listEvent(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) 
 		}
 	}
 
-	items, err := conn.ListEvents(ctx, &opts)
+	err = streamListPages(ctx, d, conn, listPageRequest{
+		Path:   "account/events",
+		Filter: opts.Filter,
+	}, func(i linodego.Event) {
+		d.StreamListItem(ctx, i)
+	})
 	if err != nil {
 		plugin.Logger(ctx).Error("linode_event.listEvent", "query_error", err, "opts", opts)
 		return nil, err
-	}
-	for _, i := range items {
-		d.StreamListItem(ctx, i)
 	}
 	return nil, nil
 }

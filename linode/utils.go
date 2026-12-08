@@ -47,6 +47,13 @@ func connect(ctx context.Context, d *plugin.QueryData) (linodego.Client, error) 
 
 	conn := linodego.NewClient(oauth2Client)
 
+	// linodego configures its resty client to retry up to 1000 times with a
+	// multi-second floor between attempts. Left enabled, a burst of 429s turns
+	// into an effectively unbounded wait and hides the response from our own
+	// bounded retry logic in pagination.go. Disable the SDK-level retry loop and
+	// retry explicitly, with a per-query budget.
+	conn.SetRetryCount(0)
+
 	// Save to cache
 	_ = d.ConnectionCache.Set(ctx, cacheKey, conn)
 

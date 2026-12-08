@@ -46,13 +46,14 @@ func listKubernetesCluster(ctx context.Context, d *plugin.QueryData, _ *plugin.H
 		plugin.Logger(ctx).Error("linode_kubernetes_cluster.listKubernetesCluster", "connection_error", err)
 		return nil, err
 	}
-	items, err := conn.ListLKEClusters(ctx, nil)
+	err = streamListPages(ctx, d, conn, listPageRequest{
+		Path: "lke/clusters",
+	}, func(i linodego.LKECluster) {
+		d.StreamListItem(ctx, i)
+	})
 	if err != nil {
 		plugin.Logger(ctx).Error("linode_kubernetes_cluster.listKubernetesCluster", "query_error", err)
 		return nil, err
-	}
-	for _, i := range items {
-		d.StreamListItem(ctx, i)
 	}
 	return nil, nil
 }

@@ -82,13 +82,15 @@ func listImage(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) 
 		}
 	}
 
-	items, err := conn.ListImages(ctx, &opts)
+	err = streamListPages(ctx, d, conn, listPageRequest{
+		Path:   "images",
+		Filter: opts.Filter,
+	}, func(i linodego.Image) {
+		d.StreamListItem(ctx, i)
+	})
 	if err != nil {
 		plugin.Logger(ctx).Error("linode_image.listImage", "query_error", err)
 		return nil, err
-	}
-	for _, i := range items {
-		d.StreamListItem(ctx, i)
 	}
 	return nil, nil
 }

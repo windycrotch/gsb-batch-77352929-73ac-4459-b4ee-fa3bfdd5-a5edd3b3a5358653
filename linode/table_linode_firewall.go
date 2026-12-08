@@ -39,20 +39,14 @@ func listFirewalls(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateDa
 		return nil, err
 	}
 
-	opts := linodego.ListOptions{}
-
-	items, err := conn.ListFirewalls(ctx, &opts)
-	if err != nil {
-		plugin.Logger(ctx).Error("linode_firewall.listFirewall", "query_error", err, "opts", opts)
-		return nil, err
-	}
-	for _, i := range items {
+	err = streamListPages(ctx, d, conn, listPageRequest{
+		Path: "networking/firewalls",
+	}, func(i linodego.Firewall) {
 		d.StreamListItem(ctx, i)
-
-		// Context may get cancelled due to manual cancellation or if the limit has been reached
-		if d.RowsRemaining(ctx) == 0 {
-			return nil, nil
-		}
+	})
+	if err != nil {
+		plugin.Logger(ctx).Error("linode_firewall.listFirewall", "query_error", err)
+		return nil, err
 	}
 	return nil, nil
 }

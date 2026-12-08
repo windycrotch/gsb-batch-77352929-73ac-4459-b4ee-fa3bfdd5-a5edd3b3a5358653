@@ -45,18 +45,15 @@ func listNodeBalancers(ctx context.Context, d *plugin.QueryData, _ *plugin.Hydra
 
 	opts := linodego.ListOptions{}
 
-	items, err := conn.ListNodeBalancers(ctx, &opts)
+	err = streamListPages(ctx, d, conn, listPageRequest{
+		Path:   "nodebalancers",
+		Filter: opts.Filter,
+	}, func(i linodego.NodeBalancer) {
+		d.StreamListItem(ctx, i)
+	})
 	if err != nil {
 		plugin.Logger(ctx).Error("linode_node_balancer.listNodeBalancers", "query_error", err, "opts", opts)
 		return nil, err
-	}
-	for _, i := range items {
-		d.StreamListItem(ctx, i)
-
-		// Context may get cancelled due to manual cancellation or if the limit has been reached
-		if d.RowsRemaining(ctx) == 0 {
-			return nil, nil
-		}
 	}
 	return nil, nil
 }

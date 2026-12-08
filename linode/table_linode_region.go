@@ -3,6 +3,7 @@ package linode
 import (
 	"context"
 
+	"github.com/linode/linodego"
 	"github.com/turbot/steampipe-plugin-sdk/v6/grpc/proto"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin"
 )
@@ -32,13 +33,14 @@ func listRegion(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData)
 		plugin.Logger(ctx).Error("linode_region.listRegion", "connection_error", err)
 		return nil, err
 	}
-	items, err := conn.ListRegions(ctx, nil)
+	err = streamListPages(ctx, d, conn, listPageRequest{
+		Path: "regions",
+	}, func(i linodego.Region) {
+		d.StreamListItem(ctx, i)
+	})
 	if err != nil {
 		plugin.Logger(ctx).Error("linode_region.listRegion", "query_error", err)
 		return nil, err
-	}
-	for _, i := range items {
-		d.StreamListItem(ctx, i)
 	}
 	return nil, nil
 }

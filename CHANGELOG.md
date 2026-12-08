@@ -1,3 +1,12 @@
+## v1.4.0 [2026-12-09]
+
+_Bug fixes_
+
+- All list queries now follow Linode API pagination to completion instead of returning only the first page, so large accounts return every instance, firewall and Kubernetes cluster. Each request asks for 100 records and pages until the API reports no further pages.
+- List queries now stop requesting pages as soon as the query is cancelled or has returned the requested number of rows, and no page request is issued after cancellation. Re-running the same query afterwards starts cleanly, with no residual backoff state.
+- Rate limiting is now handled by the plugin's own bounded retry logic instead of the SDK client's effectively unbounded one. Requests for all concurrent queries on a connection draw from a shared per-connection budget; 429 and transient 5xx responses are retried with exponential backoff (at most 3 retries per query, honouring `Retry-After`), and a query whose retries are exhausted fails with a clear error rather than silently returning a partial result.
+- Empty accounts now return zero rows without an error for list queries.
+
 ## v1.3.0 [2026-11-13]
 
 _Dependencies_

@@ -3,6 +3,7 @@ package linode
 import (
 	"context"
 
+	"github.com/linode/linodego"
 	"github.com/turbot/steampipe-plugin-sdk/v6/grpc/proto"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin"
 )
@@ -27,13 +28,14 @@ func listTag(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) (i
 		plugin.Logger(ctx).Error("linode_tag.listTag", "connection_error", err)
 		return nil, err
 	}
-	items, err := conn.ListTags(ctx, nil)
+	err = streamListPages(ctx, d, conn, listPageRequest{
+		Path: "tags",
+	}, func(i linodego.Tag) {
+		d.StreamListItem(ctx, i)
+	})
 	if err != nil {
 		plugin.Logger(ctx).Error("linode_tag.listTag", "query_error", err)
 		return nil, err
-	}
-	for _, i := range items {
-		d.StreamListItem(ctx, i)
 	}
 	return nil, nil
 }
