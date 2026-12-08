@@ -8,6 +8,15 @@ type Options = configuration.Options
 // HTTPOptions는 HTTP 실행 설정입니다. nil인 경우 HTTP 서버를 실행하지 않습니다.
 type HTTPOptions = configuration.HTTPOptions
 
+// HealthOptions는 프레임워크가 관리하는 활성/준비 프로브의 설정입니다.
+type HealthOptions = configuration.HealthOptions
+
+// 관리 프로브의 기본 경로입니다.
+const (
+	DefaultLivenessPath  = configuration.DefaultLivenessPath
+	DefaultReadinessPath = configuration.DefaultReadinessPath
+)
+
 // WebSocketOptions는 WebSocket 연결과 메시지 실행의 공개 설정입니다.
 type WebSocketOptions = configuration.WebSocketOptions
 

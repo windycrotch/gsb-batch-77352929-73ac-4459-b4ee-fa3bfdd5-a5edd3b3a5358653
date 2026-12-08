@@ -48,10 +48,12 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 	var openAPIDocument []byte
 	openAPIResources := map[string]configuration.OpenAPIResource{}
 
-	application := &Application{config: config, closeDone: make(chan struct{})}
+	application := &Application{config: config, closeDone: make(chan struct{}), health: newHealthTracker()}
 	ready := false
 	defer func() {
 		if !ready {
+			// 준비 실패와 시작 취소는 종말 상태입니다. 프로브는 다시 준비됨으로 돌아가지 않습니다.
+			application.health.markFailed()
 			if closeErr := application.closeWithTimeout(); closeErr != nil {
 				err = errors.Join(err, closeErr)
 			}
@@ -351,10 +353,15 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 			}
 		}
 
+		probes := resolveHealthProbes(config.HTTP)
 		httpConfig := adapter.Config{
 			Options: serverOptions(*config.HTTP),
 			Serve:   adapter.ServeOptions{TLS: config.HTTP.TLS},
 			Execute: func(scope adapter.HTTPContext) (executionErr error) {
+				// 관리 프로브는 DI와 pipeline을 거치지 않고 현재 단계만 응답합니다.
+				if handled, probeErr := probes.serve(scope, application.health); handled {
+					return probeErr
+				}
 				request := transport.NewHTTPContext(scope, config.HTTP.MultipartMemoryBytes)
 				defer func() { executionErr = errors.Join(executionErr, request.Cleanup()) }()
 				if resource, ok := openAPIResources[request.Path()]; ok && (scope.Method() == http.MethodGet || scope.Method() == http.MethodHead) {
@@ -442,6 +449,7 @@ func prepare(ctx context.Context, config Config, resources []configuration.OpenA
 		return nil, err
 	}
 	application.shutdownHooks = hooks
+	application.health.markReady()
 	ready = true
 	return application, nil
 }

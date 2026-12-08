@@ -176,6 +176,7 @@ func validate(config Config) ([]configuration.OpenAPIResource, error) {
 		issues = append(issues, resourceIssues...)
 		issues = append(issues, openAPICollisionIssues(config, resources)...)
 		issues = append(issues, httpWebSocketCollisionIssues(config)...)
+		issues = append(issues, healthCollisionIssues(config, resources)...)
 	}
 	for i, route := range config.Routes {
 		if meta, err := spineRouter.Meta(route); err == nil {

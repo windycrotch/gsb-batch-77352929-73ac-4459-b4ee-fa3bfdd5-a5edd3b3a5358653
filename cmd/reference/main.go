@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -72,6 +73,11 @@ func main() {
 		log.Fatalf("[Demo] preflight validation failed: %v", err)
 	}
 	if err := app.Run(config.Options); err != nil {
+		// 종료 기한 초과는 정상 종료와 다른 종료 코드로 보고합니다.
+		if errors.Is(err, spine.ErrShutdownTimeout) {
+			log.Printf("[Demo] shutdown exceeded the configured timeout: %v", err)
+			os.Exit(2)
+		}
 		log.Fatalf("[Demo] application stopped with an error: %v", err)
 	}
 }

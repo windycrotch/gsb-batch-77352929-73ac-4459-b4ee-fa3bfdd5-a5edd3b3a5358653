@@ -15,6 +15,12 @@ import (
 // ErrInvalidContext는 Prepare와 Close에 nil context를 전달했음을 나타냅니다.
 var ErrInvalidContext = bootstrap.ErrInvalidContext
 
+// ErrShutdownTimeout은 정리가 설정한 ShutdownTimeout 안에 끝나지 않았음을 나타냅니다.
+// 기한 초과 뒤에도 남은 자원 회수는 계속 시도되며, Run과 RunContext는 회수를 마친 뒤
+// 이 원인을 포함한 오류를 반환합니다. 프로세스는 errors.Is로 이 원인을 구분해
+// 정상 종료(종료 코드 0)와 기한 초과 강제 종료(예: 종료 코드 2)를 다르게 보고할 수 있습니다.
+var ErrShutdownTimeout = bootstrap.ErrShutdownTimeout
+
 // PreparedApplication은 리스너 없이 준비한 앱과 획득한 자원의 소유권입니다.
 type PreparedApplication interface {
 	// HTTPAdapter는 준비한 동일 어댑터를 반환합니다. HTTP 비활성화 상태는 nil입니다.

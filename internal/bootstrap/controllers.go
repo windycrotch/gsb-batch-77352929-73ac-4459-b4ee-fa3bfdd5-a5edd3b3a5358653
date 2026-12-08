@@ -96,6 +96,7 @@ func registerController(controller api.Controller, registry *api.Registry) (err 
 
 func validateCollectedRoutes(config Config, resources []configuration.OpenAPIResource) error {
 	issues := append(openAPICollisionIssues(config, resources), httpWebSocketCollisionIssues(config)...)
+	issues = append(issues, healthCollisionIssues(config, resources)...)
 	paths := map[string][]string{}
 	for index, spec := range config.Routes {
 		meta, err := router.Meta(spec)

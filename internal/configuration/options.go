@@ -9,6 +9,7 @@ import (
 	"time"
 
 	httpcontract "github.com/NARUBROWN/spine/contract/http"
+	"github.com/NARUBROWN/spine/internal/openapi/resourcepath"
 )
 
 // InterceptorScope는 전역 인터셉터를 실행할 기본 전송 방식을 선택합니다.
@@ -95,8 +96,79 @@ type HTTPOptions struct {
 	// 0이면 32 MiB를 사용하며, 요청 전체 메모리의 상한은 아닙니다.
 	MultipartMemoryBytes int64
 
+	// Health는 프레임워크가 관리하는 활성/준비 프로브의 설정입니다.
+	Health HealthOptions
+
 	// WebSocket 런타임 설정입니다.
 	WebSocket WebSocketOptions
+}
+
+// 기본 상태 프로브 경로입니다.
+const (
+	// DefaultLivenessPath는 활성 프로브의 기본 경로입니다.
+	DefaultLivenessPath = "/healthz"
+	// DefaultReadinessPath는 준비 프로브의 기본 경로입니다.
+	DefaultReadinessPath = "/readyz"
+)
+
+/*
+HealthOptions는 프레임워크가 관리하는 활성/준비 프로브의 설정입니다.
+프로브는 GlobalPrefix와 독립적인 정적 경로로 GET과 HEAD에 응답하며,
+응답은 앱의 생명주기 단계만 반영하는 고정 본문입니다.
+*/
+type HealthOptions struct {
+	// Disabled는 관리 프로브 경로를 제공하지 않습니다.
+	Disabled bool
+
+	// LivenessPath는 활성 프로브 경로입니다.
+	// 빈 값이면 DefaultLivenessPath를 사용합니다.
+	LivenessPath string
+
+	// ReadinessPath는 준비 프로브 경로입니다.
+	// 빈 값이면 DefaultReadinessPath를 사용합니다.
+	ReadinessPath string
+}
+
+// Liveness는 실제로 제공하는 활성 프로브 경로를 반환합니다.
+func (o HealthOptions) Liveness() string {
+	if o.LivenessPath == "" {
+		return DefaultLivenessPath
+	}
+	return o.LivenessPath
+}
+
+// Readiness는 실제로 제공하는 준비 프로브 경로를 반환합니다.
+func (o HealthOptions) Readiness() string {
+	if o.ReadinessPath == "" {
+		return DefaultReadinessPath
+	}
+	return o.ReadinessPath
+}
+
+// ValidateHealth는 관리 프로브 경로를 검증합니다.
+func ValidateHealth(o HealthOptions, prefix string) []ConfigIssue {
+	if o.Disabled {
+		return nil
+	}
+	if prefix == "" {
+		prefix = "HTTP.Health"
+	}
+	var issues []ConfigIssue
+	for _, field := range []struct {
+		name  string
+		value string
+	}{
+		{"LivenessPath", o.Liveness()},
+		{"ReadinessPath", o.Readiness()},
+	} {
+		if !resourcepath.Valid(field.value) {
+			issues = append(issues, ConfigIssue{Path: configPath(prefix, field.name), Code: "HEALTH_PATH_INVALID", Message: "Health probe path must be a static absolute path.", Hint: "Use a static path such as /healthz."})
+		}
+	}
+	if o.Liveness() == o.Readiness() {
+		issues = append(issues, ConfigIssue{Path: prefix, Code: "HEALTH_PATH_CONFLICT", Message: "Liveness and readiness probes must use distinct paths.", Hint: "Choose a different path for one of the probes."})
+	}
+	return issues
 }
 
 // ValidateHTTP는 네트워크 연결 없이 HTTP와 WebSocket 설정을 검증합니다.
@@ -128,6 +200,7 @@ func ValidateHTTP(o HTTPOptions, prefix string) []ConfigIssue {
 	if o.MultipartMemoryBytes < 0 {
 		issues = append(issues, ConfigIssue{Path: configPath(prefix, "MultipartMemoryBytes"), Code: "HTTP_MULTIPART_MEMORY_INVALID", Message: "Multipart memory budget cannot be negative.", Hint: "Use zero for the default or a positive byte budget."})
 	}
+	issues = append(issues, ValidateHealth(o.Health, configPath(prefix, "Health"))...)
 	issues = append(issues, ValidateWebSocket(o.WebSocket, configPath(prefix, "WebSocket"))...)
 	return issues
 }

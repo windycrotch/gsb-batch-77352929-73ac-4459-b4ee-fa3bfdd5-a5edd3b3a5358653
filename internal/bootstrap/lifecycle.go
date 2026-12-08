@@ -44,6 +44,7 @@ type Application struct {
 	publishers      []publisherCloser
 	shutdownHooks   []func(context.Context) error
 	stopPublishing  func()
+	health          *healthTracker
 	closeOnce       sync.Once
 	closeDone       chan struct{}
 	closeErr        error
@@ -61,7 +62,14 @@ func (a *Application) shutdownTimeout() time.Duration {
 func (a *Application) closeWithTimeout() error {
 	ctx, cancel := context.WithTimeout(context.Background(), a.shutdownTimeout())
 	defer cancel()
-	return a.Close(ctx)
+	err := a.Close(ctx)
+	if errors.Is(err, context.DeadlineExceeded) {
+		// 정리는 호출자 기한과 무관하게 계속됩니다. closeResources는 같은 기한으로
+		// 스스로 제한되므로 완료를 기다려도 기한을 사실상 넘지 않습니다.
+		<-a.closeDone
+		return a.closeErr
+	}
+	return err
 }
 
 // Close는 정리를 한 번 시작하고 각 호출의 context로 완료를 기다립니다.
@@ -71,6 +79,7 @@ func (a *Application) Close(ctx context.Context) error {
 		return ErrInvalidContext
 	}
 	a.closeOnce.Do(func() {
+		a.health.markShuttingDown()
 		if a.server != nil {
 			a.server.StopAccepting()
 		}
@@ -89,49 +98,113 @@ func (a *Application) Close(ctx context.Context) error {
 	}
 }
 
+// closeResources는 등록 순서 규칙을 지키며 각 단계를 같은 기한으로 제한합니다.
+// 한 단계가 기한을 넘기면 남은 단계를 동시에 호출하고 짧은 유예 안에 완료를 기다려
+// 기한 초과 뒤에도 자원 회수를 보장합니다. 전체 정리는 기한의 1.2배를 넘지 않습니다.
 func (a *Application) closeResources(deadline time.Time) {
 	defer close(a.closeDone)
-	step := func(name string, close func() error) {
-		if err := closeResource(name, close); err != nil {
-			a.closeErr = errors.Join(a.closeErr, err)
-			log.Printf("[Bootstrap] %v", err)
-		}
+	defer a.health.markClosed()
+	type cleanupStep struct {
+		name  string
+		close func(context.Context) error
 	}
+	var steps []cleanupStep
 	if a.wsSender != nil {
-		a.wsSender.Close()
+		steps = append(steps, cleanupStep{"WebSocket sender", func(context.Context) error { a.wsSender.Close(); return nil }})
 	}
 	if a.wsRuntime != nil {
-		step("WebSocket runtime", func() error { a.wsRuntime.Stop(); return nil })
+		steps = append(steps, cleanupStep{"WebSocket runtime", func(context.Context) error { a.wsRuntime.Stop(); return nil }})
 	}
 	if a.server != nil {
-		step("HTTP adapter", func() error { return a.server.Shutdown(context.Background()) })
+		steps = append(steps, cleanupStep{"HTTP adapter", func(ctx context.Context) error { return a.server.Shutdown(ctx) }})
 	}
 	if a.listener != nil {
-		step("HTTP listener", a.listener.Close)
+		steps = append(steps, cleanupStep{"HTTP listener", func(context.Context) error { return a.listener.Close() }})
 	}
 	for i := len(a.consumers) - 1; i >= 0; i-- {
 		runtime := a.consumers[i]
-		step(runtime.name+" consumer", runtime.runtime.Stop)
+		steps = append(steps, cleanupStep{runtime.name + " consumer", func(context.Context) error { return runtime.runtime.Stop() }})
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), a.shutdownTimeout())
-	defer cancel()
 	for i := len(a.transports) - 1; i >= 0; i-- {
 		transport := a.transports[i]
-		step("custom transport", func() error { return transport.Stop(ctx) })
+		steps = append(steps, cleanupStep{"custom transport", func(ctx context.Context) error { return transport.Stop(ctx) }})
 	}
-	if len(a.shutdownHooks) > 0 {
-		hookCtx, cancelHooks := context.WithDeadline(context.Background(), deadline)
-		defer cancelHooks()
-		for index, hook := range a.shutdownHooks {
-			step(fmt.Sprintf("shutdown hook[%d]", index), func() error { return hook(hookCtx) })
-		}
+	for index, hook := range a.shutdownHooks {
+		steps = append(steps, cleanupStep{fmt.Sprintf("shutdown hook[%d]", index), hook})
 	}
 	if a.stopPublishing != nil {
-		a.stopPublishing()
+		steps = append(steps, cleanupStep{"event publisher gate", func(context.Context) error { a.stopPublishing(); return nil }})
 	}
 	for i := len(a.publishers) - 1; i >= 0; i-- {
 		publisher := a.publishers[i]
-		step(publisher.name+" publisher", func() error { return publisher.close(context.Background()) })
+		steps = append(steps, cleanupStep{publisher.name + " publisher", func(ctx context.Context) error { return publisher.close(ctx) }})
+	}
+
+	// closeErr는 이 고루틴만 씁니다. 유예 기한을 넘긴 단계 고루틴은 버퍼 채널로만
+	// 결과를 전달해 closeDone이 닫힌 뒤의 쓰기 경합을 막습니다.
+	record := func(err error) {
+		if err == nil {
+			return
+		}
+		a.closeErr = errors.Join(a.closeErr, err)
+		log.Printf("[Bootstrap] %v", err)
+	}
+	timedOut := false
+	remaining := len(steps)
+	for i, step := range steps {
+		ctx, cancel := context.WithDeadline(context.Background(), deadline)
+		done := make(chan error, 1)
+		go func() { done <- closeResource(step.name, func() error { return step.close(ctx) }) }()
+		select {
+		case err := <-done:
+			cancel()
+			record(err)
+		case <-ctx.Done():
+			cancel()
+			timedOut = true
+			// 기한을 넘긴 단계는 이미 호출됐으므로 나머지 목록에서 제외합니다.
+			remaining = i + 1
+			record(fmt.Errorf("%s cleanup did not finish before the shutdown deadline", step.name))
+		}
+		if timedOut {
+			break
+		}
+	}
+	if timedOut {
+		// 기한을 넘긴 단계와 무관하게 남은 자원은 계속 회수합니다.
+		// 유예는 종료 기한의 1/5로 제한해 전체 정리가 기한의 1.2배를 넘지 않습니다.
+		grace := a.shutdownTimeout() / 5
+		if grace <= 0 {
+			grace = 50 * time.Millisecond
+		}
+		rest := steps[remaining:]
+		results := make(chan error, len(rest))
+		var waits sync.WaitGroup
+		for _, step := range rest {
+			waits.Add(1)
+			go func(step cleanupStep) {
+				defer waits.Done()
+				results <- closeResource(step.name, func() error { return step.close(context.Background()) })
+			}(step)
+		}
+		finished := make(chan struct{})
+		go func() { waits.Wait(); close(finished) }()
+		select {
+		case <-finished:
+		case <-time.After(grace):
+			record(fmt.Errorf("cleanup did not finish within the post-deadline grace"))
+		}
+		drained := 0
+		for drained < len(rest) {
+			select {
+			case err := <-results:
+				record(err)
+				drained++
+			default:
+				drained = len(rest)
+			}
+		}
+		a.closeErr = errors.Join(a.closeErr, ErrShutdownTimeout)
 	}
 }
 

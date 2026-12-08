@@ -16,6 +16,7 @@ This branch targets `v0.7.6` and contains source APIs newer than the previously 
 ## Understand execution
 
 - [Context objects, public views and lifetimes](guides/contexts.md)
+- [Health probes and graceful shutdown](guides/health-and-shutdown.md)
 - [HTTP context ownership](migration/http-context.md)
 - [Controller callbacks](migration/controller-routes.md)
 - [Constructor roles](migration/component-contracts.md)
