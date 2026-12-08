@@ -70,7 +70,7 @@ func (s *ExampleService) EnqueueTask(ctx context.Context, req *EnqueueExampleTas
 		return nil, errcode.QueueUnavailable
 	}
 
-	t, err := task.NewExampleTask(req.Name, applog.TraceIDFrom(ctx))
+	t, err := task.NewExampleTask(req.Name, task.WithTraceID(applog.TraceIDFrom(ctx)))
 	if err != nil {
 		applog.FromContext(ctx).Error("failed to create example task", zap.Error(err))
 		return nil, errcode.QueueError

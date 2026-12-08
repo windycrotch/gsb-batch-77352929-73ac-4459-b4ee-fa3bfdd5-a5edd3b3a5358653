@@ -9,6 +9,10 @@ x-app: &app
     REDIS_QUEUE_DB: 6
     JWT_SECRET: local-development-only
     SERVER_PORT: :3000
+    # How long a caller-provided idempotency key stays valid for dedup/lookup.
+    IDEMPOTENCY_TTL: 24h
+    # Graceful window the worker waits for in-flight tasks after SIGTERM.
+    WORKER_SHUTDOWN_TIMEOUT: 10s
 
 services:
   postgres:

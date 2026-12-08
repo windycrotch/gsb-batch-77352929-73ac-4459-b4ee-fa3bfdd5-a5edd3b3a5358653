@@ -49,15 +49,17 @@ config.LoadEnv → config.Load → bootstrap.InitRuntime → bootstrap.Init<进�
 ```
 HTTP 壳层（耦合 Gin）
   handler      解析/校验请求、调用 service、写响应
-  middleware   链路追踪、恢复、超时、CORS、认证、限流
+  middleware   链路追踪、恢复、超时、CORS、认证、限流、就绪闸门
   router       路由注册（未配置的可选模块自动跳过）
 ───────────────────────────────────────────────────────────────
 应用核心（框架无关）
   service      业务规则；声明它需要的 repository/queue 接口
   repository   持久化（GORM）；context 级事务（InTx/WithTx）
   model        GORM 表模型
+  idempotency  请求标识的规范化与格式校验
+  lifecycle    停机就绪闸门（原子操作，热路径无锁）
   task         异步任务类型与载荷
-  worker       Asynq 服务端、处理器、trace 中间件
+  worker       Asynq 服务端、处理器、trace 中间件、有界停机
   taskqueue    队列边界封装
   errcode      业务错误码
 ───────────────────────────────────────────────────────────────
@@ -107,15 +109,36 @@ router → handler → service → repository → Postgres
 
 ## 异步任务生命周期
 
-1. **发布** — `service` 用 `task.NewExampleTask(name, traceID)` 构建任务，调用 `queue.Enqueue(ctx, task)`。请求 context 中的 `trace_id` 写入载荷。
+### 匿名任务
+
+1. **发布** — `service` 用 `task.NewExampleTask(name, opts)` 构建任务，调用 `queue.Enqueue(ctx, task)`。请求 context 中的 `trace_id` 写入载荷。
 2. **消费** — worker 的 `ServeMux` 按任务类型路由到处理器。`TraceMiddleware` 从载荷恢复 `trace_id`（没有则生成任务域 trace），并记录开始/结束/失败事件及任务 id、队列名、重试次数。
-3. **重试** — `MaxRetry(5)`，指数退避 `5s × 2^n`，上限 1 小时；`ErrorHandler` 记录失败。
+
+### 幂等任务（可重试）
+
+调用方可携带生成的 `request_id`。首个合法提交插入一条 `task_records` 记录（对非空 `request_id` 的部分唯一索引是串行点），并入队一条带确定性 TaskID（`idem:<request_id>`）的 asynq 任务作为第二层去重防护。同标识的并发或重试提交返回已有记录（`replayed=true`），不会再产生一次执行。
+
+worker 以条件更新驱动单向状态机，终态不可回退、重复投递不会重复执行：
+
+```
+queued ──MarkRunning(where state=queued)──▶ running
+running ──MarkSucceeded(where state=running)──▶ succeeded
+queued|running ──MarkFailed──▶ failed
+```
+
+只有赢得 `queued → running` 转换的那次投递会执行业务逻辑，因此即使在至少一次投递下也保证恰好一次执行。任务使用 `MaxRetry(0)`：失败被持久化到记录而非重试，因为 asynq 重试会破坏恰好一次语义。
+
+状态可通过 `GET /api/v1/tasks/:request_id` 查询。未知标识返回 `TASK_NOT_FOUND`，非法标识返回 `IDEMPOTENCY_KEY_INVALID`，超过 `IDEMPOTENCY_TTL` 返回 `IDEMPOTENCY_KEY_EXPIRED`——均为业务错误码，不会是 500。
+
+### 优雅停机
+
+收到 `SIGTERM`/`SIGINT` 时，API 的就绪闸门先关闭，新的任务提交以 `SERVICE_UNAVAILABLE` 拒绝，状态查询保持可用。worker 调用 `asynq.Server.Shutdown`，在 `WORKER_SHUTDOWN_TIMEOUT`（默认 10s）内等待在途任务；窗口耗尽则强制停止服务器并执行 `FailAllNonTerminal`，把所有仍处于 queued/running 的记录标记为失败并记录原因。启动时 `FailRunning` 会恢复上次进程崩溃遗留的 running 记录。因此已接收任务始终进入终态，不会静默丢失。
 
 三个优先级队列：`critical:6 / default:3 / low:1`，并发 10。
 
 ## 配置
 
-所有配置来自环境变量，`config.Load()` 一次性读取并带默认值。`config.LoadEnv` 加载 `cmd/<进程>/.env`，回退到仓库根目录 `.env`。完整变量表见 `README.zh-CN.md`。
+所有配置来自环境变量，`config.Load()` 一次性读取并带默认值。`config.LoadEnv` 加载 `cmd/<进程>/.env`，回退到仓库根目录 `.env`。完整变量表见 `README.zh-CN.md`。任务相关变量：`IDEMPOTENCY_TTL`（默认 24h）与 `WORKER_SHUTDOWN_TIMEOUT`（默认 10s）。
 
 ## 扩展：新增业务模块
 

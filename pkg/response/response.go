@@ -88,6 +88,16 @@ func messageFor(reason string) string {
 		return "queue unavailable"
 	case "QUEUE_ERROR":
 		return "queue error"
+	case "IDEMPOTENCY_KEY_INVALID":
+		return "idempotency key format is invalid"
+	case "IDEMPOTENCY_KEY_MISSING":
+		return "idempotency key is required"
+	case "IDEMPOTENCY_KEY_EXPIRED":
+		return "idempotency key has expired"
+	case "TASK_NOT_FOUND":
+		return "task not found"
+	case "SERVICE_UNAVAILABLE":
+		return "service is shutting down and not accepting new tasks"
 	default:
 		return "operation failed"
 	}

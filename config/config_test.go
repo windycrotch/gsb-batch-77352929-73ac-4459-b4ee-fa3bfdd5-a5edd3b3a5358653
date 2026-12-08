@@ -37,6 +37,7 @@ var allEnvKeys = []string{
 	"LOG_LEVEL", "LOG_FORMAT", "LOG_STACKTRACE_LEVEL",
 	"AUDIT_LOG_ENABLED", "AUDIT_LOG_EXCLUDE_PATHS",
 	"RATE_LIMIT_PER_MINUTE",
+	"IDEMPOTENCY_TTL", "WORKER_SHUTDOWN_TIMEOUT",
 }
 
 func TestLoadDefaults(t *testing.T) {
@@ -98,6 +99,12 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.RateLimit.RequestsPerMinute != 0 {
 		t.Errorf("RequestsPerMinute = %d, want 0", cfg.RateLimit.RequestsPerMinute)
 	}
+	if cfg.Task.IdempotencyTTL != 24*time.Hour {
+		t.Errorf("IdempotencyTTL = %v, want 24h", cfg.Task.IdempotencyTTL)
+	}
+	if cfg.Task.ShutdownTimeout != 10*time.Second {
+		t.Errorf("ShutdownTimeout = %v, want 10s", cfg.Task.ShutdownTimeout)
+	}
 }
 
 func TestLoadFromEnv(t *testing.T) {
@@ -118,6 +125,8 @@ func TestLoadFromEnv(t *testing.T) {
 	t.Setenv("CORS_ALLOW_ORIGINS", "a.com, b.com")
 	t.Setenv("TRUSTED_PROXIES", "10.0.0.1, 10.0.0.2")
 	t.Setenv("AUDIT_LOG_EXCLUDE_PATHS", "/health, /metrics")
+	t.Setenv("IDEMPOTENCY_TTL", "2h")
+	t.Setenv("WORKER_SHUTDOWN_TIMEOUT", "15s")
 
 	cfg := Load()
 
@@ -159,6 +168,12 @@ func TestLoadFromEnv(t *testing.T) {
 	}
 	if len(cfg.Log.AuditExcludes) != 2 {
 		t.Errorf("AuditExcludes = %v, want 2 entries", cfg.Log.AuditExcludes)
+	}
+	if cfg.Task.IdempotencyTTL != 2*time.Hour {
+		t.Errorf("IdempotencyTTL = %v, want 2h", cfg.Task.IdempotencyTTL)
+	}
+	if cfg.Task.ShutdownTimeout != 15*time.Second {
+		t.Errorf("ShutdownTimeout = %v, want 15s", cfg.Task.ShutdownTimeout)
 	}
 }
 

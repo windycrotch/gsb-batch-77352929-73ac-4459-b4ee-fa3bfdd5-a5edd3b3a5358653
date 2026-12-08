@@ -11,6 +11,7 @@ import (
 	"github.com/arixbit/ginblade/config"
 	"github.com/arixbit/ginblade/internal/bootstrap"
 	"github.com/arixbit/ginblade/internal/handler"
+	"github.com/arixbit/ginblade/internal/lifecycle"
 	"github.com/arixbit/ginblade/internal/middleware"
 	"github.com/arixbit/ginblade/internal/repository"
 	"github.com/arixbit/ginblade/internal/router"
@@ -30,6 +31,7 @@ type HTTPHandlers struct {
 	Auth    *handler.AuthHandler
 	Health  *handler.HealthHandler
 	Example *handler.ExampleHandler
+	Task    *handler.TaskHandler
 }
 
 // Server owns the HTTP transport created from application dependencies.
@@ -38,6 +40,7 @@ type Server struct {
 	HTTP        *http.Server
 	Handlers    *HTTPHandlers
 	rateLimiter *middleware.IPRateLimiter
+	gate        *lifecycle.Gate
 }
 
 // NewServer wires HTTP handlers, middleware, and the underlying http.Server.
@@ -51,8 +54,9 @@ func NewServer(reg *bootstrap.Registry) (*Server, error) {
 		rl = middleware.NewIPRateLimiterPerMinute(rpm)
 	}
 
-	handlers := newHTTPHandlers(reg)
-	engine, err := newEngine(reg, handlers, rl)
+	gate := lifecycle.NewGate()
+	handlers := newHTTPHandlers(reg, gate)
+	engine, err := newEngine(reg, handlers, rl, gate)
 	if err != nil {
 		return nil, err
 	}
@@ -62,6 +66,7 @@ func NewServer(reg *bootstrap.Registry) (*Server, error) {
 		HTTP:        newHTTPServer(reg.Cfg, engine),
 		Handlers:    handlers,
 		rateLimiter: rl,
+		gate:        gate,
 	}, nil
 }
 
@@ -76,10 +81,14 @@ func (s *Server) Run() error {
 	return nil
 }
 
-// Shutdown gracefully stops the HTTP server and releases owned resources.
+// Shutdown flips the readiness gate first so new task submissions are rejected
+// with a recognizable error, then gracefully drains in-flight HTTP requests.
 func (s *Server) Shutdown(ctx context.Context) error {
 	if s == nil || s.HTTP == nil {
 		return errNilHTTPServer
+	}
+	if s.gate != nil {
+		s.gate.Shutdown()
 	}
 	if s.rateLimiter != nil {
 		s.rateLimiter.Stop()
@@ -91,6 +100,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 func (s *Server) Close() error {
 	if s == nil || s.HTTP == nil {
 		return errNilHTTPServer
+	}
+	if s.gate != nil {
+		s.gate.Shutdown()
 	}
 	if s.rateLimiter != nil {
 		s.rateLimiter.Stop()
@@ -114,19 +126,24 @@ func validateHTTPRegistry(reg *bootstrap.Registry) error {
 	}
 }
 
-func newHTTPHandlers(reg *bootstrap.Registry) *HTTPHandlers {
+func newHTTPHandlers(reg *bootstrap.Registry, gate *lifecycle.Gate) *HTTPHandlers {
 	db := reg.DB.DB()
 	exampleRepository := repository.NewExampleRepository(db)
 	exampleService := service.NewExampleService(exampleRepository, reg.Queue)
+	taskService := buildTaskService(reg, gate)
 
-	return &HTTPHandlers{
+	handlers := &HTTPHandlers{
 		Auth:    handler.NewAuthHandler(reg.Auth),
 		Health:  handler.NewHealthHandler(reg.DB, reg.Cache),
 		Example: handler.NewExampleHandler(exampleService),
 	}
+	if taskService != nil {
+		handlers.Task = handler.NewTaskHandler(taskService)
+	}
+	return handlers
 }
 
-func newEngine(reg *bootstrap.Registry, handlers *HTTPHandlers, rl *middleware.IPRateLimiter) (*gin.Engine, error) {
+func newEngine(reg *bootstrap.Registry, handlers *HTTPHandlers, rl *middleware.IPRateLimiter, gate *lifecycle.Gate) (*gin.Engine, error) {
 	engine := gin.New()
 	if err := engine.SetTrustedProxies(reg.Cfg.Server.TrustedProxies); err != nil {
 		return nil, fmt.Errorf("set trusted proxies: %w", err)
@@ -151,6 +168,8 @@ func newEngine(reg *bootstrap.Registry, handlers *HTTPHandlers, rl *middleware.I
 		Auth:         handlers.Auth,
 		AuthRequired: authRequired,
 		Example:      handlers.Example,
+		Task:         handlers.Task,
+		Gate:         gate,
 	}); err != nil {
 		return nil, err
 	}

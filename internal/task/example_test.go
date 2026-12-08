@@ -6,7 +6,7 @@ import (
 )
 
 func TestNewExampleTask(t *testing.T) {
-	task, err := NewExampleTask("demo", "trace-1")
+	task, err := NewExampleTask("demo", WithTraceID("trace-1"))
 	if err != nil {
 		t.Fatalf("NewExampleTask: %v", err)
 	}
@@ -41,7 +41,7 @@ func TestNewExampleTaskWithoutTrace(t *testing.T) {
 }
 
 func TestNewExampleTaskBlankTrace(t *testing.T) {
-	task, err := NewExampleTask("demo", "  ")
+	task, err := NewExampleTask("demo", WithTraceID("  "))
 	if err != nil {
 		t.Fatalf("NewExampleTask: %v", err)
 	}
@@ -52,6 +52,37 @@ func TestNewExampleTaskBlankTrace(t *testing.T) {
 	if p.TraceID != "" {
 		t.Fatalf("TraceID = %q, want empty for blank input", p.TraceID)
 	}
+}
+
+func TestNewExampleTaskWithRequestID(t *testing.T) {
+	task, err := NewExampleTask("demo", WithRequestID("req-123"), WithTraceID("trace-1"))
+	if err != nil {
+		t.Fatalf("NewExampleTask: %v", err)
+	}
+	var p ExamplePayload
+	if err := json.Unmarshal(task.Payload(), &p); err != nil {
+		t.Fatalf("unmarshal payload: %v", err)
+	}
+	if p.RequestID != "req-123" {
+		t.Fatalf("RequestID = %q, want req-123", p.RequestID)
+	}
+	if p.TraceID != "trace-1" {
+		t.Fatalf("TraceID = %q, want trace-1", p.TraceID)
+	}
+}
+
+func TestNewExampleTaskBuildsExpectedType(t *testing.T) {
+	task, err := NewExampleTask("demo")
+	if err != nil {
+		t.Fatalf("NewExampleTask: %v", err)
+	}
+	if task.Type() != TypeExampleTask {
+		t.Fatalf("Type = %q, want %q", task.Type(), TypeExampleTask)
+	}
+	if len(task.Payload()) == 0 {
+		t.Fatal("expected non-empty payload")
+	}
+	// Retries are intentionally disabled (asynq.MaxRetry(0)); see NewExampleTask.
 }
 
 func TestExamplePayloadOmitEmptyTrace(t *testing.T) {

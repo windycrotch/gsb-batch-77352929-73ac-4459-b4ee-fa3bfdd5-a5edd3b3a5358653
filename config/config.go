@@ -59,6 +59,10 @@ func Load() *Config {
 		RateLimit: RateLimitConfig{
 			RequestsPerMinute: intEnv("RATE_LIMIT_PER_MINUTE", 0),
 		},
+		Task: TaskConfig{
+			IdempotencyTTL:  durationEnv("IDEMPOTENCY_TTL", 24*time.Hour),
+			ShutdownTimeout: durationEnv("WORKER_SHUTDOWN_TIMEOUT", 10*time.Second),
+		},
 	}
 }
 

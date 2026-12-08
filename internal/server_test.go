@@ -10,6 +10,7 @@ import (
 
 	"github.com/arixbit/ginblade/config"
 	"github.com/arixbit/ginblade/internal/bootstrap"
+	"github.com/arixbit/ginblade/internal/lifecycle"
 	"github.com/arixbit/ginblade/pkg/database"
 	applog "github.com/arixbit/ginblade/pkg/log"
 )
@@ -59,7 +60,7 @@ func TestNewHTTPHandlersWithNilResources(t *testing.T) {
 		Cfg: &config.Config{},
 		DB:  database.NewTestManager(nil),
 	}
-	handlers := newHTTPHandlers(reg)
+	handlers := newHTTPHandlers(reg, lifecycle.NewGate())
 	if handlers == nil {
 		t.Fatal("expected non-nil handlers")
 	}

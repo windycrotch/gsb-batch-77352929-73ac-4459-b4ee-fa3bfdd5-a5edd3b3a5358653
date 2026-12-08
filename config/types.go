@@ -11,6 +11,17 @@ type Config struct {
 	Cors      CorsConfig
 	Log       LogConfig
 	RateLimit RateLimitConfig
+	Task      TaskConfig
+}
+
+// TaskConfig holds idempotent task submission settings.
+type TaskConfig struct {
+	// IdempotencyTTL is how long a caller-provided request ID remains valid
+	// for deduplication and status lookup.
+	IdempotencyTTL time.Duration
+	// ShutdownTimeout bounds how long the worker waits for in-flight tasks
+	// after SIGTERM before marking them failed.
+	ShutdownTimeout time.Duration
 }
 
 // ServerConfig holds HTTP server settings.

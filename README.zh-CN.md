@@ -188,6 +188,8 @@ go run ./cmd/worker
 | GET | `/api/v1/examples` | 分页列表 `?limit=&offset=` | 无 |
 | POST | `/api/v1/examples` | 创建示例（`{"name": "..."}`） | 无 |
 | POST | `/api/v1/examples/tasks` | 发布异步任务（`{"name": "..."}`） | 无 |
+| POST | `/api/v1/tasks` | 幂等提交任务（可带 `request_id`） | 无 |
+| GET | `/api/v1/tasks/:request_id` | 查询任务状态与最终结果 | 无 |
 
 签发 Token：
 
@@ -211,6 +213,39 @@ curl -X POST http://127.0.0.1:3000/api/v1/examples/tasks \
   -H 'Content-Type: application/json' \
   -d '{"name":"demo"}'
 ```
+
+#### 幂等任务提交
+
+客户端可携带由调用方生成的 `request_id`。在有效期（`IDEMPOTENCY_TTL`，默认
+24h）内，同一标识重复提交只产生一次实际执行，并返回与首次一致的结果；不同标识或
+不带标识的提交仍按普通任务处理。
+
+```sh
+# 首次提交（入队一次执行）
+curl -X POST http://127.0.0.1:3000/api/v1/tasks \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"demo","request_id":"caller-uuid-123"}'
+
+# 同标识重试：返回已有任务，不会新增执行
+curl -X POST http://127.0.0.1:3000/api/v1/tasks \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"demo","request_id":"caller-uuid-123"}'
+
+# 查询状态：queued | running | succeeded | failed
+curl http://127.0.0.1:3000/api/v1/tasks/caller-uuid-123
+```
+
+合法 `request_id` 长度 1–128，字符集为 `[A-Za-z0-9]`、`-`、`_`、`:`、`.`，
+且首尾为字母或数字。业务错误码（均非 500）：`IDEMPOTENCY_KEY_INVALID`
+（2001，格式非法）、`IDEMPOTENCY_KEY_MISSING`（2002，缺失）、
+`IDEMPOTENCY_KEY_EXPIRED`（2003，超出有效期）、`TASK_NOT_FOUND`（2004，
+未提交过的标识）、`SERVICE_UNAVAILABLE`（2005，停机期间拒绝新提交）。
+
+任务状态单向推进 `queued -> running -> succeeded | failed`，持久化在
+`task_records` 表：对非空 `request_id` 的部分唯一索引是去重串行点，并以确定性
+asynq TaskID 作为第二层防护。进程收到 `SIGTERM` 后停止接收新任务，在
+`WORKER_SHUTDOWN_TIMEOUT`（默认 10s）窗口内等待在途任务完成；窗口耗尽仍未完成的
+任务会被标记为失败并记录原因，已接收任务不会静默丢失。
 
 ### 响应格式
 

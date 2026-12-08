@@ -3,11 +3,13 @@ package router
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/gin-gonic/gin"
 	"github.com/hibiken/asynq"
 
 	"github.com/arixbit/ginblade/internal/handler"
+	"github.com/arixbit/ginblade/internal/lifecycle"
 	"github.com/arixbit/ginblade/internal/middleware"
 	"github.com/arixbit/ginblade/internal/model"
 	"github.com/arixbit/ginblade/internal/service"
@@ -91,6 +93,34 @@ func TestRegisterRoutesExampleWithoutAuth(t *testing.T) {
 	}
 	if _, ok := paths["POST /api/v1/auth/token"]; ok {
 		t.Error("auth routes should not be registered without an auth handler")
+	}
+}
+
+type routerTaskStore struct{}
+
+func (routerTaskStore) Create(_ context.Context, _ *model.TaskRecord) error { return nil }
+func (routerTaskStore) GetByRequestID(_ context.Context, _ string) (*model.TaskRecord, error) {
+	return nil, nil
+}
+func (routerTaskStore) MarkFailed(_ context.Context, _ uint64, _ string, _ time.Time) error {
+	return nil
+}
+
+func newTaskHandler() *handler.TaskHandler {
+	svc := service.NewTaskService(routerTaskStore{}, &mockExampleQueue{}, lifecycle.NewGate(), time.Hour)
+	return handler.NewTaskHandler(svc)
+}
+
+func TestRegisterTaskRoutes(t *testing.T) {
+	paths := routePaths(t, Dependencies{Task: newTaskHandler(), Gate: lifecycle.NewGate()})
+
+	for _, p := range []string{
+		"POST /api/v1/tasks",
+		"GET /api/v1/tasks/:request_id",
+	} {
+		if _, ok := paths[p]; !ok {
+			t.Errorf("missing route %s; got %v", p, keys(paths))
+		}
 	}
 }
 

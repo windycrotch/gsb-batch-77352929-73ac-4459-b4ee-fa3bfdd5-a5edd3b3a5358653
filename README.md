@@ -114,6 +114,43 @@ curl -X POST http://127.0.0.1:3000/api/v1/examples/tasks \
   -d '{"name":"demo"}'
 ```
 
+## Idempotent Task Submission
+
+The task service supports retry-safe, idempotent submission. A caller may send
+a generated `request_id`; within its validity window (`IDEMPOTENCY_TTL`,
+default 24h) repeated submissions of the same ID produce exactly one execution
+and return the same result, while distinct IDs and ID-less requests behave as
+ordinary tasks.
+
+```sh
+# Submit (first call enqueues one execution)
+curl -X POST http://127.0.0.1:3000/api/v1/tasks \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"demo","request_id":"caller-uuid-123"}'
+
+# Retry with the same ID: returns the existing task, no new execution
+curl -X POST http://127.0.0.1:3000/api/v1/tasks \
+  -H 'Content-Type: application/json' \
+  -d '{"name":"demo","request_id":"caller-uuid-123"}'
+
+# Query current state: queued | running | succeeded | failed
+curl http://127.0.0.1:3000/api/v1/tasks/caller-uuid-123
+```
+
+A valid `request_id` is 1–128 characters of `[A-Za-z0-9]`, `-`, `_`, `:` or
+`.`, starting and ending with an alphanumeric. Business error codes (never a
+raw 500): `IDEMPOTENCY_KEY_INVALID` (2001), `IDEMPOTENCY_KEY_MISSING` (2002),
+`IDEMPOTENCY_KEY_EXPIRED` (2003), `TASK_NOT_FOUND` (2004) and
+`SERVICE_UNAVAILABLE` (2005, returned for new submissions during shutdown).
+
+Task state moves one way only — `queued -> running -> succeeded | failed` —
+and is persisted in the `task_records` table (a partial unique index on
+non-empty `request_id` is the dedup serialization point, with a deterministic
+asynq TaskID as a second guard). On `SIGTERM` the worker stops accepting work,
+waits up to `WORKER_SHUTDOWN_TIMEOUT` (default 10s) for in-flight tasks, then
+marks any still non-terminal records as failed with the reason recorded, so an
+accepted task is never silently lost.
+
 ## Startup Flow
 
 ```mermaid

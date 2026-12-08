@@ -48,7 +48,7 @@ func TestRedisTaskQueueIntegration(t *testing.T) {
 		}
 	})
 
-	queuedTask, err := task.NewExampleTask("integration", "integration-trace")
+	queuedTask, err := task.NewExampleTask("integration", task.WithTraceID("integration-trace"))
 	if err != nil {
 		t.Fatalf("create example task: %v", err)
 	}

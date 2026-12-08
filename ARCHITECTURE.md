@@ -67,15 +67,17 @@ config.LoadEnv → config.Load → bootstrap.InitRuntime → bootstrap.Init<Proc
 ```
 HTTP shell (Gin-coupled)
   handler      parse/validate request, call service, write response
-  middleware   trace, recovery, timeout, CORS, auth, rate limit
+  middleware   trace, recovery, timeout, CORS, auth, rate limit, readiness
   router       route registration (skips optional modules when unconfigured)
 ───────────────────────────────────────────────────────────────
 Application core (framework-free)
   service      business rules; declares the repository/queue interfaces it needs
   repository   persistence (GORM); context-scoped transactions (InTx/WithTx)
   model        GORM table models
+  idempotency  request-id normalization and format validation
+  lifecycle    shutdown readiness gate (atomic, lock-free on the hot path)
   task         async task types and payloads
-  worker       Asynq server, handlers, trace middleware
+  worker       Asynq server, handlers, trace middleware, bounded shutdown
   taskqueue    queue boundary wrapper
   errcode      business error codes
 ───────────────────────────────────────────────────────────────
@@ -139,15 +141,54 @@ Conventions:
 
 ## Async Task Lifecycle
 
-1. **Publish** — `service` builds a task with
-   `task.NewExampleTask(name, traceID)` and calls `queue.Enqueue(ctx, task)`.
-   The `trace_id` from the request context is embedded in the payload.
+### Anonymous tasks
+
+1. **Publish** — `service` builds a task with `task.NewExampleTask(name, opts)`
+   and calls `queue.Enqueue(ctx, task)`. The `trace_id` from the request
+   context is embedded in the payload.
 2. **Consume** — the worker's `ServeMux` routes by task type to the handler.
    A `TraceMiddleware` restores the `trace_id` from the payload (or creates
    one scoped to the task), and logs start/finish/failure events with task
    id, queue name, and retry count.
-3. **Retry** — `MaxRetry(5)` with exponential backoff `5s × 2^n` capped at
-   1h; an `ErrorHandler` records failures.
+
+### Idempotent tasks (retry-safe)
+
+A caller may attach a generated `request_id`. The first valid submission
+inserts one `task_records` row (a partial unique index on non-empty
+`request_id` is the serialization point) and enqueues one asynq task carrying
+a deterministic TaskID (`idem:<request_id>`) as a second dedup guard.
+Concurrent or retried submissions with the same key return the existing
+record with `replayed=true` and never create another execution.
+
+The worker drives a one-way state machine with conditional updates so a
+terminal state can never regress and a redelivered task cannot re-execute:
+
+```
+queued ──MarkRunning(where state=queued)──▶ running
+running ──MarkSucceeded(where state=running)──▶ succeeded
+queued|running ──MarkFailed──▶ failed
+```
+
+Only the delivery that wins the `queued → running` transition runs the
+executor, which yields exactly-once execution even under at-least-once
+delivery. Tasks use `MaxRetry(0)`: a failure is recorded durably on the row
+instead of being retried, because an asynq retry would violate exactly-once.
+
+State is queryable via `GET /api/v1/tasks/:request_id`. Unknown keys return
+`TASK_NOT_FOUND`; malformed keys return `IDEMPOTENCY_KEY_INVALID`; keys past
+`IDEMPOTENCY_TTL` return `IDEMPOTENCY_KEY_EXPIRED` — all business codes,
+never 500.
+
+### Graceful shutdown
+
+On `SIGTERM`/`SIGINT`, the API's readiness gate flips first so new task
+submissions fail with `SERVICE_UNAVAILABLE` while status lookups stay open.
+The worker calls `asynq.Server.Shutdown` and waits up to
+`WORKER_SHUTDOWN_TIMEOUT` (default 10s) for in-flight tasks; if the window is
+exhausted it force-stops the server and runs `FailAllNonTerminal`, marking
+every still queued/running record failed with the reason recorded. On startup
+`FailRunning` recovers rows orphaned by a prior hard crash. An accepted task
+therefore always ends in a terminal state rather than being silently lost.
 
 Three queues with priorities: `critical:6 / default:3 / low:1`, concurrency
 10.
@@ -157,7 +198,8 @@ Three queues with priorities: `critical:6 / default:3 / low:1`, concurrency
 All configuration comes from environment variables, read once in
 `config.Load()` with sensible defaults. `config.LoadEnv` loads
 `cmd/<process>/.env` and falls back to the repository-root `.env`. See
-`README.md` for the full variable table.
+`README.md` for the full variable table. Task-related variables:
+`IDEMPOTENCY_TTL` (default 24h) and `WORKER_SHUTDOWN_TIMEOUT` (default 10s).
 
 ## Extending: Add a New Business Module
 
