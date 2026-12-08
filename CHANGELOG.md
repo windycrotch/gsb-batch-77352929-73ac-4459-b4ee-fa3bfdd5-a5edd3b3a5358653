@@ -1,3 +1,11 @@
+## Unreleased
+
+_Bug fixes_
+
+- Fixed the `jira_issue` table to retry HTTP 429 (rate limit) responses with exponential backoff instead of failing the whole SQL query, with a per-query retry budget of 5 retries and issue de-duplication so retries never produce duplicate rows. Expired `nextPageToken` responses now restart pagination once instead of returning no rows.
+- Fixed the `jira_issue` table so a custom field mapping lookup failure no longer silently empties the `sprint_ids`, `sprint_names` and `epic_key` columns via guessed default ids: the query still returns issues, the affected columns are `NULL`, and a successful mapping is cached for the connection so later queries skip the field search.
+- Fixed the `jira_project` table to de-duplicate projects by id and to never return more rows than the server-declared total when offsets shift mid-pagination, and to stop requesting further pages as soon as a query is cancelled or its row limit is reached.
+
 ## v2.0.5 [2026-11-13]
 
 _Dependencies_

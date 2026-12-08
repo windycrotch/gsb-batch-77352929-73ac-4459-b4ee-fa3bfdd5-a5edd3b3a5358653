@@ -76,3 +76,10 @@ from
 where
   project_key = 'TEST';
 ```
+
+## Pagination behaviour
+
+- `jira_project` pages through `startAt` offsets. Because Jira may report the same project on overlapping pages when projects are created mid-pagination, rows are **de-duplicated by project id** within a query.
+- The number of rows returned never exceeds the total declared by the server for the query, even if the underlying offsets shift while paging.
+- When a query is cancelled or its row limit is reached, no further page requests are issued.
+- HTTP 429 responses are retried with exponential backoff, using the same per-query retry budget as `jira_issue` (5 retries).

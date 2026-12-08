@@ -158,6 +158,17 @@ func listProjects(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateDat
 		query = fmt.Sprintf("&%stypeKey=%s", query, d.EqualsQualString("project_type_key"))
 	}
 
+	// Per-query state provides the shared retry budget and the set of
+	// project ids already emitted by this query.
+	state := getAPIQueryState(ctx, d)
+
+	// total is the last server-declared total. It caps the number of rows we
+	// will emit even if offsets shift while pages are streaming.
+	serverTotal := -1
+	// totalEmitted counts every project row streamed for this query,
+	// including any row with a missing id, so the total cap is exact.
+	totalEmitted := 0
+
 	last := 0
 	for {
 		apiEndpoint := fmt.Sprintf(
@@ -169,35 +180,77 @@ func listProjects(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateDat
 			apiEndpoint = fmt.Sprintf("%s%s", apiEndpoint, query)
 		}
 
-		req, err := client.NewRequestWithContext(ctx, "GET", apiEndpoint, nil)
+		// Allocate per attempt so a partially-decoded response from a failed
+		// attempt can never leak into the retry.
+		var projectList *ProjectListResult
+		err := state.withRateLimitRetry(ctx, func() error {
+			projectList = new(ProjectListResult)
+			req, reqErr := client.NewRequestWithContext(ctx, "GET", apiEndpoint, nil)
+			if reqErr != nil {
+				plugin.Logger(ctx).Error("jira_project.listProjects", "get_request_error", reqErr)
+				return reqErr
+			}
+
+			res, doErr := client.Do(req, projectList)
+			if doErr != nil {
+				plugin.Logger(ctx).Debug("jira_project.listProjects", "api_error", doErr)
+				return newResponseError(responseHTTP(res), apiEndpoint, doErr)
+			}
+			return nil
+		})
 		if err != nil {
-			plugin.Logger(ctx).Error("jira_project.listProjects", "get_request_error", err)
+			if ctx.Err() != nil {
+				return nil, nil
+			}
 			return nil, err
 		}
 
-		projectList := new(ProjectListResult)
-		res, err := client.Do(req, projectList)
-		body, _ := io.ReadAll(res.Body)
-		plugin.Logger(ctx).Debug("jira_project.listProjects", "res_body", string(body))
-
-		if err != nil {
-			plugin.Logger(ctx).Error("jira_project.listProjects", "api_error", err)
-			return nil, err
+		// Keep the largest total the server declares: a page reporting a
+		// transiently smaller total must not truncate rows that legitimately
+		// exist, while growth from projects created mid-pagination is still
+		// bounded by a real server value.
+		if projectList.Total > serverTotal {
+			serverTotal = projectList.Total
 		}
 
 		for _, project := range projectList.Values {
+			// Stop once the server's declared total has been reached. Offsets
+			// shifting while paging can otherwise over-report rows.
+			if serverTotal >= 0 && totalEmitted >= serverTotal {
+				plugin.Logger(ctx).Debug("jira_project.listProjects", "total_reached",
+					"total", serverTotal, "emitted", totalEmitted)
+				return nil, nil
+			}
+
+			// De-duplicate by project id: pages may overlap when projects are
+			// created mid-pagination.
+			if !state.claimProject(project.ID) {
+				continue
+			}
+			totalEmitted++
+
 			d.StreamListItem(ctx, project)
 			// Context may get cancelled due to manual cancellation or if the limit has been reached
-			if d.RowsRemaining(ctx) == 0 {
+			if rowsRemaining(ctx, d) == 0 {
 				return nil, nil
 			}
 		}
+
+		// An empty page would otherwise loop forever if IsLast is not set.
+		if len(projectList.Values) == 0 {
+			return nil, nil
+		}
+
+		// Stop before requesting any further pages when cancelled or limited.
+		if queryCancelled(ctx, d) {
+			return nil, nil
+		}
+
 		last = projectList.StartAt + len(projectList.Values)
 		if projectList.IsLast {
 			return nil, nil
 		}
 	}
-
 }
 
 //// HYDRATE FUNCTION
@@ -229,10 +282,12 @@ func getProject(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData)
 
 	project := new(Project)
 	res, err := client.Do(req, project)
-	body, _ := io.ReadAll(res.Body)
-	plugin.Logger(ctx).Debug("jira_project.getProject", "res_body", string(body))
-
 	if err != nil {
+		if res != nil && res.Body != nil {
+			// Drain and close the body so the connection can be reused.
+			_, _ = io.Copy(io.Discard, io.LimitReader(res.Body, 64*1024))
+			_ = res.Body.Close()
+		}
 		if isNotFoundError(err) {
 			return nil, nil
 		}
@@ -240,7 +295,7 @@ func getProject(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData)
 		return nil, err
 	}
 
-	return project, err
+	return project, nil
 }
 
 func getProjectProperties(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {

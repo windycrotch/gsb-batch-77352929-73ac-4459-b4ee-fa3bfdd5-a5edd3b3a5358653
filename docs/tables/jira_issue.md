@@ -312,3 +312,9 @@ where
 order by
   status_category;
 ```
+
+## Rate limiting and field mapping behaviour
+
+- **HTTP 429 (rate limit):** each paginated request is retried with exponential backoff. The retry budget is shared across the whole query and capped at **5 retries**; if the budget is exhausted the query fails with an explicit rate-limit error instead of silently returning partial data. Retries never duplicate issue rows, because issues are de-duplicated by id within a query.
+- **Expired pagination token:** when Jira rejects a `nextPageToken`, pagination restarts once. Rows already streamed are de-duplicated, so the restart never double-counts issues.
+- **Custom field mapping (`sprint_ids`, `sprint_names`, `epic_key`):** field ids are resolved from the Jira field search API and cached for the connection, so subsequent queries do not repeat the lookup. If the lookup fails, the query **still returns issues**; the custom-field columns are simply `NULL` for that query, and the next query retries the lookup.

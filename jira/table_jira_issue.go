@@ -3,8 +3,13 @@ package jira
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/andygrunwald/go-jira"
 	"github.com/turbot/steampipe-plugin-sdk/v6/grpc/proto"
@@ -292,10 +297,16 @@ func listIssues(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData)
 		jql = fmt.Sprintf("project=%s AND %s", project.Key, qualJQL)
 	}
 
-	// Get dynamic custom field mappings
+	// Per-query state: retry budget, pagination restart budget, and issue
+	// de-duplication. All projects and all pages of this query share it.
+	state := getAPIQueryState(ctx, d)
+
+	// Get dynamic custom field mappings. A failure here is non-fatal: the
+	// query still returns issues, but the sprint/epic columns will be empty
+	// for this query.
 	keys, err := getCustomFieldMappings(ctx, d)
 	if err != nil {
-		plugin.Logger(ctx).Error("jira_issue.listIssues", "custom_field_mapping_error", err)
+		plugin.Logger(ctx).Warn("jira_issue.listIssues", "custom_field_mapping_error", err)
 	}
 
 	// Get required fields based on selected columns
@@ -306,46 +317,83 @@ func listIssues(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData)
 		requiredFields = append(requiredFields, v)
 	}
 
-	// Use dynamic field selection
-	requestBody := map[string]interface{}{
-		"jql":        jql,
-		"maxResults": limit,
-		"fields":     requiredFields,
-		"expand":     "names", // Remove changelog from expand
+	// buildIssueRequest rebuilds the POST body. A stale nextPageToken is
+	// dropped when the server rejects it so the paginator can restart from
+	// the beginning.
+	buildIssueRequest := func(nextPageToken string) map[string]interface{} {
+		body := map[string]interface{}{
+			"jql":        jql,
+			"maxResults": limit,
+			"fields":     requiredFields,
+			"expand":     "names", // Remove changelog from expand
+		}
+		if nextPageToken != "" {
+			body["nextPageToken"] = nextPageToken
+		}
+		return body
 	}
 
+	nextPageToken := ""
 	for {
-		searchResult, _, err := searchWithContext(ctx, d, requestBody)
-		if searchResult.NextPageToken != "" {
-			requestBody["nextPageToken"] = searchResult.NextPageToken
-		}
-		if err != nil {
-			plugin.Logger(ctx).Error("jira_issue.listIssues", "search_error", err)
-			return nil, err
-		}
-		issues := searchResult.Issues
+		requestBody := buildIssueRequest(nextPageToken)
 
+		var searchResult *searchResult
+		err := state.withRateLimitRetry(ctx, func() error {
+			var callErr error
+			searchResult, _, callErr = searchWithContext(ctx, d, requestBody)
+			return callErr
+		})
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, nil
+			}
+
+			var apiErr *apiCallError
+			if errors.As(err, &apiErr) && apiErr.isExpiredPageToken() {
+				if nextPageToken != "" && state.consumePageTokenRestart() {
+					plugin.Logger(ctx).Warn("jira_issue.listIssues", "expired_page_token", apiErr.Endpoint,
+						"restart", true, "message", apiErr.Error())
+					nextPageToken = ""
+					continue
+				}
+				// Expiry on the first page is a genuine bad request; an
+				// expiry we cannot restart from is a hard, explicit failure.
+				if nextPageToken != "" {
+					return nil, fmt.Errorf("jira pagination token expired and could not be recovered (endpoint %s): %w", apiErr.Endpoint, err)
+				}
+			}
+
 			if isNotFoundError(err) || isBadRequestError(err) {
 				return nil, nil
 			}
-			plugin.Logger(ctx).Error("jira_issue.listIssues", "api_error", err)
+			plugin.Logger(ctx).Error("jira_issue.listIssues", "search_error", err)
 			return nil, err
 		}
 
-		for _, issue := range issues {
+		for _, issue := range searchResult.Issues {
+			// De-duplicate by issue id so retries / pagination restarts never
+			// emit the same issue twice within a query.
+			if !state.claimIssue(issue.ID) {
+				continue
+			}
 			d.StreamListItem(ctx, IssueInfo{issue, keys})
 			// Context may get cancelled due to manual cancellation or if the limit has been reached
-			if d.RowsRemaining(ctx) == 0 {
+			if rowsRemaining(ctx, d) == 0 {
 				return nil, nil
 			}
 		}
 
 		// For v3 API, use IsLast to determine if there are more pages
-		if searchResult.IsLast {
+		if searchResult.IsLast || searchResult.NextPageToken == "" {
 			return nil, nil
 		}
+		nextPageToken = searchResult.NextPageToken
 
+		// Stop before issuing another request if the query was cancelled or
+		// the row limit has been reached.
+		if queryCancelled(ctx, d) {
+			return nil, nil
+		}
 	}
 }
 
@@ -794,66 +842,220 @@ func getFieldKey(ctx context.Context, d *plugin.QueryData, names map[string]stri
 	return ""
 }
 
-// getCustomFieldMappings retrieves and caches custom field mappings dynamically
+// getCustomFieldMappings resolves the custom field ids used by the
+// sprint/epic columns.
+//
+// Resolution is layered so the field search endpoint is hit at most twice per
+// query and, once it succeeds, not at all for later queries on the same
+// connection:
+//
+//  1. connection cache - a successful mapping is reused by every subsequent
+//     query on that connection. This is also consulted before any request is
+//     made, so a steady-state query performs zero field searches.
+//  2. per-query memo (sync.Once) - sibling list calls for one query share a
+//     single in-flight lookup.
+//  3. the Jira field search endpoint (at most two requests).
+//
+// A lookup failure is deliberately NOT cached: the current query degrades
+// gracefully (issues are still returned and the custom-field columns are
+// empty) and the next query gets another chance to resolve real field ids.
 func getCustomFieldMappings(ctx context.Context, d *plugin.QueryData) (map[string]string, error) {
-	cacheKey := "custom_field_mappings"
-	if cachedData, ok := d.ConnectionCache.Get(ctx, cacheKey); ok {
-		return cachedData.(map[string]string), nil
+	const cacheKey = "custom_field_mappings"
+
+	// Fast path: a previous query on this connection already resolved the
+	// mapping. The wrapper type distinguishes "resolved, but no matching
+	// fields exist" from "never resolved".
+	if entry, ok := loadCachedFieldMappings(ctx, d); ok {
+		return entry.copy(), nil
 	}
 
-	client, err := connect(ctx, d)
-	if err != nil {
-		plugin.Logger(ctx).Error("jira_issue.getCustomFieldMappings", "connection_error", err)
-		return nil, err
+	state := getAPIQueryState(ctx, d)
+	state.mappingsOnce.Do(func() {
+		state.mappings, state.mappingsErr = fetchCustomFieldMappings(ctx, d)
+		if state.mappingsErr != nil {
+			return
+		}
+		// Only cache a successful resolution so a failure never poisons the
+		// cache. An empty-but-successful result is cached too: repeating the
+		// field search would not find anything new.
+		storeCachedFieldMappings(ctx, d, &customFieldMappingsCache{
+			mappings: state.mappings,
+			resolved: true,
+		})
+	})
+
+	// Return a copy so callers cannot mutate the cached map.
+	mappings := make(map[string]string, len(state.mappings))
+	for k, v := range state.mappings {
+		mappings[k] = v
 	}
+	return mappings, state.mappingsErr
+}
 
-	mappings := make(map[string]string)
+// customFieldMappingsCache is the value stored in the connection cache.
+type customFieldMappingsCache struct {
+	mappings map[string]string
+	resolved bool
+}
 
-	// Search for common custom fields
-	fieldQueries := []string{"Sprint", "Epic"}
+func (c *customFieldMappingsCache) copy() map[string]string {
+	mappings := make(map[string]string, len(c.mappings))
+	for k, v := range c.mappings {
+		mappings[k] = v
+	}
+	return mappings
+}
 
-	for _, query := range fieldQueries {
-		req, err := client.NewRequestWithContext(ctx, "GET", fmt.Sprintf("rest/api/3/field/search?query=%s", query), nil)
-		if err != nil {
-			plugin.Logger(ctx).Error("jira_issue.getCustomFieldMappings", "request_creation_error", err)
-			continue
-		}
+const customFieldMappingsTTL = time.Hour
 
-		req.Header.Set("Accept", "application/json")
+// fieldMappingsRegistry is a deterministic, process-local fallback for the
+// connection cache. ristretto (backing ConnectionCache) is best-effort and may
+// drop a freshly-written value under contention; that would break the
+// "no repeat field search once mappings are resolved" guarantee. The
+// registry is keyed by connection name and only stores successful results.
+var fieldMappingsRegistry = struct {
+	sync.Mutex
+	entries map[string]*customFieldMappingsCache
+}{entries: make(map[string]*customFieldMappingsCache)}
 
-		var response CustomFieldSearchResponse
-		_, err = client.Do(req, &response)
-		if err != nil {
-			plugin.Logger(ctx).Error("jira_issue.getCustomFieldMappings", "api_error", err)
-			continue
-		}
+// fieldMappingsCacheKey scopes the process-level fallback cache to both the
+// connection name and its configured base URL, so two Jira instances never
+// share field ids.
+func fieldMappingsCacheKey(d *plugin.QueryData) string {
+	if d == nil {
+		return "jira_custom_field_mappings"
+	}
+	name := ""
+	if d.Connection != nil {
+		name = d.Connection.Name
+	}
+	baseURL := ""
+	if config := GetConfig(d.Connection); config.BaseUrl != nil {
+		baseURL = *config.BaseUrl
+	}
+	return "jira_custom_field_mappings_" + name + "_" + baseURL
+}
 
-		for _, field := range response.Values {
-			switch field.Name {
-			case "Sprint":
-				mappings["sprint"] = field.ID
-			case "Epic Link":
-				mappings["epic"] = field.ID
-			case "Story Points":
-				mappings["storypoints"] = field.ID
+func loadCachedFieldMappings(ctx context.Context, d *plugin.QueryData) (*customFieldMappingsCache, bool) {
+	if d != nil && d.ConnectionCache != nil {
+		if cachedData, ok := d.ConnectionCache.Get(ctx, "custom_field_mappings"); ok {
+			if entry, ok := cachedData.(*customFieldMappingsCache); ok && entry != nil && entry.resolved {
+				return entry, true
 			}
 		}
 	}
 
-	// Set default fallback values if not found
-	if mappings["sprint"] == "" {
-		mappings["sprint"] = "customfield_10020"
+	fieldMappingsRegistry.Lock()
+	defer fieldMappingsRegistry.Unlock()
+	if entry, ok := fieldMappingsRegistry.entries[fieldMappingsCacheKey(d)]; ok && entry.resolved {
+		return entry, true
 	}
-	if mappings["epic"] == "" {
-		mappings["epic"] = "customfield_10014"
+	return nil, false
+}
+
+func storeCachedFieldMappings(ctx context.Context, d *plugin.QueryData, entry *customFieldMappingsCache) {
+	if d != nil && d.ConnectionCache != nil {
+		_ = d.ConnectionCache.SetWithTTL(ctx, "custom_field_mappings", entry, customFieldMappingsTTL)
 	}
 
-	// Cache for 1 hour
-	_ = d.ConnectionCache.Set(ctx, cacheKey, mappings)
+	fieldMappingsRegistry.Lock()
+	defer fieldMappingsRegistry.Unlock()
+	fieldMappingsRegistry.entries[fieldMappingsCacheKey(d)] = entry
+}
+
+// fetchCustomFieldMappings resolves the field ids for the custom fields used
+// by the issue columns.
+//
+// The field search endpoint filters on a name substring, so two narrowly
+// scoped searches are issued ("Sprint" and "Epic Link"). Two requests is the
+// documented ceiling for a single query; both feed the same mapping so a
+// failure of either one only degrades the columns it supplies.
+func fetchCustomFieldMappings(ctx context.Context, d *plugin.QueryData) (map[string]string, error) {
+	client, err := connect(ctx, d)
+	if err != nil {
+		plugin.Logger(ctx).Error("jira_issue.fetchCustomFieldMappings", "connection_error", err)
+		return nil, err
+	}
+
+	mappings := make(map[string]string)
+	var firstErr error
+
+	searches := []struct {
+		query string
+		apply func(field CustomField)
+	}{
+		{
+			query: "Sprint",
+			apply: func(field CustomField) {
+				if field.Name == "Sprint" {
+					mappings["sprint"] = field.ID
+				}
+			},
+		},
+		{
+			query: "Epic Link",
+			apply: func(field CustomField) {
+				switch field.Name {
+				case "Epic Link":
+					mappings["epic"] = field.ID
+				case "Story Points":
+					mappings["storypoints"] = field.ID
+				}
+			},
+		},
+	}
+
+	for _, search := range searches {
+		if ctx.Err() != nil {
+			return mappings, ctx.Err()
+		}
+
+		var response CustomFieldSearchResponse
+		req, reqErr := client.NewRequestWithContext(ctx, "GET",
+			"rest/api/3/field/search?maxResults=50&query="+url.QueryEscape(search.query), nil)
+		if reqErr != nil {
+			plugin.Logger(ctx).Warn("jira_issue.fetchCustomFieldMappings", "request_creation_error", reqErr)
+			if firstErr == nil {
+				firstErr = reqErr
+			}
+			continue
+		}
+		req.Header.Set("Accept", "application/json")
+
+		resp, doErr := client.Do(req, &response)
+		if doErr != nil {
+			apiErr := newResponseError(responseHTTP(resp), "rest/api/3/field/search", doErr)
+			plugin.Logger(ctx).Warn("jira_issue.fetchCustomFieldMappings", "field_search_error", apiErr)
+			if firstErr == nil {
+				firstErr = apiErr
+			}
+			continue
+		}
+
+		for _, field := range response.Values {
+			search.apply(field)
+		}
+	}
+
+	if firstErr != nil {
+		return mappings, fmt.Errorf("failed to resolve custom field mappings: %w", firstErr)
+	}
+
+	// A successful response that contains none of the fields we need is still
+	// a successful resolution; it simply means the columns stay empty.
 	return mappings, nil
 }
 
+func responseHTTP(resp *jira.Response) *http.Response {
+	if resp == nil {
+		return nil
+	}
+	return resp.Response
+}
+
 func searchWithContext(ctx context.Context, d *plugin.QueryData, requestBody map[string]interface{}) (*searchResult, *jira.Response, error) {
+	const endpoint = "rest/api/3/search/jql"
+
 	client, err := connect(ctx, d)
 	if err != nil {
 		plugin.Logger(ctx).Error("jira_issue.listIssues.searchWithContext", "connection_error", err)
@@ -861,7 +1063,7 @@ func searchWithContext(ctx context.Context, d *plugin.QueryData, requestBody map
 	}
 
 	// Create POST request
-	req, err := client.NewRequestWithContext(ctx, "POST", "rest/api/3/search/jql", requestBody)
+	req, err := client.NewRequestWithContext(ctx, "POST", endpoint, requestBody)
 	if err != nil {
 		plugin.Logger(ctx).Error("jira_issue.searchWithContext", "request_creation_error", err)
 		return nil, nil, err
@@ -874,10 +1076,15 @@ func searchWithContext(ctx context.Context, d *plugin.QueryData, requestBody map
 	v := new(searchResult)
 	resp, err := client.Do(req, v)
 	if err != nil {
-		plugin.Logger(ctx).Error("jira_issue.searchWithContext", "api_request_error", err)
-		err = jira.NewJiraError(resp, err)
+		// Avoid log spam for rate limiting (the caller retries it); the
+		// underlying transport error is preserved either way.
+		jiraErr := newResponseError(responseHTTP(resp), endpoint, err)
+		if !jiraErr.isRateLimited() {
+			plugin.Logger(ctx).Error("jira_issue.searchWithContext", "api_request_error", err)
+		}
+		return v, resp, jiraErr
 	}
-	return v, resp, err
+	return v, resp, nil
 }
 
 //// Required Structs
