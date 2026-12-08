@@ -1,0 +1,5 @@
+# default reviewers
+*               @greenbone/security-intelligence 
+
+# .github
+.github/        @greenbone/security-intelligence @greenbone/devops
