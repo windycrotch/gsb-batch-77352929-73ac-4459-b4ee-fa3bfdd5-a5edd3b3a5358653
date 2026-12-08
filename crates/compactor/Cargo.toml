@@ -1,0 +1,43 @@
+[package]
+name = "flow-compactor"
+description = "Incremental Iceberg compaction for Contrast Flow"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+flow-model.workspace = true
+flow-state-store.workspace = true
+flow-materializer.workspace = true
+flow-iceberg-ext.workspace = true
+iceberg.workspace = true
+parquet.workspace = true
+arrow-array.workspace = true
+arrow-row.workspace = true
+arrow-schema.workspace = true
+arrow-select.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+futures.workspace = true
+anyhow.workspace = true
+async-trait.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+serde.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio.workspace = true
+
+[lints]
+workspace = true
+
+# Exercise the production S3 adapter against a request-counting local endpoint.
+[dev-dependencies.iceberg-storage-opendal]
+version = "=0.10.1"
+default-features = false
+features = ["opendal-s3"]
