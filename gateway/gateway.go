@@ -114,6 +114,9 @@ type HandleT struct {
 	sourceSuccess                *stats.KassetteStats
 	sourceFailure                *stats.KassetteStats
 	sourceDisabled               *stats.KassetteStats
+
+	server   *http.Server
+	stopOnce sync.Once
 }
 
 type webRequestT struct {
@@ -220,7 +223,9 @@ func (gateway *HandleT) Setup(jobsDB *jobsdb.HandleT, routerJobsDB *jobsdb.Handl
 
 	go gateway.startWorkerHandlerTickers()
 
-	gateway.startWebHandler()
+	// Start the HTTP server in the background so Setup returns and the caller
+	// can finish wiring recovery and shutdown handling before blocking.
+	go gateway.startWebHandler()
 }
 
 func (gateway *HandleT) startWorkerHandlerTickers() {
@@ -595,12 +600,29 @@ func (gateway *HandleT) startWebHandler() {
 
 	serverPort := viper.GetString("serverPort")
 
-	err := r.Run(":" + serverPort)
+	gateway.server = &http.Server{Addr: ":" + serverPort, Handler: r}
 
-	if err != nil {
+	err := gateway.server.ListenAndServe()
+
+	if err != nil && err != http.ErrServerClosed {
 		println(err.Error())
 		return
 	}
+}
+
+// Stop gracefully stops the gateway HTTP server. In-flight requests (and the
+// requests they acknowledged) are allowed to finish and be written to the jobs
+// DB, so an acknowledged job is never lost on shutdown.
+func (gateway *HandleT) Stop() {
+	gateway.stopOnce.Do(func() {
+		if gateway.server != nil {
+			ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
+			if err := gateway.server.Shutdown(ctx); err != nil {
+				logger.Error(fmt.Sprintf("Gateway shutdown error: %s", err.Error()))
+			}
+		}
+	})
 }
 
 func (gateway *HandleT) extractHandler(c *gin.Context) {
@@ -1139,9 +1161,14 @@ func (gateway *HandleT) webRequestBatchDBWriter(process int) {
 			jobWriteKeyMap[newJob.UUID] = writeKey
 		}
 
-		errorMessagesMap, _ := gateway.jobsDB.Store(jobList)
-		for uuid, err := range errorMessagesMap {
-			jobIDReqMap[uuid].done <- err
+		errorMessagesMap, success := gateway.jobsDB.Store(jobList)
+		for uid, req := range jobIDReqMap {
+			if !success {
+				// Never acknowledge a request whose job was not persisted.
+				req.done <- "Failed to persist event batch"
+				continue
+			}
+			req.done <- errorMessagesMap[uid]
 		}
 	}
 }

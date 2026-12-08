@@ -38,6 +38,14 @@ var (
 	rawDataDestinations  []string
 
 	transformBatchSize int
+
+	// processorBatchSize caps how many gateway jobs are claimed and
+	// transformed in a single batch.
+	processorBatchSize = 10
+
+	// processorTransformRetryDelay is how long a gateway job waits before it
+	// is retried after a transformation/destination fan-out failure.
+	processorTransformRetryDelay = 2 * time.Second
 )
 
 type HandleT struct {
@@ -50,6 +58,8 @@ type HandleT struct {
 	userPQItemMap  map[string]*pqItemT
 	userJobPQ      pqT
 	userPQLock     sync.Mutex
+	stopCh         chan struct{}
+	stopOnce       sync.Once
 }
 
 func loadConfig() {
@@ -70,6 +80,7 @@ func (proc *HandleT) Setup(gatewayDB *jobsdb.HandleT, routerDB *jobsdb.HandleT, 
 	proc.userEventsMap = make(map[string][]interface{})
 	proc.userPQItemMap = make(map[string]*pqItemT)
 	proc.userJobPQ = make(pqT, 0)
+	proc.stopCh = make(chan struct{})
 
 	configInitialized = false
 
@@ -84,74 +95,115 @@ func (proc *HandleT) Setup(gatewayDB *jobsdb.HandleT, routerDB *jobsdb.HandleT, 
 	}
 }
 
-func (proc *HandleT) mainLoop() {
+// Stop signals the processor loops to stop claiming new work.
+func (proc *HandleT) Stop() {
+	proc.stopOnce.Do(func() {
+		if proc.stopCh != nil {
+			close(proc.stopCh)
+		}
+	})
+}
 
+// SetupWithConnections initialises the processor with an explicit connection
+// map instead of subscribing to the backend config bus. It is used by tests to
+// drive the real processor loops deterministically.
+func (proc *HandleT) SetupWithConnections(gatewayDB *jobsdb.HandleT, routerDB *jobsdb.HandleT,
+	batchRouterDB *jobsdb.HandleT, connections []backendconfig.ConnectionDetailT) {
+	loadConfig()
+
+	proc.gatewayDB = gatewayDB
+	proc.routerDB = routerDB
+	proc.batchRouterDB = batchRouterDB
+	proc.transformer = &transformerHandleT{}
+	proc.userJobListMap = make(map[string][]*jobsdb.JobT)
+	proc.userEventsMap = make(map[string][]interface{})
+	proc.userPQItemMap = make(map[string]*pqItemT)
+	proc.userJobPQ = make(pqT, 0)
+	proc.stopCh = make(chan struct{})
+
+	proc.transformer.Setup()
+
+	configSubscriberLock.Lock()
+	connectionMap = map[int]backendconfig.ConnectionDetailT{}
+	for _, conn := range connections {
+		connectionMap[conn.Connection.ID] = conn
+	}
+	configInitialized = true
+	configSubscriberLock.Unlock()
+
+	go proc.mainLoop()
+	if processSessions {
+		go proc.createSessions()
+	}
+}
+
+// ProcessBatchForTest synchronously processes one already-claimed batch
+// through the same fan-out path the processor loop uses.
+func (proc *HandleT) ProcessBatchForTest(jobList []*jobsdb.JobT) {
+	proc.processJobsForDest(jobList, nil)
+}
+
+func (proc *HandleT) mainLoop() {
 	for {
+		select {
+		case <-proc.stopCh:
+			logger.Info("Processor main loop stopped")
+			return
+		default:
+		}
 
 		if !configInitialized {
-			logger.Info("Backend Config is not initialised yet!")
+			time.Sleep(100 * time.Millisecond)
 			continue
 		}
 
-		toQuery := 10
+		batch := proc.gatewayDB.ClaimBatch([]string{gateway.CustomVal}, processorBatchSize)
 
-		retryList := proc.gatewayDB.GetToRetry([]string{gateway.CustomVal}, toQuery)
-
-		unprocessedList := proc.gatewayDB.GetUnprocessed([]string{gateway.CustomVal}, toQuery)
-
-		if len(unprocessedList)+len(retryList) == 0 {
+		if len(batch) == 0 {
 			logger.Debug("No unprocessed and retry jobs to process")
-			time.Sleep(2 * time.Second)
+			time.Sleep(200 * time.Millisecond)
 			continue
 		}
-
-		combinedList := append(unprocessedList, retryList...)
-
-		//Sort by JOBID
-		sort.Slice(combinedList, func(i, j int) bool {
-			return combinedList[i].JobID < combinedList[j].JobID
-		})
 
 		if processSessions {
-			//Mark all as executing so next query doesn't pick it up
-			var statusList []*jobsdb.JobStatusT
-			for _, batchEvent := range combinedList {
-				newStatus := jobsdb.JobStatusT{
-					JobID:         batchEvent.JobID,
-					JobState:      jobsdb.ExecutingState,
-					AttemptNum:    batchEvent.LastJobStatus.AttemptNum + 1,
-					ExecTime:      time.Now(),
-					RetryTime:     time.Now(),
-					ErrorCode:     "200",
-					ErrorResponse: []byte(`{"success":"OK"}`),
-				}
-				statusList = append(statusList, &newStatus)
-			}
-			proc.gatewayDB.UpdateJobStatus(statusList, []string{gateway.CustomVal})
-			proc.addJobsToSessions(combinedList)
+			// The claim has already marked these jobs executing, so a
+			// concurrent fetch cannot pick them up again.
+			proc.addJobsToSessions(batch)
 		} else {
-			logger.Info("Processing jobs for destinations")
-			proc.processJobsForDest(combinedList, nil)
+			proc.processJobsForDest(batch, nil)
 		}
-		//
 	}
+}
+
+type connJobKey struct {
+	connectionID int
+	sourceJobID  int64
 }
 
 func (proc *HandleT) processJobsForDest(jobList []*jobsdb.JobT, parsedEventList [][]interface{}) {
 
 	var destJobs []*jobsdb.JobT
+	var destJobConnections []int
 	var batchDestJobs []*jobsdb.JobT
-	var statusList []*jobsdb.JobStatusT
-	var eventsByDest = make(map[int][]interface{})
+	// eventsByDestConnJob groups fan-out payloads by (connection, gateway job)
+	// so each resulting destination job is derivable from exactly one gateway
+	// job.
+	eventsByDestConnJob := make(map[connJobKey][]interface{})
 
-	//Each block we receive from a client has a bunch of
-	//requests. We parse the block and take out individual
-	//requests, call the destination specific transformation
-	//function and create jobs for them.
-	//Transformation is called for a batch of jobs at a time
-	//to speed-up execution.
+	// Gateways jobs that were fanned out successfully...
+	var succeededStatuses []*jobsdb.JobStatusT
+	// ...and those whose fan-out failed for at least one connection.
+	var failedStatuses []*jobsdb.JobStatusT
 
-	//Event count for performance stat monitoring
+	// connectionFailure records, per connection, why its fan-out failed. Only
+	// the connections that failed are affected; a job whose connections all
+	// fanned out successfully is marked succeeded regardless of unrelated
+	// connections failing in the same batch.
+	var connectionFailure = make(map[int]string)
+	jobConnections := make(map[int64][]int)
+	// payloadParseFailure marks gateway jobs whose own payload could not be
+	// parsed. Those jobs fail regardless of any connection.
+	payloadParseFailure := make(map[int64]bool)
 
 	totalEvents := 0
 
@@ -175,18 +227,28 @@ func (proc *HandleT) processJobsForDest(jobList []*jobsdb.JobT, parsedEventList 
 			for _, connectionIDResult := range connectionIDArr {
 				connectionID := int(connectionIDResult.Int())
 				configSubscriberLock.RLock()
-				connection := connectionMap[connectionID]
+				connection, exists := connectionMap[connectionID]
 				configSubscriberLock.RUnlock()
+				if !exists {
+					connectionFailure[connectionID] = fmt.Sprintf("connection %d not found in backend config", connectionID)
+					logger.Error(connectionFailure[connectionID])
+					continue
+				}
 				if !connection.DestinationDetail.Destination.Enabled() {
 					logger.Info(fmt.Sprintf("Destination %v is disabled.", connection.DestinationDetail.Destination.ID))
 					continue
 				}
+				jobConnections[batchEvent.JobID] = append(jobConnections[batchEvent.JobID], connectionID)
+
+				// Fan out each gateway job separately per connection so the
+				// resulting destination job is derivable from that single
+				// gateway job. This makes retries idempotent.
+				connEvents := eventsByDestConnJob[connJobKey{connectionID, batchEvent.JobID}]
+
 				//Iterate through all the events in the batch
 				for _, singularEvent := range eventList {
 					//We count this as one, not destination specific ones
 					totalEvents++
-					//Getting all the destinations which are enabled for this
-					//event
 
 					shallowEventCopy := make(map[string]interface{})
 					singularEventMap, _ := singularEvent.(map[string]interface{})
@@ -204,39 +266,31 @@ func (proc *HandleT) processJobsForDest(jobList []*jobsdb.JobT, parsedEventList 
 					shallowEventCopy["sentAt"] = sentAt.Format(time.RFC3339)
 					shallowEventCopy["timestamp"] = receivedAt.Add(-sentAt.Sub(originalTimestamp)).Format(time.RFC3339)
 
-					//We have at-least one event so marking it good
-					_, ok = eventsByDest[connectionID]
-					if !ok {
-						eventsByDest[connectionID] = make([]interface{}, 0)
-					}
-					eventsByDest[connectionID] = append(eventsByDest[connectionID], shallowEventCopy)
+					connEvents = append(connEvents, shallowEventCopy)
 				}
+				eventsByDestConnJob[connJobKey{connectionID, batchEvent.JobID}] = connEvents
 			}
 		} else {
-			logger.Info("Error parsing event batch, possible invalid event list (empty or not JSON)")
+			logger.Error(fmt.Sprintf("Error parsing event batch for job %d, possible invalid event list (empty or not JSON)", batchEvent.JobID))
+			payloadParseFailure[batchEvent.JobID] = true
 		}
-
-		//Mark the batch event as processed
-		newStatus := jobsdb.JobStatusT{
-			JobID:         batchEvent.JobID,
-			JobState:      jobsdb.SucceededState,
-			AttemptNum:    batchEvent.LastJobStatus.AttemptNum + 1,
-			ExecTime:      time.Now(),
-			RetryTime:     time.Now(),
-			ErrorCode:     "200",
-			ErrorResponse: []byte(`{"success":"OK"}`),
-		}
-		statusList = append(statusList, &newStatus)
 	}
 
 	//Now do the actual transformation. We call it in batches, once
-	//for each destination ID
-	for connectionID, destEventList := range eventsByDest {
+	//per (connection, gateway job) pair.
+	for key, destEventList := range eventsByDestConnJob {
+		connectionID := key.connectionID
 		//Call transform for this destination. Returns
 		//the JSON we can send to the destination
 
 		logger.Info(fmt.Sprintf("Transform input size: %d", len(destEventList)))
 		configSubscriberLock.RLock()
+		_, connExists := connectionMap[connectionID]
+		if !connExists {
+			configSubscriberLock.RUnlock()
+			connectionFailure[connectionID] = fmt.Sprintf("connection %d no longer available", connectionID)
+			continue
+		}
 		transformRule := connectionMap[connectionID].Connection.Transforms
 		srcConfigData := connectionMap[connectionID].SourceDetail.Source.Config
 		srcCatalogueName := connectionMap[connectionID].SourceDetail.Catalogue.Name
@@ -286,12 +340,14 @@ func (proc *HandleT) processJobsForDest(jobList []*jobsdb.JobT, parsedEventList 
 		logger.Info(fmt.Sprintf("Transform output size: %d", len(response.Events)))
 
 		if !response.Success {
+			connectionFailure[connectionID] = "event transformation failed"
 			logger.Error(fmt.Sprintf("Error in transformation for connection %v", connectionID))
 			continue
 		}
 
 		destEventJSON, err := json.Marshal(destTransformEventList)
 		if err != nil {
+			connectionFailure[connectionID] = fmt.Sprintf("transformed event could not be marshalled: %s", err.Error())
 			logger.Error(fmt.Sprintf("Error marshalling transformed event %v", err))
 			continue
 		}
@@ -301,7 +357,11 @@ func (proc *HandleT) processJobsForDest(jobList []*jobsdb.JobT, parsedEventList 
 		destination := connectionMap[connectionID].DestinationDetail.Destination
 		source := connectionMap[connectionID].SourceDetail.Source
 		configSubscriberLock.RUnlock()
-		id := uuid.New()
+		// The job UUID is derived deterministically from the source gateway
+		// job and the connection. If the gateway job is retried, the same
+		// destination job UUID is produced and StoreWithDedup skips the
+		// duplicate instead of inserting the events twice.
+		id := fanoutJobUUID(key.sourceJobID, connectionID, source.ID, destination.ID)
 		newJob := jobsdb.JobT{
 			UUID:         id,
 			Parameters:   []byte(fmt.Sprintf(`{"destination_id": "%v", "source_id": "%v"}`, destination.ID, source.ID)),
@@ -314,16 +374,75 @@ func (proc *HandleT) processJobsForDest(jobList []*jobsdb.JobT, parsedEventList 
 			batchDestJobs = append(batchDestJobs, &newJob)
 		} else {
 			destJobs = append(destJobs, &newJob)
+			destJobConnections = append(destJobConnections, connectionID)
 		}
 	}
 
-	logger.Info(fmt.Sprintf("Storing Router jobs: %d", len(destJobs)))
-	//XX: Need to do this in a transaction
-	proc.routerDB.Store(destJobs)
+	if len(destJobs) > 0 {
+		// Deduplicated so that a retried gateway job does not fan out a
+		// connection that already had its destination job stored.
+		errorMessagesMap, _ := proc.routerDB.StoreWithDedup(destJobs)
+		for i, job := range destJobs {
+			if errMsg, ok := errorMessagesMap[job.UUID]; ok && errMsg != "" {
+				connectionID := destJobConnections[i]
+				connectionFailure[connectionID] = fmt.Sprintf("destination job could not be stored: %s", errMsg)
+			}
+		}
+	}
+	if len(batchDestJobs) > 0 {
+		proc.batchRouterDB.StoreWithDedup(batchDestJobs)
+	}
 
-	logger.Info(fmt.Sprintf("Updating job status for: %d", len(batchDestJobs)))
+	// Build one status per gateway job, based solely on the connections that
+	// job targeted. A failure on one connection never marks an unrelated
+	// job failed.
+	for _, batchEvent := range jobList {
+		jobFailed := false
+		failureReason := ""
+		if payloadParseFailure[batchEvent.JobID] {
+			jobFailed = true
+			failureReason = "event payload could not be parsed"
+		}
+		for _, connectionID := range jobConnections[batchEvent.JobID] {
+			if reason, bad := connectionFailure[connectionID]; bad {
+				jobFailed = true
+				failureReason = reason
+				break
+			}
+		}
+
+		if jobFailed {
+			errBytes, _ := json.Marshal(map[string]interface{}{
+				"error":  "failed to fan out events to all connections",
+				"reason": failureReason,
+			})
+			status := proc.gatewayDB.FailureStatus(batchEvent.LastJobStatus.AttemptNum,
+				"500", errBytes, processorTransformRetryDelay)
+			status.JobID = batchEvent.JobID
+			failedStatuses = append(failedStatuses, status)
+		} else {
+			status := proc.gatewayDB.FailureStatus(batchEvent.LastJobStatus.AttemptNum,
+				"", nil, 0)
+			status.JobState = jobsdb.SucceededState
+			status.ErrorCode = jobsdb.ErrorCodeSuccess
+			status.ErrorResponse = []byte(`{"success":"OK"}`)
+			status.JobID = batchEvent.JobID
+			succeededStatuses = append(succeededStatuses, status)
+		}
+	}
+
+	statusList := append(succeededStatuses, failedStatuses...)
+	logger.Info(fmt.Sprintf("Updating gateway job status for %d jobs (%d succeeded, %d failed)",
+		len(statusList), len(succeededStatuses), len(failedStatuses)))
 	proc.gatewayDB.UpdateJobStatus(statusList, []string{gateway.CustomVal})
-	//XX: End of transaction
+}
+
+// fanoutJobUUID derives a stable destination-job UUID from the source gateway
+// job and the connection it is fanned out to. Determinism lets the router DB
+// deduplicate a destination job when a gateway job is retried after a partial
+// fan-out, instead of writing the same events twice.
+func fanoutJobUUID(sourceJobID int64, connectionID int, sourceID, destinationID int) uuid.UUID {
+	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(fmt.Sprintf("kassette-fanout:%d:%d:%d:%d", sourceJobID, connectionID, sourceID, destinationID)))
 }
 
 func getTimestampFromEvent(event map[string]interface{}, field string) time.Time {
@@ -459,39 +578,19 @@ func (proc *HandleT) processUserJobs(userJobs map[string][]*jobsdb.JobT, userEve
 
 	misc.Assert(len(userEvents) == len(userJobs))
 
-	totalJobs := 0
-	allJobIDs := make(map[int64]bool)
+	// Each gateway job is processed with its own payload. Earlier the events of
+	// an entire user's session were merged onto the first job, which made a
+	// retry of that single job silently drop the events that had belonged to
+	// the other jobs in the session. Processing each job independently keeps
+	// every event tied to the job that owns it, so retries and fan-out
+	// deduplication stay correct.
+	var allJobs []*jobsdb.JobT
 	for userID := range userJobs {
-		for _, job := range userJobs[userID] {
-			totalJobs++
-			allJobIDs[job.JobID] = true
-		}
+		allJobs = append(allJobs, userJobs[userID]...)
 	}
+	sort.Slice(allJobs, func(i, j int) bool { return allJobs[i].JobID < allJobs[j].JobID })
 
-	//Create a list of list of user events which is passed to transformer
-	userEventsList := make([]interface{}, 0)
-	userIDList := make([]string, 0) //Order of users which are added to list
-	for userID := range userEvents {
-		userEventsList = append(userEventsList, userEvents[userID])
-		userIDList = append(userIDList, userID)
-	}
-	misc.Assert(len(userEventsList) == len(userEvents))
-
-	//Create jobs that can be processed further
-	toProcessJobs, toProcessEvents := createUserTransformedJobsFromEvents(userEventsList, userIDList, userJobs)
-
-	//Some sanity check to make sure we have all the jobs
-	misc.Assert(len(toProcessJobs) == totalJobs)
-	misc.Assert(len(toProcessEvents) == totalJobs)
-	for _, job := range toProcessJobs {
-		_, ok := allJobIDs[job.JobID]
-		misc.Assert(ok)
-		delete(allJobIDs, job.JobID)
-	}
-	misc.Assert(len(allJobIDs) == 0)
-
-	//Process
-	proc.processJobsForDest(toProcessJobs, toProcessEvents)
+	proc.processJobsForDest(allJobs, nil)
 }
 
 // We create sessions (of individul events) from set of input jobs  from a user

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/url"
 	"net/http"
+	"time"
 	"kassette.ai/kassette-server/utils/logger"
 	"kassette.ai/kassette-server/integrations"
 )
@@ -87,7 +88,7 @@ func (handle *HandleT) Init(config string) bool {
 		return false
 	}
 
-	handle.Client = &http.Client{}
+	handle.Client = &http.Client{Timeout: 15 * time.Second}
 
 	logger.Info(fmt.Sprintf("Rest Destination Connected! %v", *handle))
 	
@@ -121,8 +122,9 @@ func (handle *HandleT) Send(payload json.RawMessage, _ map[string]interface{}) (
 	}
 	if resp.StatusCode != 200 && resp.StatusCode != 202 {
 		body, _ := io.ReadAll(resp.Body)
+		resp.Body.Close()
 		return resp.StatusCode, string(body), failedJobs
 	}
-	defer resp.Body.Close()
+	resp.Body.Close()
 	return resp.StatusCode, "", failedJobs
 }

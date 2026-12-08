@@ -210,7 +210,7 @@ func (handle *HandleT) Init(config string) bool {
 		return false
 	}
 
-	handle.Client = &http.Client{}
+	handle.Client = &http.Client{Timeout: 15 * time.Second}
 
 	authenticated, errMsg := handle.authenticate(false)
 
@@ -257,7 +257,7 @@ func (handle *HandleT) Send(payload json.RawMessage, config map[string]interface
 	resp, err := handle.Client.Do(req)
 	if err != nil {
 		logger.Info(fmt.Sprintf("Rest API job has been failed. Error: %s", err.Error()))
-		return resp.StatusCode, err.Error(), failedJobs
+		return 500, err.Error(), failedJobs
 	}
 	body, _ := io.ReadAll(resp.Body)
 	if resp.StatusCode != 200 && resp.StatusCode != 202 {

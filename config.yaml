@@ -6,8 +6,15 @@ database:
   ssl_mode: disable
   user: kassette_user
 jobdb:
-  maxDSJobs: 100
+  # Maximum number of attempts after which a job moves to the terminal
+  # `aborted` state instead of being retried again.
   maxRetryNumber: 10
+  # A job may not stay in `executing` longer than this before another process
+  # (or the in-process lease reaper) reclaims it. Keeps restart recovery and
+  # stalled workers bounded.
+  executingLeaseTimeout: 30s
+  # Soft-deletion: number of jobs after which the active dataset is compacted.
+  maxDSJobs: 100
 gateway:
   allowReqsWithoutUserIDAndAnonymousID: true
   batchTimeoutInMS: 2000

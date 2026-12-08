@@ -131,7 +131,94 @@ type HandleT struct {
 		mu      sync.Mutex
 		started bool
 	}
+
+	// ExecutingLeaseTimeout bounds how long a job may stay in the executing
+	// state before another process is allowed to take it over. Jobs left
+	// executing by a crashed process are recovered when the process starts.
+	ExecutingLeaseTimeout time.Duration
+
+	// reaperCancel stops the background job-state reaper on shutdown.
+	reaperCancel context.CancelFunc
+	reaperWG     sync.WaitGroup
+
+	// storeLock serializes Store calls so that the active dataset cannot be
+	// swapped out from under a batch insert.
+	storeLock sync.Mutex
 }
+
+// JobStateReasons are the stable, machine readable error codes written to the
+// job status table when the state machine takes an autonomous decision.
+const (
+	ErrorCodeSuccess         = "200"
+	ErrorCodeRetryExhausted  = "max_retries_exceeded"
+	ErrorCodeLeaseExpired    = "executing_lease_expired"
+	ErrorCodeConfigNotLoaded = "connection_config_unavailable"
+)
+
+// MaxRetryNumber is the number of attempts after which a job is moved to the
+// terminal aborted state instead of being retried again.
+func (jd *HandleT) MaxRetryNumber() int {
+	if jd.maxRetryNumber <= 0 {
+		return 10
+	}
+	return jd.maxRetryNumber
+}
+
+// IsTerminalState returns true for states after which a job will never be
+// picked up again by the processor/router loops.
+func IsTerminalState(state string) bool {
+	return state == SucceededState || state == AbortedState
+}
+
+// FailureStatus converts a failed attempt into a job status. Once the attempt
+// has reached the retry limit the job is moved to the terminal aborted state
+// and the last error is preserved so that the reason is readable.
+func (jd *HandleT) FailureStatus(attempt int, errorCode string, errorResponse json.RawMessage, retryDelay time.Duration) *JobStatusT {
+	now := time.Now()
+	retryTime := now.Add(retryDelay)
+	if attempt >= jd.MaxRetryNumber() {
+		reason := struct {
+			Error        string          `json:"error"`
+			Reason       string          `json:"reason"`
+			Retryable    bool            `json:"retryable"`
+			Attempts     int             `json:"attempts"`
+			ErrorCode    string          `json:"error_code"`
+			LastResponse json.RawMessage `json:"last_error_response"`
+		}{
+			Error:        "job exceeded the maximum number of attempts",
+			Reason:       fmt.Sprintf("job was retried %d times (limit %d) and will not be retried again", attempt, jd.MaxRetryNumber()),
+			Retryable:    false,
+			Attempts:     attempt,
+			ErrorCode:    errorCode,
+			LastResponse: normalizeErrorResponse(errorResponse),
+		}
+		reasonBytes, _ := json.Marshal(reason)
+		return &JobStatusT{
+			JobState:      AbortedState,
+			AttemptNum:    attempt,
+			ExecTime:      now,
+			RetryTime:     now,
+			ErrorCode:     ErrorCodeRetryExhausted,
+			ErrorResponse: reasonBytes,
+		}
+	}
+	return &JobStatusT{
+		JobState:      FailedState,
+		AttemptNum:    attempt,
+		ExecTime:      now,
+		RetryTime:     retryTime,
+		ErrorCode:     errorCode,
+		ErrorResponse: normalizeErrorResponse(errorResponse),
+	}
+}
+
+func normalizeErrorResponse(errorResponse json.RawMessage) json.RawMessage {
+	if len(errorResponse) == 0 || !json.Valid(errorResponse) {
+		return json.RawMessage(`{"error":"job processing failed"}`)
+	}
+	return errorResponse
+}
+
 
 // The struct fields need to be exposed to JSON package
 type dataSetT struct {
@@ -164,6 +251,10 @@ func (jd *HandleT) Setup(clearAll bool, tablePrefix string, retentionPeriod time
 	jd.tablePrefix = tablePrefix
 	jd.softDeletion = softDeletion
 	jd.maxRetryNumber = viper.GetInt("jobdb.maxRetryNumber")
+	jd.ExecutingLeaseTimeout = viper.GetDuration("jobdb.executingLeaseTimeout")
+	if jd.ExecutingLeaseTimeout <= 0 {
+		jd.ExecutingLeaseTimeout = 30 * time.Second
+	}
 	//jd.dsRetentionPeriod = retentionPeriod
 	//jd.toBackup = toBackup
 	//jd.dsEmptyResultCache = map[dataSetT]map[string]map[string]bool{}
@@ -192,7 +283,7 @@ func (jd *HandleT) Setup(clearAll bool, tablePrefix string, retentionPeriod time
 		jd.getDSList(true)
 	}
 
-	jd.clearExecutingJobStatus()
+	jd.RecoverExecutingJobs()
 
 	// If softDeletion flag is set to true,
 	// this jobsDB is determined to be cleaned up regularly.
@@ -212,33 +303,337 @@ func GetConnectionString() string {
 		viper.GetString("database.name"))
 }
 
-func (jd *HandleT) clearExecutingJobStatus() {
-	logger.Info("Start clearing executing jobs")
+// RecoverExecutingJobs converts jobs left in the executing state by a
+// previous (crashed) process into a retryable or terminal state.
+//
+// Historically this function deleted the executing status row, which left the
+// job with no status at all: it was then re-selected forever by
+// GetUnprocessed and could never reach a terminal state. Instead of deleting
+// anything, we append a proper status row:
+//
+//   - jobs that still have attempts left are put back into the failed state
+//     with a retry time in the past, so they are immediately eligible for
+//     pickup and are retried,
+//   - jobs that already exhausted their retry budget are moved to the terminal
+//     aborted state with a readable reason.
+//
+// This is safe at process start: it only runs while no processors are
+// consuming the datasets yet.
+func (jd *HandleT) RecoverExecutingJobs() {
+	jd.dsMigrationLock.RLock()
 	dsList := jd.getDSList(false)
+	jd.dsMigrationLock.RUnlock()
 	if len(dsList) == 0 {
-		logger.Error("No DsList to clear the executing jobs.")
 		return
 	}
-	lastDS := dsList[len(dsList)-1]
-	sqlStatement := fmt.Sprintf("SELECT id, job_state from %s where id in (SELECT MAX(id) from %s GROUP BY job_id)", lastDS.JobStatusTable, lastDS.JobStatusTable)
-	rows, err := jd.dbHandle.Query(sqlStatement)
-	if err != nil {
-		logger.Error(fmt.Sprintf("Error while clearing executing jobs. %v", err.Error()))
-	}
-	executingJobStatusIDSlice := []string{}
-	for rows.Next() {
-		var jobStatusID string
-		var jobStatus string
-		rows.Scan(&jobStatusID, &jobStatus)
-		if jobStatus == ExecutingState {
-			executingJobStatusIDSlice = append(executingJobStatusIDSlice, jobStatusID)
+
+	recovered := 0
+	aborted := 0
+	for _, ds := range dsList {
+		rows, err := jd.dbHandle.Query(fmt.Sprintf(`SELECT job_id, attempt, exec_time, retry_time, error_code, error_response
+			FROM %[1]s WHERE id IN (SELECT MAX(id) FROM %[1]s GROUP BY job_id) AND job_state = $1`,
+			ds.JobStatusTable), ExecutingState)
+		if err != nil {
+			logger.Error(fmt.Sprintf("Failed to query executing jobs from %s. Error: %s", ds.JobStatusTable, err.Error()))
+			continue
+		}
+
+		var statuses []*JobStatusT
+		for rows.Next() {
+			var jobID int64
+			var attempt sql.NullInt64
+			var execTime, retryTime sql.NullTime
+			var errorCode sql.NullString
+			var errorResponse json.RawMessage
+			if err := rows.Scan(&jobID, &attempt, &execTime, &retryTime, &errorCode, &errorResponse); err != nil {
+				logger.Error(fmt.Sprintf("Failed to scan executing job status. Error: %s", err.Error()))
+				continue
+			}
+			attemptNum := int(attempt.Int64)
+			if attemptNum <= 0 {
+				attemptNum = 1
+			}
+			lastExecTime := execTime.Time
+			if !execTime.Valid {
+				lastExecTime = time.Now()
+			}
+			reason := struct {
+				Error        string `json:"error"`
+				Reason       string `json:"reason"`
+				LastExecTime string `json:"last_exec_time"`
+				Attempts     int    `json:"attempts"`
+			}{
+				Error:        "job was left executing after previous process exited",
+				Reason:       "executing lease expired during process restart; job was re-queued for processing",
+				LastExecTime: lastExecTime.UTC().Format(time.RFC3339),
+				Attempts:     attemptNum,
+			}
+			reasonBytes, _ := json.Marshal(reason)
+
+			if attemptNum >= jd.MaxRetryNumber() {
+				aborted++
+				statuses = append(statuses, &JobStatusT{
+					JobID:         jobID,
+					JobState:      AbortedState,
+					AttemptNum:    attemptNum,
+					ExecTime:      time.Now(),
+					RetryTime:     time.Now(),
+					ErrorCode:     ErrorCodeLeaseExpired,
+					ErrorResponse: reasonBytes,
+				})
+			} else {
+				recovered++
+				statuses = append(statuses, &JobStatusT{
+					JobID:         jobID,
+					JobState:      FailedState,
+					AttemptNum:    attemptNum,
+					ExecTime:      time.Now(),
+					RetryTime:     time.Now(),
+					ErrorCode:     ErrorCodeLeaseExpired,
+					ErrorResponse: reasonBytes,
+				})
+			}
+		}
+		rows.Close()
+
+		if len(statuses) == 0 {
+			continue
+		}
+		if err := jd.updateJobStatusDS(ds, statuses, nil); err != nil {
+			logger.Error(fmt.Sprintf("Failed to recover executing jobs in %s. Error: %s", ds.JobStatusTable, err.Error()))
+			continue
 		}
 	}
-	sqlStatement = fmt.Sprintf("DELETE from %s where %s", lastDS.JobStatusTable, jd.constructQuery("id", executingJobStatusIDSlice, "OR"))
-	_, err = jd.dbHandle.Exec(sqlStatement)
-	if err != nil {
-		logger.Error(fmt.Sprintf("Error while clearing executing jobs. %v", err.Error()))
+	logger.Info(fmt.Sprintf("Recovered %d executing jobs for retry and aborted %d jobs that exhausted retries", recovered, aborted))
+}
+
+// StartExecutingJobReaper starts a background loop that periodically reclaims
+// jobs whose executing lease has expired. This bounds the time an in-flight
+// job can remain in the executing state to ExecutingLeaseTimeout even if the
+// owning worker never reports a terminal state.
+func (jd *HandleT) StartExecutingJobReaper(interval time.Duration) {
+	if jd.ExecutingLeaseTimeout <= 0 {
+		jd.ExecutingLeaseTimeout = 30 * time.Second
 	}
+	if interval <= 0 {
+		interval = jd.ExecutingLeaseTimeout / 3
+		if interval < time.Second {
+			interval = time.Second
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	jd.reaperCancel = cancel
+	jd.reaperWG.Add(1)
+	go func() {
+		defer jd.reaperWG.Done()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				jd.reapExpiredExecutingJobs()
+			}
+		}
+	}()
+}
+
+// StopExecutingJobReaper stops the background reaper started by
+// StartExecutingJobReaper. It is safe to call multiple times.
+func (jd *HandleT) StopExecutingJobReaper() {
+	if jd.reaperCancel != nil {
+		jd.reaperCancel()
+		jd.reaperWG.Wait()
+		jd.reaperCancel = nil
+	}
+}
+
+func (jd *HandleT) reapExpiredExecutingJobs() {
+	jd.dsMigrationLock.RLock()
+	dsList := jd.getDSList(false)
+	jd.dsMigrationLock.RUnlock()
+	if len(dsList) == 0 {
+		return
+	}
+	cutoff := time.Now().Add(-jd.ExecutingLeaseTimeout)
+	for _, ds := range dsList {
+		rows, err := jd.dbHandle.Query(fmt.Sprintf(`SELECT job_id, attempt FROM %[1]s
+			WHERE id IN (SELECT MAX(id) FROM %[1]s GROUP BY job_id) AND job_state = $1
+			AND (exec_time IS NULL OR exec_time < $2)`, ds.JobStatusTable), ExecutingState, cutoff)
+		if err != nil {
+			logger.Error(fmt.Sprintf("Failed to query expired executing jobs from %s. Error: %s", ds.JobStatusTable, err.Error()))
+			continue
+		}
+		var statuses []*JobStatusT
+		for rows.Next() {
+			var jobID int64
+			var attempt sql.NullInt64
+			if err := rows.Scan(&jobID, &attempt); err != nil {
+				continue
+			}
+			attemptNum := int(attempt.Int64)
+			if attemptNum <= 0 {
+				attemptNum = 1
+			}
+			reasonBytes, _ := json.Marshal(map[string]interface{}{
+				"error":    "executing lease expired",
+				"reason":   fmt.Sprintf("job stayed executing for longer than %s and is being reclaimed", jd.ExecutingLeaseTimeout),
+				"attempts": attemptNum,
+			})
+			state := FailedState
+			code := ErrorCodeLeaseExpired
+			if attemptNum >= jd.MaxRetryNumber() {
+				state = AbortedState
+				code = ErrorCodeRetryExhausted
+			}
+			statuses = append(statuses, &JobStatusT{
+				JobID:         jobID,
+				JobState:      state,
+				AttemptNum:    attemptNum,
+				ExecTime:      time.Now(),
+				RetryTime:     time.Now(),
+				ErrorCode:     code,
+				ErrorResponse: reasonBytes,
+			})
+		}
+		rows.Close()
+		if len(statuses) == 0 {
+			continue
+		}
+		if err := jd.updateJobStatusDS(ds, statuses, nil); err != nil {
+			logger.Error(fmt.Sprintf("Failed to reap expired executing jobs in %s. Error: %s", ds.JobStatusTable, err.Error()))
+		} else {
+			logger.Info(fmt.Sprintf("Reclaimed %d jobs whose executing lease expired in %s", len(statuses), ds.JobStatusTable))
+		}
+	}
+}
+
+// DropAllTablesForTest removes every dataset table owned by this handle. It is
+// only used by tests to clean up isolated namespaces.
+func (jd *HandleT) DropAllTablesForTest() {
+	jd.dsMigrationLock.Lock()
+	defer jd.dsMigrationLock.Unlock()
+	dsList := jd.getDSList(false)
+	for _, ds := range dsList {
+		jd.dbHandle.Exec(fmt.Sprintf("DROP TABLE IF EXISTS %s CASCADE", ds.JobStatusTable))
+		jd.dbHandle.Exec(fmt.Sprintf("DROP TABLE IF EXISTS %s CASCADE", ds.JobTable))
+	}
+	jd.datasetList = nil
+}
+
+// SetExecutingLeaseTimeoutForTest overrides the executing lease timeout.
+func (jd *HandleT) SetExecutingLeaseTimeoutForTest(timeout time.Duration) {
+	jd.ExecutingLeaseTimeout = timeout
+}
+
+func (jd *HandleT) LatestJobStatesForTest() map[int64]JobStateForTest {
+	jd.dsMigrationLock.RLock()
+	dsList := jd.getDSList(false)
+	jd.dsMigrationLock.RUnlock()
+
+	out := make(map[int64]JobStateForTest)
+	for _, ds := range dsList {
+		rows, err := jd.dbHandle.Query(fmt.Sprintf(`SELECT job_id, job_state, attempt, error_code, error_response, exec_time
+			FROM %[1]s WHERE id IN (SELECT MAX(id) FROM %[1]s GROUP BY job_id)`, ds.JobStatusTable))
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var jobID int64
+			var state, errorCode sql.NullString
+			var attempt sql.NullInt64
+			var errorResponse json.RawMessage
+			var execTime sql.NullTime
+			if err := rows.Scan(&jobID, &state, &attempt, &errorCode, &errorResponse, &execTime); err != nil {
+				continue
+			}
+			out[jobID] = JobStateForTest{
+				JobID:      jobID,
+				State:      state.String,
+				Attempt:    int(attempt.Int64),
+				ErrorCode:  errorCode.String,
+				ErrMessage: string(errorResponse),
+				ExecTime:   execTime.Time,
+			}
+		}
+		rows.Close()
+	}
+	return out
+}
+
+// LatestJobStatesByUUIDForTest returns the latest status of every job keyed by
+// the job UUID, which lets tests correlate jobs they stored (whose row IDs are
+// assigned by the database) with their terminal state.
+func (jd *HandleT) LatestJobStatesByUUIDForTest() map[uuid.UUID]JobStateForTest {
+	jd.dsMigrationLock.RLock()
+	dsList := jd.getDSList(false)
+	jd.dsMigrationLock.RUnlock()
+
+	out := make(map[uuid.UUID]JobStateForTest)
+	for _, ds := range dsList {
+		rows, err := jd.dbHandle.Query(fmt.Sprintf(`SELECT j.job_id, j.uuid, s.job_state, s.attempt, s.error_code, s.error_response, s.exec_time, j.created_at
+			FROM %[1]s j JOIN %[2]s s ON s.job_id = j.job_id
+			WHERE s.id IN (SELECT MAX(id) FROM %[2]s GROUP BY job_id)`,
+			ds.JobTable, ds.JobStatusTable))
+		if err != nil {
+			continue
+		}
+		for rows.Next() {
+			var jobID int64
+			var jobUUID uuid.UUID
+			var state, errorCode sql.NullString
+			var attempt sql.NullInt64
+			var errorResponse json.RawMessage
+			var execTime sql.NullTime
+			var createdAt sql.NullTime
+			if err := rows.Scan(&jobID, &jobUUID, &state, &attempt, &errorCode, &errorResponse, &execTime, &createdAt); err != nil {
+				continue
+			}
+			out[jobUUID] = JobStateForTest{
+				JobID:      jobID,
+				UUID:       jobUUID,
+				State:      state.String,
+				Attempt:    int(attempt.Int64),
+				ErrorCode:  errorCode.String,
+				ErrMessage: string(errorResponse),
+				ExecTime:   execTime.Time,
+				CreatedAt:  createdAt.Time,
+			}
+		}
+		rows.Close()
+	}
+	return out
+}
+
+type JobStateForTest struct {
+	JobID      int64
+	UUID       uuid.UUID
+	State      string
+	Attempt    int
+	ErrorCode  string
+	ErrMessage string
+	ExecTime   time.Time
+	CreatedAt  time.Time
+}
+
+// JobCountForTest returns the number of jobs (with or without status rows)
+// stored in the active datasets. Used by tests that assert on fan-out dedup.
+func (jd *HandleT) JobCountForTest() int {
+	jd.dsMigrationLock.RLock()
+	dsList := jd.getDSList(false)
+	jd.dsMigrationLock.RUnlock()
+
+	rows, err := jd.dbHandle.Query(fmt.Sprintf("SELECT job_id FROM %s", dsList[len(dsList)-1].JobTable))
+	if err != nil {
+		return 0
+	}
+	defer rows.Close()
+	count := 0
+	for rows.Next() {
+		count++
+	}
+	return count
 }
 
 func (jd *HandleT) setupEnumTypes(psqlInfo string) {
@@ -366,7 +761,9 @@ func (jd *HandleT) createJobStatusTableStatement(jobTableName string, jobStatusT
 		exec_time TIMESTAMP,
 		retry_time TIMESTAMP,
 		error_code VARCHAR(32),
-		error_response JSONB);`, jobStatusTableName, jobTableName)
+		error_response JSONB);
+		CREATE INDEX IF NOT EXISTS %s_job_id_idx ON %s (job_id, id DESC);`,
+		jobStatusTableName, jobTableName, jobStatusTableName, jobStatusTableName)
 }
 
 func (jd *HandleT) addNewDS(appendLast bool, insertBeforeDS dataSetT, startSequence int64) dataSetT {
@@ -436,11 +833,19 @@ func (jd *HandleT) updateJobStatusDS(ds dataSetT, statusList []*JobStatusT, cust
 	}
 
 	txn, err := jd.dbHandle.Begin()
+	if err != nil {
+		bugsnag.Notify(err)
+		return err
+	}
 
 	stmt, err := txn.Prepare(pq.CopyIn(ds.JobStatusTable, "job_id", "job_state", "attempt", "exec_time",
 		"retry_time", "error_code", "error_response"))
+	if err != nil {
+		txn.Rollback()
+		bugsnag.Notify(err)
+		return err
+	}
 
-	defer stmt.Close()
 	for _, status := range statusList {
 		//  Handle the case when google analytics returns gif in response
 		if !utf8.ValidString(string(status.ErrorResponse)) {
@@ -451,8 +856,10 @@ func (jd *HandleT) updateJobStatusDS(ds dataSetT, statusList []*JobStatusT, cust
 
 	}
 	_, err = stmt.Exec()
+	stmt.Close()
 
 	if err != nil {
+		txn.Rollback()
 		bugsnag.Notify(err)
 		return err
 	}
@@ -479,6 +886,157 @@ func (jd *HandleT) updateJobStatusDS(ds dataSetT, statusList []*JobStatusT, cust
 
 func (jd *HandleT) GetToRetry(customValFilters []string, count int, sourceIDFilters ...string) []*JobT {
 	return jd.GetProcessed([]string{FailedState}, customValFilters, count, sourceIDFilters...)
+}
+
+// ClaimBatch atomically selects jobs that are eligible for processing and
+// records them as executing, returning the claimed jobs.
+//
+// The selection and the executing-state write happen in the same database
+// transaction with row locks (FOR UPDATE SKIP LOCKED), so two workers calling
+// ClaimBatch concurrently can never be handed the same job. This replaces the
+// old pattern of "select then separately mark executing", which allowed a job
+// to be picked up twice when more than one worker was fetching.
+//
+// A job is eligible when:
+//   - it has no status row yet (never processed), or
+//   - its latest status is failed, its attempt count is below the retry limit
+//     and its retry_time has passed.
+//
+// Jobs whose latest state is executing, succeeded or aborted are never re-
+// claimed here. Executing jobs are only recovered by the lease reaper after
+// ExecutingLeaseTimeout.
+func (jd *HandleT) ClaimBatch(customValFilters []string, count int) []*JobT {
+	if count <= 0 {
+		return nil
+	}
+
+	jd.dsMigrationLock.RLock()
+	defer jd.dsMigrationLock.RUnlock()
+
+	dsList := jd.getDSList(false)
+	outJobs := make([]*JobT, 0, count)
+	for _, ds := range dsList {
+		if count <= 0 {
+			break
+		}
+		jobs, err := jd.claimJobsDS(ds, customValFilters, count)
+		if err != nil {
+			bugsnag.Notify(err)
+			logger.Error(fmt.Sprintf("Error claiming jobs from ds %s: %s", ds.JobTable, err.Error()))
+			continue
+		}
+		outJobs = append(outJobs, jobs...)
+		count -= len(jobs)
+	}
+	return outJobs
+}
+
+func (jd *HandleT) claimJobsDS(ds dataSetT, customValFilters []string, count int) ([]*JobT, error) {
+
+	maxRetry := jd.MaxRetryNumber()
+
+	customValQuery := ""
+	if len(customValFilters) > 0 {
+		customValQuery = " AND " + jd.constructQuery(fmt.Sprintf("%s.custom_val", ds.JobTable), customValFilters, "OR")
+	}
+
+	txn, err := jd.dbHandle.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer txn.Rollback() // no-op after commit
+
+	selectSQL := fmt.Sprintf(`SELECT
+			%[1]s.job_id, %[1]s.uuid, %[1]s.parameters, %[1]s.custom_val, %[1]s.event_payload,
+			%[1]s.created_at, %[1]s.expire_at,
+			COALESCE(latest.job_state::text, ''), COALESCE(latest.attempt, 0),
+			COALESCE(latest.exec_time, '1970-01-01'::timestamp),
+			COALESCE(latest.retry_time, '1970-01-01'::timestamp),
+			COALESCE(latest.error_code, ''), COALESCE(latest.error_response, '{}'::jsonb)
+		FROM %[1]s
+		LEFT JOIN (
+			SELECT job_id, job_state, attempt, exec_time, retry_time, error_code, error_response
+			FROM %[2]s WHERE id IN (SELECT MAX(id) FROM %[2]s GROUP BY job_id)
+		) AS latest ON latest.job_id = %[1]s.job_id
+		WHERE (
+			latest.job_id IS NULL
+			OR (latest.job_state = '%[3]s'
+				AND COALESCE(latest.attempt, 0) < %[4]d
+				AND (latest.retry_time IS NULL OR latest.retry_time <= $1))
+		)%[5]s
+		ORDER BY %[1]s.job_id
+		LIMIT %[6]d
+		FOR UPDATE OF %[1]s SKIP LOCKED`,
+		ds.JobTable, ds.JobStatusTable, FailedState, maxRetry, customValQuery, count)
+
+	rows, err := txn.Query(selectSQL, time.Now())
+	if err != nil {
+		return nil, err
+	}
+
+	var claimed []*JobT
+	for rows.Next() {
+		var job JobT
+		if err := rows.Scan(&job.JobID, &job.UUID, &job.Parameters, &job.CustomVal,
+			&job.EventPayload, &job.CreatedAt, &job.ExpireAt,
+			&job.LastJobStatus.JobState, &job.LastJobStatus.AttemptNum,
+			&job.LastJobStatus.ExecTime, &job.LastJobStatus.RetryTime,
+			&job.LastJobStatus.ErrorCode, &job.LastJobStatus.ErrorResponse); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		claimed = append(claimed, &job)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(claimed) == 0 {
+		return nil, txn.Commit()
+	}
+
+	now := time.Now()
+	statusList := make([]*JobStatusT, 0, len(claimed))
+	for _, job := range claimed {
+		statusList = append(statusList, &JobStatusT{
+			JobID:         job.JobID,
+			JobState:      ExecutingState,
+			AttemptNum:    job.LastJobStatus.AttemptNum + 1,
+			ExecTime:      now,
+			RetryTime:     now,
+			ErrorCode:     ErrorCodeSuccess,
+			ErrorResponse: []byte(`{"success":"OK"}`),
+		})
+	}
+
+	stmt, err := txn.Prepare(pq.CopyIn(ds.JobStatusTable, "job_id", "job_state", "attempt", "exec_time",
+		"retry_time", "error_code", "error_response"))
+	if err != nil {
+		return nil, err
+	}
+	for _, status := range statusList {
+		if _, err = stmt.Exec(status.JobID, status.JobState, status.AttemptNum, status.ExecTime,
+			status.RetryTime, status.ErrorCode, string(status.ErrorResponse)); err != nil {
+			stmt.Close()
+			return nil, err
+		}
+	}
+	if _, err = stmt.Exec(); err != nil {
+		stmt.Close()
+		return nil, err
+	}
+	stmt.Close()
+
+	if err = txn.Commit(); err != nil {
+		return nil, err
+	}
+
+	// Reflect the claimed (executing) state on the returned jobs so callers
+	// report the right attempt number when they finalize the job.
+	for i, job := range claimed {
+		job.LastJobStatus = *statusList[i]
+	}
+	return claimed, nil
 }
 
 func (jd *HandleT) getNumberOfTotalJobs(ds dataSetT, migrationCheck bool) (int, error) {
@@ -696,12 +1254,79 @@ func (jd *HandleT) GetUnprocessed(customValFilters []string, count int, sourceID
 Store call is used to create new Jobs
 */
 func (jd *HandleT) Store(jobList []*JobT) (map[uuid.UUID]string, bool) {
+	if len(jobList) == 0 {
+		return map[uuid.UUID]string{}, true
+	}
+
+	// Serialize stores so that clearProcessedJobsDS cannot swap the active
+	// dataset (and drop it) between picking the dataset and inserting into it.
+	jd.storeLock.Lock()
+	defer jd.storeLock.Unlock()
 
 	jd.dsMigrationLock.RLock()
 	defer jd.dsMigrationLock.RUnlock()
 
 	dsList := jd.getDSList(false)
+	if len(dsList) == 0 {
+		return map[uuid.UUID]string{}, false
+	}
 	return jd.storeJobsDS(dsList[len(dsList)-1], false, true, jobList)
+}
+
+// StoreWithDedup stores jobs and skips any job whose UUID is already present
+// in the active dataset. This makes fan-out idempotent: retrying a gateway job
+// after a partial success does not insert the same destination job twice.
+func (jd *HandleT) StoreWithDedup(jobList []*JobT) (map[uuid.UUID]string, bool) {
+	if len(jobList) == 0 {
+		return map[uuid.UUID]string{}, true
+	}
+
+	jd.storeLock.Lock()
+	defer jd.storeLock.Unlock()
+
+	jd.dsMigrationLock.RLock()
+	defer jd.dsMigrationLock.RUnlock()
+
+	dsList := jd.getDSList(false)
+	if len(dsList) == 0 {
+		return map[uuid.UUID]string{}, false
+	}
+	ds := dsList[len(dsList)-1]
+
+	existing := make(map[uuid.UUID]bool, len(jobList))
+	uuids := make([]string, 0, len(jobList))
+	for _, job := range jobList {
+		uuids = append(uuids, job.UUID.String())
+	}
+	rows, err := jd.dbHandle.Query(fmt.Sprintf("SELECT uuid FROM %s WHERE uuid IN ('%s')",
+		ds.JobTable, strings.Join(uuids, "','")))
+	if err == nil {
+		for rows.Next() {
+			var existingUUID uuid.UUID
+			if scanErr := rows.Scan(&existingUUID); scanErr == nil {
+				existing[existingUUID] = true
+			}
+		}
+		rows.Close()
+	}
+
+	errorMessagesMap := make(map[uuid.UUID]string)
+	fresh := make([]*JobT, 0, len(jobList))
+	for _, job := range jobList {
+		if existing[job.UUID] {
+			errorMessagesMap[job.UUID] = ""
+			continue
+		}
+		fresh = append(fresh, job)
+	}
+	if len(fresh) == 0 {
+		return errorMessagesMap, true
+	}
+	additionalErrors, success := jd.storeJobsDS(ds, false, true, fresh)
+	for k, v := range additionalErrors {
+		errorMessagesMap[k] = v
+	}
+	return errorMessagesMap, success
 }
 
 func (jd *HandleT) storeJobsDS(ds dataSetT, copyID bool, retryEach bool, jobList []*JobT) (errorMessagesMap map[uuid.UUID]string, success bool) {

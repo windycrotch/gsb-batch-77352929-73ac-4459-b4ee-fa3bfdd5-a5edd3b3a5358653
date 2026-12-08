@@ -10,6 +10,9 @@ import (
 	"kassette.ai/kassette-server/router"
 	"kassette.ai/kassette-server/utils/logger"
 	"log"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 )
 
@@ -67,7 +70,38 @@ func main() {
 	routerDB.Setup(false, "rt", routerDBRetention, false, true)
 	batchRouterDB.Setup(false, "batch_rt", routerDBRetention, false, true)
 
+	// Recover any jobs that were left executing when a previous process exited
+	// BEFORE any processor/router worker starts claiming. A job left executing
+	// is turned back into a retryable state (or aborted if it already used up
+	// its attempts), so it cannot hang forever.
+	gatewayDB.RecoverExecutingJobs()
+	routerDB.RecoverExecutingJobs()
+	batchRouterDB.RecoverExecutingJobs()
+
 	processor.Setup(&gatewayDB, &routerDB, &batchRouterDB)
 	router.Setup(&routerDB, &configDB)
 	gateway.Setup(&gatewayDB, &routerDB, &configDB)
+
+	// Reclaim jobs whose executing lease expires while the process is running
+	// (e.g. a worker panicked or blocked). This bounds the time a job can
+	// remain executing to ExecutingLeaseTimeout.
+	gatewayDB.StartExecutingJobReaper(0)
+	routerDB.StartExecutingJobReaper(0)
+	batchRouterDB.StartExecutingJobReaper(0)
+
+	// Graceful shutdown: stop claiming new work, flush pending terminal
+	// statuses, then stop the lease reapers. Confirmed jobs are never
+	// dropped: the gateway only acknowledges a write once it is committed.
+	shutdown := make(chan os.Signal, 1)
+	signal.Notify(shutdown, os.Interrupt, syscall.SIGTERM)
+	sig := <-shutdown
+	logger.Info("Shutting down Kassette Server: " + sig.String())
+
+	gateway.Stop()
+	processor.Stop()
+	router.Stop()
+
+	gatewayDB.StopExecutingJobReaper()
+	routerDB.StopExecutingJobReaper()
+	batchRouterDB.StopExecutingJobReaper()
 }
