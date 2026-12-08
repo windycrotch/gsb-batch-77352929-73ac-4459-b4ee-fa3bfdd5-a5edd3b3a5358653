@@ -51,7 +51,7 @@ func TestProcessConfig_SyncFailureSurfaced(t *testing.T) {
 		t.Errorf("response should identify config/rule, got %+v", resp)
 	}
 	// Task must be released so future requests are not permanently blocked
-	if e.running["sync-fail-test/r1"] {
+	if e.running["sync-fail-test/r1"] > 0 {
 		t.Error("failed request must not leave the task marked running")
 	}
 }

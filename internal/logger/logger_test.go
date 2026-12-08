@@ -341,3 +341,45 @@ func TestLogFormat_TimestampAndLevel(t *testing.T) {
 		t.Error("log line should contain the message")
 	}
 }
+
+// --- Async mode ---
+
+func TestAsync_FlushMakesLinesVisible(t *testing.T) {
+	dir := t.TempDir()
+	l := New(Options{Mode: "single", Path: dir, Prefix: "async", Console: false, Async: true})
+	defer l.Close()
+
+	for i := 0; i < 100; i++ {
+		l.Info("async line %d", i)
+	}
+	l.Flush()
+
+	data, err := os.ReadFile(filepath.Join(dir, "async.log"))
+	if err != nil {
+		t.Fatalf("async log file should exist after Flush: %v", err)
+	}
+	if got := strings.Count(string(data), "async line"); got != 100 {
+		t.Errorf("expected 100 flushed lines, got %d", got)
+	}
+}
+
+func TestAsync_CloseDropsLaterWrites(t *testing.T) {
+	dir := t.TempDir()
+	l := New(Options{Mode: "single", Path: dir, Prefix: "aclose", Console: false, Async: true})
+
+	l.Info("before close")
+	l.Close()
+
+	// A late write after Close (e.g. an aborted task finishing) must not
+	// reopen the file.
+	l.Info("after close")
+	content, _ := os.ReadFile(filepath.Join(dir, "aclose.log"))
+	if strings.Contains(string(content), "after close") {
+		t.Error("a write after Close must not be recorded")
+	}
+
+	data, _ := os.ReadFile(filepath.Join(dir, "aclose.log"))
+	if !strings.Contains(string(data), "before close") {
+		t.Error("lines enqueued before Close must be flushed")
+	}
+}

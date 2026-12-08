@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"syscall"
@@ -19,6 +20,7 @@ import (
 	"github.com/bluvenr/hookrun/internal/config"
 	"github.com/bluvenr/hookrun/internal/daemon"
 	"github.com/bluvenr/hookrun/internal/engine"
+	"github.com/bluvenr/hookrun/internal/execstore"
 	"github.com/bluvenr/hookrun/internal/logger"
 	"github.com/bluvenr/hookrun/internal/server"
 	"github.com/bluvenr/hookrun/internal/update"
@@ -122,6 +124,9 @@ func runServer() error {
 		MaxSizeMB:     cfg.Log.MaxSizeMB,
 		MinLevel:      logger.LevelInfo,
 		Console:       true,
+		// File output is written by a background goroutine so the webhook
+		// accept path never serializes on the log file mutex under load.
+		Async: true,
 	})
 	defer log.Close()
 
@@ -137,6 +142,15 @@ func runServer() error {
 
 	// Init engine
 	eng := engine.New(configMgr.Rules(), log, cfg.Log.Mode, cfg.Log.RetentionDays, cfg.Log.MaxSizeMB, cfg.Server.MaxAsyncTaskLimit())
+	// Persist async execution records so the lifecycle stays auditable across
+	// restarts; records left "running" by an abrupt exit are finalized as
+	// failed at load time (see execstore).
+	execPath := executionStorePath(cfg)
+	if store, err := execstore.NewStoreWithPersistence(execstore.DefaultCapacity, execPath); err != nil {
+		log.Warn("Execution record persistence disabled: %v", err)
+	} else {
+		eng.UseExecStore(store)
+	}
 	// Live SSRF policy reader for relay dials (D-08): hot-reload safe because
 	// it consults the config manager on every connection.
 	eng.SetRelayPolicyProvider(func() bool {
@@ -196,7 +210,7 @@ func runServer() error {
 				if relayClient != nil {
 					relayClient.Stop()
 				}
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), server.DefaultAsyncDrainGrace)
 				if err := srv.GracefulShutdown(ctx); err != nil {
 					log.Error("Graceful shutdown error: %v", err)
 				}
@@ -230,7 +244,9 @@ func runServer() error {
 // On Windows, it handles graceful shutdown by stopping relay client and HTTP server
 // before signaling the main goroutine to return (instead of os.Exit(0)).
 func watchSignalFiles(srv *server.Server, eng *engine.Engine, relayClient *engine.RelayClient, configMgr *config.Manager, log *logger.Logger, stopCh chan struct{}, startTime time.Time) {
-	ticker := time.NewTicker(2 * time.Second)
+	// Poll briskly so a stop signal is noticed promptly: the shutdown budget
+	// starts when the signal is acted on, not when it was written.
+	ticker := time.NewTicker(500 * time.Millisecond)
 	defer ticker.Stop()
 
 	for range ticker.C {
@@ -257,9 +273,10 @@ func watchSignalFiles(srv *server.Server, eng *engine.Engine, relayClient *engin
 				relayClient.Stop()
 			}
 
-			// 2. Gracefully shutdown HTTP server (drains active connections)
+			// 2. Drain async tasks (overdue ones are marked failed) and then
+			// gracefully shut down the HTTP server (drains active connections).
 			if srv != nil {
-				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				ctx, cancel := context.WithTimeout(context.Background(), server.DefaultAsyncDrainGrace)
 				if err := srv.GracefulShutdown(ctx); err != nil {
 					log.Error("HTTP graceful shutdown error: %v", err)
 				}
@@ -271,6 +288,16 @@ func watchSignalFiles(srv *server.Server, eng *engine.Engine, relayClient *engin
 			return
 		}
 	}
+}
+
+// executionStorePath returns the file backing the async execution records.
+// It lives inside the log directory, falling back to the default log path.
+func executionStorePath(cfg config.GlobalConfig) string {
+	logDir := cfg.Log.Path
+	if logDir == "" {
+		logDir = "./logs"
+	}
+	return filepath.Join(logDir, "executions.json")
 }
 
 // startDaemon starts the server as a background process.

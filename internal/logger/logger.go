@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -57,11 +58,27 @@ type Logger struct {
 	prefix        string // file name prefix (e.g. "hookrun", "deploy")
 	logDir        string
 	retentionDays int
-	maxSizeMB     int64 // bytes, 0 = unlimited (only for single mode)
-	minLevel      Level
+	maxSizeMB     int64        // bytes, 0 = unlimited (only for single mode)
+	minLevel      atomic.Int32 // read on the hot log path; set via SetLevel
 	currentDate   string
 	file          *os.File
+	closed        bool // Close is final: no further file is opened
 	console       bool // also print to stdout/stderr
+	// Async file writes: when enabled, log calls enqueue lines on a buffered
+	// channel drained by a single writer goroutine. This keeps request
+	// handling off the file mutex under load while preserving per-logger
+	// ordering. Flush/Close sync the queue so tests and shutdowns observe
+	// every line.
+	async     bool
+	lines     chan logEntry
+	flushCh   chan struct{}
+	flushAck  chan struct{}
+	stopCh    chan struct{}
+	doneCh    chan struct{}
+	startOnce sync.Once
+	stopOnce  sync.Once  // closes the writer once
+	closeOnce sync.Once  // finalizes the file once
+	flushMu   sync.Mutex // serializes concurrent Flush calls
 }
 
 // Options holds configuration for creating a new Logger.
@@ -73,6 +90,7 @@ type Options struct {
 	MaxSizeMB     int    // only for single mode, 0 = unlimited
 	MinLevel      Level  // minimum log level (default: Info)
 	Console       bool   // also print to stdout/stderr (default: true)
+	Async         bool   // write file output from a background goroutine
 }
 
 // New creates a new Logger with the given options.
@@ -93,8 +111,17 @@ func New(opts Options) *Logger {
 		logDir:        opts.Path,
 		retentionDays: opts.RetentionDays,
 		maxSizeMB:     int64(opts.MaxSizeMB) * 1024 * 1024,
-		minLevel:      opts.MinLevel,
 		console:       opts.Console,
+		async:         opts.Async,
+	}
+	l.minLevel.Store(int32(opts.MinLevel))
+	if opts.Async {
+		// Unbounded-ish buffer: bursts of webhook logging should not block on
+		// channel capacity; 65536 lines is far above any realistic burst.
+		l.lines = make(chan logEntry, 65536)
+		l.flushCh = make(chan struct{})
+		l.stopCh = make(chan struct{})
+		l.doneCh = make(chan struct{})
 	}
 
 	// Ensure log directory exists
@@ -130,7 +157,7 @@ func NewRuleLogger(logPath string, mode string, retentionDays int, maxSizeMB int
 func (l *Logger) SetLevel(level Level) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.minLevel = level
+	l.minLevel.Store(int32(level))
 }
 
 // SetConsole enables or disables console output.
@@ -162,10 +189,7 @@ func (l *Logger) Error(format string, args ...interface{}) {
 
 // log writes a log entry at the given level.
 func (l *Logger) log(level Level, format string, args ...interface{}) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-
-	if level < l.minLevel {
+	if int32(level) < l.minLevel.Load() {
 		return
 	}
 
@@ -173,18 +197,106 @@ func (l *Logger) log(level Level, format string, args ...interface{}) {
 	msg := fmt.Sprintf(format, args...)
 	line := fmt.Sprintf("[%s] [%s] %s\n", now.Format("2006-01-02 15:04:05"), level.String(), msg)
 
-	// Console output
-	if l.console {
-		if level >= LevelError {
-			fmt.Fprint(os.Stderr, line)
-		} else {
-			fmt.Fprint(os.Stdout, line)
+	// Console output is synchronous: it is a debugging channel, not the hot
+	// path, and merging it into the file writer would make output harder to
+	// follow.
+	if l.async {
+		// Both console and file output run on the writer goroutine: writing to
+		// a console that a test harness or service manager is draining can
+		// block for tens of milliseconds, which must never land on a request
+		// path. The queue keeps per-logger ordering.
+		l.startWriter()
+		select {
+		case l.lines <- logEntry{line: line, level: level}:
+		default:
+			// Buffer full: drop rather than stall request handling.
 		}
+		return
 	}
 
-	// File output
-	l.ensureFile(now)
+	if l.console {
+		l.writeConsole(line, level)
+	}
+	l.writeLine(line, now)
+}
 
+// startWriter launches the async file writer once.
+func (l *Logger) startWriter() {
+	l.startOnce.Do(func() {
+		go l.writeLoop()
+	})
+}
+
+// writeLoop drains queued lines, honoring flush requests and stopping when
+// stopCh is closed (after draining whatever is already queued).
+func (l *Logger) writeLoop() {
+	defer close(l.doneCh)
+	for {
+		select {
+		case entry := <-l.lines:
+			l.writeEntry(entry, time.Now())
+		case <-l.stopCh:
+			for {
+				select {
+				case entry := <-l.lines:
+					l.writeEntry(entry, time.Now())
+				default:
+					return
+				}
+			}
+		case <-l.flushCh:
+		drain:
+			for {
+				select {
+				case entry := <-l.lines:
+					l.writeEntry(entry, time.Now())
+				default:
+					l.mu.Lock()
+					ack := l.flushAck
+					l.flushAck = nil
+					l.mu.Unlock()
+					if ack != nil {
+						close(ack)
+					}
+					break drain
+				}
+			}
+		}
+	}
+}
+
+// logEntry is a formatted line plus its level, so the writer goroutine can
+// route console output the same way the synchronous path does.
+type logEntry struct {
+	line  string
+	level Level
+}
+
+// writeEntry emits one queued entry to the console (if enabled) and the file.
+func (l *Logger) writeEntry(entry logEntry, now time.Time) {
+	if l.console {
+		l.writeConsole(entry.line, entry.level)
+	}
+	l.writeLine(entry.line, now)
+}
+
+// writeConsole prints a prepared log line to the console stream for its level.
+func (l *Logger) writeConsole(line string, level Level) {
+	if level >= LevelError {
+		fmt.Fprint(os.Stderr, line)
+	} else {
+		fmt.Fprint(os.Stdout, line)
+	}
+}
+
+// writeLine appends a prepared log line to the file (serialized by l.mu).
+func (l *Logger) writeLine(line string, now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.closed {
+		return
+	}
+	l.ensureFile(now)
 	if l.file != nil {
 		_, _ = l.file.WriteString(line)
 	}
@@ -308,12 +420,52 @@ func (l *Logger) Cleanup() {
 	}
 }
 
-// Close closes the current log file.
-func (l *Logger) Close() {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.file != nil {
-		_ = l.file.Close()
-		l.file = nil
+// Flush blocks until every line enqueued before this call has been written.
+// For the synchronous logger it is a no-op. Concurrent flushes are serialized
+// so the writer's single acknowledgment channel is never overwritten.
+func (l *Logger) Flush() {
+	if !l.async {
+		return
 	}
+	l.flushMu.Lock()
+	defer l.flushMu.Unlock()
+	l.startWriter()
+	ack := make(chan struct{})
+	l.mu.Lock()
+	l.flushAck = ack
+	l.mu.Unlock()
+	select {
+	case l.flushCh <- struct{}{}:
+	case <-l.doneCh:
+		return
+	}
+	select {
+	case <-ack:
+	case <-l.doneCh:
+	}
+}
+
+// Close flushes pending async lines, stops the writer and closes the file.
+// It is final: later writes are dropped instead of silently reopening the
+// file, so a shutdown that outlives its drain (e.g. an aborted goroutine
+// logging late) cannot resurrect a deleted log file.
+func (l *Logger) Close() {
+	if l.async {
+		l.startWriter()
+		// Stop the writer first (it drains what is already queued), then wait
+		// for it to exit.
+		l.stopOnce.Do(func() {
+			close(l.stopCh)
+		})
+		<-l.doneCh
+	}
+	l.closeOnce.Do(func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.closed = true
+		if l.file != nil {
+			_ = l.file.Close()
+			l.file = nil
+		}
+	})
 }

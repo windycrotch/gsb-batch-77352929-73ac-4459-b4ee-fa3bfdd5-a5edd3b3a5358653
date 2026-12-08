@@ -128,7 +128,7 @@ func newWebhookTestServer(t *testing.T, ruleYAML string) (*Server, *engine.Engin
 	log := logger.New(logger.Options{Mode: "single", Path: dir, Console: false})
 	eng := engine.New(mgr.Rules(), log, "single", 30, 0, 4)
 	t.Cleanup(func() {
-		eng.WaitForAsync(5 * time.Second)
+		eng.DrainAsync(5*time.Second, engine.ShutdownDrainError)
 		eng.Stop()
 		log.Close()
 	})
@@ -163,7 +163,7 @@ rules:
 	if body.RequestID == "" {
 		t.Error("202 response must carry request_id")
 	}
-	eng.WaitForAsync(5 * time.Second)
+	eng.DrainAsync(5*time.Second, engine.ShutdownDrainError)
 }
 
 func TestHandleWebhook_SyncStillReturnsHTTP200(t *testing.T) {

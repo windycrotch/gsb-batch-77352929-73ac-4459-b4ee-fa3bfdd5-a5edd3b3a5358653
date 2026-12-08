@@ -1,11 +1,13 @@
 package engine
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -27,14 +29,15 @@ func newTestEngine(t *testing.T) *Engine {
 	stop := make(chan struct{})
 	t.Cleanup(func() { close(stop) })
 	return &Engine{
-		logger:      log,
-		ruleLoggers: make(map[string]*logger.Logger),
-		running:     make(map[string]bool),
-		lastRun:     make(map[string]time.Time),
-		dedup:       newDedupCache(),
-		dedupStop:   stop,
-		asyncSem:    make(chan struct{}, 32),
-		execStore:   execstore.NewStore(execstore.DefaultCapacity),
+		logger:       log,
+		ruleLoggers:  make(map[string]*logger.Logger),
+		running:      make(map[string]int),
+		lastRun:      make(map[string]time.Time),
+		dedup:        newDedupCache(),
+		dedupStop:    stop,
+		asyncSem:     make(chan struct{}, 32),
+		execStore:    execstore.NewStore(execstore.DefaultCapacity),
+		asyncCancels: make(map[string]context.CancelFunc),
 	}
 }
 
@@ -326,7 +329,7 @@ func TestTryAcquire_Always(t *testing.T) {
 
 func TestTryAcquire_BlockWhenRunning(t *testing.T) {
 	e := newTestEngine(t)
-	e.running["test/task"] = true
+	e.running["test/task"] = 1
 	policy := config.ExecutionConfig{Policy: "block"}
 	if blocked := e.tryAcquire("test/task", policy); blocked == nil {
 		t.Error("block policy should block when running")
@@ -340,7 +343,7 @@ func TestTryAcquire_BlockWhenNotRunning(t *testing.T) {
 		t.Error("block policy should not block when not running")
 	}
 	// Acquire must mark the task running atomically
-	if !e.running["test/task"] {
+	if e.running["test/task"] == 0 {
 		t.Error("tryAcquire should mark task as running")
 	}
 	if blocked := e.tryAcquire("test/task", policy); blocked == nil {
@@ -558,7 +561,7 @@ func TestProcessConfig_Async_Returns202AndSucceeds(t *testing.T) {
 	}
 
 	// Wait for the background task, then verify the record
-	e.WaitForAsync(5 * time.Second)
+	e.DrainAsync(5*time.Second, ShutdownDrainError)
 	list := e.execStore.List(10)
 	if len(list) != 1 {
 		t.Fatalf("expected 1 execution record, got %d", len(list))
@@ -567,7 +570,7 @@ func TestProcessConfig_Async_Returns202AndSucceeds(t *testing.T) {
 		t.Errorf("expected succeeded, got %s (error: %s)", list[0].Status, list[0].Error)
 	}
 	// Task must be released after completion
-	if e.running["async-test/r1"] {
+	if e.running["async-test/r1"] > 0 {
 		t.Error("task should no longer be marked running")
 	}
 }
@@ -582,7 +585,7 @@ func TestProcessConfig_Async_FailureRecorded(t *testing.T) {
 		t.Fatalf("expected 202, got %+v", responses)
 	}
 
-	e.WaitForAsync(5 * time.Second)
+	e.DrainAsync(5*time.Second, ShutdownDrainError)
 	list := e.execStore.List(10)
 	if len(list) != 1 {
 		t.Fatalf("expected 1 execution record, got %d", len(list))
@@ -617,7 +620,7 @@ func TestProcessConfig_Async_BlockPolicyStillApplies(t *testing.T) {
 		t.Errorf("second request should be blocked with 409, got %+v", resp)
 	}
 
-	e.WaitForAsync(10 * time.Second)
+	e.DrainAsync(10*time.Second, ShutdownDrainError)
 }
 
 func TestProcessConfig_AsyncLimitReached(t *testing.T) {
@@ -633,23 +636,172 @@ func TestProcessConfig_AsyncLimitReached(t *testing.T) {
 		t.Fatalf("expected 429 when async limit reached, got %+v", responses)
 	}
 	// Task must be released so future requests are not permanently blocked
-	if e.running["async-test/r1"] {
+	if e.running["async-test/r1"] > 0 {
 		t.Error("rejected request must not leave the task marked running")
 	}
 }
 
-func TestWaitForAsync_NoTasks(t *testing.T) {
+func TestProcessConfig_AsyncDuplicateRequestIDRejected(t *testing.T) {
+	e := newTestEngine(t)
+	cfg := asyncTestConfig("echo dup")
+	req := &RequestData{Headers: map[string]string{}, Query: map[string]string{}, RequestID: "req-dup"}
+
+	if resp := e.processConfig(cfg, req); resp[0].Code != 202 {
+		t.Fatalf("first delivery should be accepted, got %+v", resp)
+	}
+
+	// Same request_id delivered again while the first record exists: must be
+	// rejected explicitly, never create a second record.
+	again := &RequestData{Headers: map[string]string{}, Query: map[string]string{}, RequestID: "req-dup"}
+	if resp := e.processConfig(cfg, again); resp[0].Code != 409 {
+		t.Errorf("duplicate delivery should be rejected with 409, got %+v", resp)
+	}
+
+	e.DrainAsync(5*time.Second, ShutdownDrainError)
+	list := e.execStore.List(10)
+	if len(list) != 1 {
+		t.Fatalf("duplicate delivery must not create a second record, got %d", len(list))
+	}
+
+	// A duplicate after the first run reached a terminal state is also refused.
+	again2 := &RequestData{Headers: map[string]string{}, Query: map[string]string{}, RequestID: "req-dup"}
+	if resp := e.processConfig(cfg, again2); resp[0].Code != 409 {
+		t.Error("duplicate delivery after completion should be rejected with 409")
+	}
+}
+
+func TestProcessConfig_AsyncLimitReachedLeavesNoRecord(t *testing.T) {
+	e := newTestEngine(t)
+	e.asyncSem = make(chan struct{}, 1)
+	e.asyncSem <- struct{}{} // occupy the only slot
+
+	cfg := asyncTestConfig("echo never-runs")
+	cfg.Execution = &config.ExecutionConfig{Policy: "block"}
+	req := &RequestData{Headers: map[string]string{}, Query: map[string]string{}, RequestID: "req-full"}
+
+	responses := e.processConfig(cfg, req)
+	if responses[0].Code != 429 {
+		t.Fatalf("expected 429 when async limit reached, got %+v", responses)
+	}
+	if n := e.execStore.Count(); n != 0 {
+		t.Errorf("rate-limited request must not leave any record, got %d", n)
+	}
+	// Rejected request must not consume or hold the rule's execution slot.
+	if e.running["async-test/r1"] > 0 {
+		t.Error("rejected request must not leave the task marked running")
+	}
+	<-e.asyncSem // release the artificially occupied slot
+}
+
+func TestProcessConfig_AsyncBlockPolicyRejectionLeavesNoRecord(t *testing.T) {
+	e := newTestEngine(t)
+	cfg := asyncTestConfig("")
+	cfg.Execution = &config.ExecutionConfig{Policy: "block"}
+	// A rule that starts running synchronously (via a direct acquire) makes a
+	// later async request hit the block policy while the slot is taken.
+	if blocked := e.tryAcquire("async-test/r1", config.ExecutionConfig{Policy: "block"}); blocked != nil {
+		t.Fatalf("direct acquire should pass, got %+v", blocked)
+	}
+
+	req := &RequestData{Headers: map[string]string{}, Query: map[string]string{}, RequestID: "req-blocked"}
+	responses := e.processConfig(cfg, req)
+	if responses[0].Code != 409 {
+		t.Fatalf("expected 409 while task is running, got %+v", responses)
+	}
+	if n := e.execStore.Count(); n != 0 {
+		t.Errorf("policy-rejected request must not leave any record, got %d", n)
+	}
+	e.markDone("async-test/r1")
+}
+
+func TestDrainAsync_NoTasks(t *testing.T) {
 	e := newTestEngine(t)
 	done := make(chan struct{})
 	go func() {
-		e.WaitForAsync(2 * time.Second)
+		e.DrainAsync(2*time.Second, ShutdownDrainError)
 		close(done)
 	}()
 	select {
 	case <-done:
 		// returned immediately as expected
 	case <-time.After(3 * time.Second):
-		t.Error("WaitForAsync should return immediately with no tasks")
+		t.Error("DrainAsync should return immediately with no tasks")
+	}
+}
+
+func TestDrainAsync_OverdueTaskMarkedFailedWithinBudget(t *testing.T) {
+	e := newTestEngine(t)
+	cfg := asyncTestConfig("")
+	slow := "sleep 30"
+	if runtime.GOOS == "windows" {
+		slow = "ping -n 40 127.0.0.1"
+	}
+	cfg.Rules[0].Actions[0].Cmd = slow
+
+	req := &RequestData{Headers: map[string]string{}, Query: map[string]string{}, RequestID: "req-overdue"}
+	if resp := e.processConfig(cfg, req); resp[0].Code != 202 {
+		t.Fatalf("expected 202, got %+v", resp)
+	}
+	// Give the goroutine a moment to actually launch the command.
+	time.Sleep(100 * time.Millisecond)
+
+	e.BeginShutdown()
+	start := time.Now()
+	e.DrainAsync(3*time.Second, ShutdownDrainError)
+	elapsed := time.Since(start)
+	if elapsed > 3*time.Second+500*time.Millisecond {
+		t.Errorf("drain exceeded its budget: %v", elapsed)
+	}
+
+	if n := e.execStore.RunningCount(); n != 0 {
+		t.Fatalf("no record may stay running after drain, got %d", n)
+	}
+	rec, ok := e.execStore.Lookup("req-overdue")
+	if !ok {
+		t.Fatal("record missing")
+	}
+	if rec.Status != execstore.StatusFailed {
+		t.Errorf("overdue task should be failed, got %s", rec.Status)
+	}
+	if rec.Error == "" {
+		t.Error("overdue task must carry an explanation")
+	}
+	if !strings.HasPrefix(rec.Error, "shutdown drain") {
+		t.Errorf("overdue task should explain the shutdown drain, got %q", rec.Error)
+	}
+}
+
+func TestDrainAsync_CompletedDuringGraceSucceeds(t *testing.T) {
+	e := newTestEngine(t)
+	cfg := asyncTestConfig("echo fast")
+	req := &RequestData{Headers: map[string]string{}, Query: map[string]string{}, RequestID: "req-fast"}
+
+	if resp := e.processConfig(cfg, req); resp[0].Code != 202 {
+		t.Fatalf("expected 202, got %+v", resp)
+	}
+	e.BeginShutdown()
+	e.DrainAsync(10*time.Second, ShutdownDrainError)
+
+	rec, ok := e.execStore.Lookup("req-fast")
+	if !ok {
+		t.Fatal("record missing")
+	}
+	if rec.Status != execstore.StatusSucceeded {
+		t.Errorf("task that completed during the grace period should succeed, got %s (%s)", rec.Status, rec.Error)
+	}
+}
+
+func TestDispatchAsync_AfterBeginShutdownRejected(t *testing.T) {
+	e := newTestEngine(t)
+	cfg := asyncTestConfig("echo never")
+	e.BeginShutdown()
+
+	req := &RequestData{Headers: map[string]string{}, Query: map[string]string{}, RequestID: "req-late"}
+	if resp := e.processConfig(cfg, req); resp[0].Code != 503 {
+		t.Errorf("request during shutdown should be refused with 503, got %+v", resp)
+	}
+	if n := e.execStore.Count(); n != 0 {
+		t.Errorf("refused request must not create a record, got %d", n)
 	}
 }
 

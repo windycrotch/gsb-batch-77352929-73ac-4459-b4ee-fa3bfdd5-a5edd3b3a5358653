@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -56,7 +57,7 @@ func TestExecuteSingleAction_CommandInjectionCanaryAbsent(t *testing.T) {
 		Type: "command",
 		Cmd:  "printf '%s' '{{.body.x}}' > " + out,
 	}
-	res := e.executeSingleAction(action, req, "cfg", "r1", e.logger)
+	res := e.executeSingleAction(context.Background(), action, req, "cfg", "r1", e.logger)
 	if !res.Success() {
 		t.Fatalf("action failed: %v stderr=%s", res.Error, res.Stderr)
 	}
@@ -91,7 +92,7 @@ func TestExecuteSingleAction_CommandInjectionUnquoted(t *testing.T) {
 		Type: "command",
 		Cmd:  "printf '%s' {{.body.x}} > " + out,
 	}
-	res := e.executeSingleAction(action, req, "cfg", "r1", e.logger)
+	res := e.executeSingleAction(context.Background(), action, req, "cfg", "r1", e.logger)
 	if !res.Success() {
 		t.Fatalf("action failed: %v stderr=%s", res.Error, res.Stderr)
 	}

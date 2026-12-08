@@ -339,7 +339,7 @@ GET /health
 GET /api/executions?limit=20
 ```
 
-列出最近的异步执行记录（最新在前），保存在内存中（最近 100 条）。无需认证，与 `/health` 一致。`limit` 默认 20，上限 100。
+列出最近的异步执行记录（最新在前）。无需认证，与 `/health` 一致。`limit` 默认 20，上限为记录容量（4096）。记录同时持久化到日志目录下的 `executions.json`，重启后仍可查询。
 
 ```bash
 curl http://localhost:9000/api/executions?limit=5
@@ -362,7 +362,7 @@ curl http://localhost:9000/api/executions?limit=5
 }
 ```
 
-`status` 取值为 `running`、`succeeded` 或 `failed`。失败记录携带 `exit_code`（无退出码时为 `-1`）和 `error` 信息。
+`status` 取值为 `running`、`succeeded` 或 `failed`。每个 `request_id` 最多一条记录。失败记录携带 `exit_code`（无退出码时为 `-1`）和 `error` 信息。记录只会落到唯一终态：迟到的写入（例如被停机中断的任务在记录已被标记失败后才结束）不会覆盖终态。
 
 ### Relay API
 

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/bluvenr/hookrun/internal/config"
@@ -21,6 +22,12 @@ import (
 // (unlimited) to protect against memory exhaustion attacks.
 const maxBodyHardLimitMB = 512
 
+// DefaultAsyncDrainGrace bounds the total shutdown drain. In-flight async
+// tasks get this long to finish normally; whatever is still running when it
+// expires is aborted and marked failed, so the process never exits with a
+// "running" record left behind. The whole drain stays within this budget.
+const DefaultAsyncDrainGrace = 10 * time.Second
+
 // Server wraps the HTTP server and all dependencies.
 type Server struct {
 	httpServer  *http.Server
@@ -30,14 +37,28 @@ type Server struct {
 	startTime   time.Time
 	errCh       chan error // captures HTTP server listen errors
 	relayClient *engine.RelayClient
+	// asyncDrainGrace bounds the async drain at shutdown (default 10s).
+	asyncDrainGrace time.Duration
+	// draining is set once shutdown starts: new webhook requests are refused
+	// with 503 while the store/API stay readable for verification.
+	draining atomic.Bool
 }
 
 // New creates a new Server instance.
 func New(configMgr *config.Manager, eng *engine.Engine, log *logger.Logger) *Server {
 	return &Server{
-		engine:    eng,
-		configMgr: configMgr,
-		logger:    log,
+		engine:          eng,
+		configMgr:       configMgr,
+		logger:          log,
+		asyncDrainGrace: DefaultAsyncDrainGrace,
+	}
+}
+
+// SetAsyncDrainGrace overrides how long shutdown waits for in-flight async
+// tasks before marking them failed.
+func (s *Server) SetAsyncDrainGrace(d time.Duration) {
+	if d > 0 {
+		s.asyncDrainGrace = d
 	}
 }
 
@@ -108,36 +129,52 @@ func (s *Server) ListenAndServe() error {
 	return nil
 }
 
-// Shutdown gracefully shuts down the server.
-func (s *Server) Shutdown() error {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-
-	s.logger.Info("Shutting down server...")
-	if err := s.httpServer.Shutdown(ctx); err != nil {
-		return fmt.Errorf("shutdown error: %w", err)
-	}
-	// Give in-flight async tasks a grace period, then close loggers so
-	// background goroutines can keep writing until the very end.
-	s.engine.WaitForAsync(30 * time.Second)
-	s.engine.CloseRuleLoggers()
-	s.engine.Stop()
-
-	s.logger.Info("Server stopped")
-	s.logger.Close()
-	return nil
-}
-
-// GracefulShutdown gracefully shuts down the HTTP server without closing the logger.
-// Used by external callers (e.g. Windows stop signal handler) that manage logger lifecycle separately.
+// GracefulShutdown shuts the server down in a verifiable order:
+//
+//  1. Refuse new work — webhook requests get 503 and no new async task can be
+//     accepted (the engine flips its shutdown gate).
+//  2. Drain in-flight async tasks — they get a bounded grace period to finish
+//     normally; anything still running when it expires is aborted and marked
+//     failed with a reason. This happens before the HTTP listener closes, so
+//     the final lifecycle state is observable via /api/executions.
+//  3. Persist the records and stop the HTTP listener / relay client.
+//
+// The ctx bounds the final HTTP drain (in-flight webhook responses); the async
+// drain is additionally bounded by asyncDrainGrace (default 10s).
 func (s *Server) GracefulShutdown(ctx context.Context) error {
 	s.logger.Info("Shutting down HTTP server...")
+	budgetStart := time.Now()
+	s.refuseNewWork()
+
+	s.engine.DrainAsync(remaining(deadlineAfter(budgetStart, s.asyncDrainGrace)), engine.ShutdownDrainError)
+	// Persist the final lifecycle state before the process exits.
+	if err := s.engine.ExecStore().Close(); err != nil {
+		s.logger.Warn("Failed to persist execution records: %v", err)
+	}
+
 	err := s.httpServer.Shutdown(ctx)
-	// Give in-flight async tasks a grace period before closing loggers
-	s.engine.WaitForAsync(30 * time.Second)
 	s.engine.CloseRuleLoggers()
 	s.engine.Stop()
 	return err
+}
+
+// refuseNewWork switches the server into draining mode: webhook requests are
+// answered 503 and no new async task can be accepted.
+func (s *Server) refuseNewWork() {
+	s.draining.Store(true)
+	s.engine.BeginShutdown()
+}
+
+func deadlineAfter(start time.Time, d time.Duration) time.Time {
+	return start.Add(d)
+}
+
+// remaining returns the time left until deadline, never less than a hair.
+func remaining(deadline time.Time) time.Duration {
+	if d := time.Until(deadline); d > 0 {
+		return d
+	}
+	return time.Millisecond
 }
 
 // ErrCh returns the channel that receives HTTP server listen errors.
@@ -152,6 +189,15 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusMethodNotAllowed, engine.Response{
 			Code:    405,
 			Message: "Method not allowed",
+		})
+		return
+	}
+
+	// Phase 1 of shutdown: refuse new work before any record could be created.
+	if s.draining.Load() {
+		writeJSON(w, http.StatusServiceUnavailable, engine.Response{
+			Code:    503,
+			Message: "Server is shutting down, request not accepted",
 		})
 		return
 	}
@@ -392,8 +438,8 @@ func (s *Server) handleExecutions(w http.ResponseWriter, r *http.Request) {
 			limit = n
 		}
 	}
-	if limit > 100 {
-		limit = 100
+	if limit > s.engine.ExecStore().Capacity() {
+		limit = s.engine.ExecStore().Capacity()
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{

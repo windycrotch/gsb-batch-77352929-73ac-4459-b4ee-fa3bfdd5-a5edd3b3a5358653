@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"crypto/hmac"
 	crand "crypto/rand"
 	"crypto/sha1"
@@ -85,9 +86,12 @@ type Engine struct {
 	logMaxSizeMB int
 	// Rule-level logger cache (config name -> logger)
 	ruleLoggers map[string]*logger.Logger
-	// Execution state tracking
-	running map[string]bool      // configName/ruleName -> running
-	lastRun map[string]time.Time // configName/ruleName -> last start time
+	// Execution state tracking. policyMu is separate from mu so policy
+	// check-and-set on the hot accept path does not contend with config
+	// snapshot reads and rule-logger lookups.
+	policyMu sync.Mutex
+	running  map[string]int       // configName/ruleName -> active executions
+	lastRun  map[string]time.Time // configName/ruleName -> last start time
 	// Deduplication cache for relay idempotency
 	dedup     *dedupCache
 	dedupStop chan struct{}
@@ -102,6 +106,21 @@ type Engine struct {
 	asyncSem  chan struct{}    // concurrency semaphore for background tasks
 	asyncWG   sync.WaitGroup   // tracks in-flight background tasks
 	execStore *execstore.Store // execution records for /api/executions
+	// asyncMu serializes the accept path (slot reservation, policy check,
+	// record insert) so duplicate deliveries cannot both slip through. It is
+	// separate from mu and policyMu to avoid contention with config reads.
+	asyncMu sync.Mutex
+	// acceptMu gates async acceptance against shutdown: dispatch holds the
+	// read side for the whole accept-insert-launch sequence, while BeginShutdown
+	// takes the write side so once it returns no new record can be created and
+	// every already-created record is known to asyncWG.
+	acceptMu sync.RWMutex
+	shutdown bool // true once graceful shutdown has started (guarded by acceptMu)
+	// Live background tasks and their cancellation handles, keyed by request_id.
+	// Cancelling a handle interrupts the running command (kill signal) and
+	// records the task as failed by "shutdown drain".
+	cancelsMu    sync.Mutex
+	asyncCancels map[string]context.CancelFunc
 	// Guard against double-stop (channel close panic)
 	stoppedMu sync.Mutex
 	stopped   bool
@@ -124,12 +143,13 @@ func New(configs []*config.RuleConfig, log logger.LogWriter, logMode string, log
 		logRetention: logRetention,
 		logMaxSizeMB: logMaxSizeMB,
 		ruleLoggers:  make(map[string]*logger.Logger),
-		running:      make(map[string]bool),
+		running:      make(map[string]int),
 		lastRun:      make(map[string]time.Time),
 		dedup:        dedup,
 		dedupStop:    stop,
 		asyncSem:     make(chan struct{}, maxAsyncTasks),
 		execStore:    execstore.NewStore(execstore.DefaultCapacity),
+		asyncCancels: make(map[string]context.CancelFunc),
 	}
 }
 
@@ -138,22 +158,137 @@ func (e *Engine) ExecStore() *execstore.Store {
 	return e.execStore
 }
 
-// WaitForAsync blocks until all background async tasks finish or the timeout
-// elapses, whichever comes first. Used by graceful shutdown so in-flight
-// tasks get a grace period before the process exits.
-func (e *Engine) WaitForAsync(timeout time.Duration) {
+// UseExecStore replaces the default in-memory store (e.g. with a persistent
+// one) before the server starts accepting requests.
+func (e *Engine) UseExecStore(s *execstore.Store) {
+	if s != nil {
+		e.execStore = s
+	}
+}
+
+// ShutdownDrainError is the terminal error recorded on executions that outlived
+// the shutdown grace period.
+const ShutdownDrainError = "shutdown drain: task did not finish within the grace period"
+
+// abortSweepTimeout bounds the wait for cancelled tasks to wind down after the
+// grace period expired.
+const abortSweepTimeout = 2 * time.Second
+
+// BeginShutdown stops accepting new async work and reports whether the caller
+// may proceed. After it returns true, no new execution record can be created
+// and the WaitGroup cannot be incremented anymore, so DrainAsync can safely
+// wait for every accepted task.
+// Shutdown is latency-bound: BeginShutdown does not block behind in-flight
+// acceptances beyond the moment they finish their short accept-insert-launch
+// sequence (each of those is already tracked by the WaitGroup).
+func (e *Engine) BeginShutdown() bool {
+	e.acceptMu.Lock()
+	defer e.acceptMu.Unlock()
+	e.shutdown = true
+	return e.shutdown
+}
+
+// IsShuttingDown reports whether new async requests are being rejected.
+func (e *Engine) IsShuttingDown() bool {
+	e.acceptMu.RLock()
+	defer e.acceptMu.RUnlock()
+	return e.shutdown
+}
+
+// DrainAsync gives in-flight background tasks a bounded total budget to finish
+// normally. Tasks still running when the normal grace window closes are aborted
+// (their command process tree is killed) and recorded as failed immediately
+// with the given reason; the remaining budget lets their goroutines wind down.
+// Any record still "running" afterwards is force-finalized by the store itself,
+// so the process never exits with a "running" record left behind. The call
+// returns within timeout in all cases, and immediately when nothing is in
+// flight. Call BeginShutdown first so no new task can be added concurrently.
+//
+// The budget is split: the last abortSweepTimeout is reserved for abort +
+// wind-down, so the normal-completion grace is timeout-abortSweepTimeout.
+func (e *Engine) DrainAsync(timeout time.Duration, reason string) {
+	start := time.Now()
 	done := make(chan struct{})
 	go func() {
 		e.asyncWG.Wait()
 		close(done)
 	}()
-	timer := time.NewTimer(timeout)
-	defer timer.Stop()
+
+	grace := timeout - abortSweepTimeout
+	if grace < time.Second {
+		grace = time.Second
+	}
+	graceTimer := time.NewTimer(grace)
+	defer graceTimer.Stop()
+
 	select {
 	case <-done:
-	case <-timer.C:
-		e.logger.Warn("Shutdown: async tasks still running after %v, forcing exit", timeout)
+		return
+	case <-graceTimer.C:
 	}
+
+	aborted := e.abortAsyncTasks()
+	// Aborted tasks observe the cancellation and finish quickly (executor kills
+	// the process tree); wait for them so every goroutine writes its terminal
+	// record, but keep the whole call inside the budget.
+	deadline := start.Add(timeout)
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		remaining = 10 * time.Millisecond
+	}
+	abortTimer := time.NewTimer(remaining)
+	defer abortTimer.Stop()
+	select {
+	case <-done:
+	case <-abortTimer.C:
+		e.logger.Warn("Shutdown: %d async task(s) did not stop within the drain budget", aborted)
+	}
+
+	// Backstop: any record still running (e.g. a goroutine blocked outside the
+	// executor) is finalized by the store itself, guaranteeing the invariant.
+	if n := e.execStore.FailRunning(-1, reason); n > 0 {
+		e.logger.Warn("Shutdown: force-finalized %d async record(s) as failed", n)
+	}
+}
+
+// trackRunning registers a cancellable async task under its request_id.
+func (e *Engine) trackRunning(requestID string, cancel context.CancelFunc) {
+	e.cancelsMu.Lock()
+	defer e.cancelsMu.Unlock()
+	if e.asyncCancels == nil {
+		e.asyncCancels = make(map[string]context.CancelFunc)
+	}
+	e.asyncCancels[requestID] = cancel
+}
+
+// untrackRunning removes a finished async task from the live-task registry.
+func (e *Engine) untrackRunning(requestID string) {
+	e.cancelsMu.Lock()
+	defer e.cancelsMu.Unlock()
+	delete(e.asyncCancels, requestID)
+}
+
+// abortAsyncTasks cancels every live async task and immediately finalizes its
+// record as failed, so no record can stay "running" past the grace period.
+// The goroutines observe cancellation shortly after and exit without touching
+// the (now terminal) record — Complete is a no-op for finalized records.
+func (e *Engine) abortAsyncTasks() int {
+	e.cancelsMu.Lock()
+	type entry struct {
+		id     string
+		cancel context.CancelFunc
+	}
+	entries := make([]entry, 0, len(e.asyncCancels))
+	for id, cancel := range e.asyncCancels {
+		entries = append(entries, entry{id, cancel})
+	}
+	e.cancelsMu.Unlock()
+
+	for _, c := range entries {
+		c.cancel()
+		e.execStore.Complete(c.id, execstore.StatusFailed, -1, ShutdownDrainError)
+	}
+	return len(entries)
 }
 
 // UpdateConfigs replaces the engine's rule configs (for hot reload).
@@ -322,10 +457,17 @@ func (e *Engine) processConfig(cfg *config.RuleConfig, req *RequestData) []Respo
 			continue
 		}
 
-		// Step 3: Atomically check execution policy and mark the task running.
+		taskKey := cfg.Name + "/" + rule.Name
+
+		// Step 3: Async configs run the whole accept path (duplicate check,
+		// backpressure, policy, record insert, launch) under the shutdown gate.
+		if cfg.Async {
+			return e.dispatchAsync(cfg, rule, taskKey, req, log)
+		}
+
+		// Step 4: Atomically check execution policy and mark the task running.
 		// Check-and-set happens under a single lock so concurrent requests
 		// cannot both pass the policy check.
-		taskKey := cfg.Name + "/" + rule.Name
 		policy := e.resolvePolicy(cfg.Execution, rule.Execution)
 
 		if blocked := e.tryAcquire(taskKey, policy); blocked != nil {
@@ -335,13 +477,9 @@ func (e *Engine) processConfig(cfg *config.RuleConfig, req *RequestData) []Respo
 			return []Response{*blocked}
 		}
 
-		// Step 4: Execute actions (synchronously, or dispatch to background
-		// when the config opts into async mode)
-		if cfg.Async {
-			return e.dispatchAsync(cfg, rule, taskKey, req, log)
-		}
+		// Step 5: Execute actions synchronously.
 		log.Info("Rule '%s' matched, executing %d actions", taskKey, len(rule.Actions))
-		actionCount, failed := e.executeActions(taskKey, rule.Actions, req, log)
+		actionCount, failed := e.executeActions(context.Background(), taskKey, rule.Actions, req, log)
 		e.markDone(taskKey)
 
 		// Surface failures to the caller instead of swallowing them into a
@@ -373,15 +511,58 @@ func (e *Engine) processConfig(cfg *config.RuleConfig, req *RequestData) []Respo
 	return nil // no matching rule in this config
 }
 
-// dispatchAsync accepts a matched rule for background execution and returns
-// 202 immediately. The policy check has already passed via tryAcquire, so the
-// task stays marked running until the background goroutine finishes.
+// dispatchAsync accepts a matched async rule and returns 202 immediately.
+//
+// The whole acceptance sequence runs under the shutdown read gate, so a task
+// that got past acceptance is always launched before BeginShutdown can return.
+// It is also transactional with respect to the execution record:
+//
+//  1. If a record with this request_id already exists, the request is rejected
+//     explicitly (409) — a duplicate delivery never creates a second record and
+//     never consumes a concurrency slot.
+//  2. Backpressure is checked before any record is created; a rejected request
+//     leaves no record and releases the policy hold.
+//  3. The execution policy is checked and the record inserted atomically under
+//     the semaphore: rejected requests neither create a record nor hold the
+//     rule's running slot.
+//  4. Only then is the background goroutine launched.
 func (e *Engine) dispatchAsync(cfg *config.RuleConfig, rule config.Rule, taskKey string, req *RequestData, log logger.LogWriter) []Response {
-	// Backpressure: reject synchronously when the async task limit is reached
+	e.acceptMu.RLock()
+	defer e.acceptMu.RUnlock()
+
+	// Duplicate delivery: reuse is not possible because the prior execution may
+	// still be runnable or already finished, so this is an explicit rejection.
+	if existing, ok := e.execStore.Lookup(req.RequestID); req.RequestID != "" && ok {
+		msg := fmt.Sprintf("Duplicate request_id '%s' (existing status: %s), request not accepted", req.RequestID, existing.Status)
+		log.Warn("[async] %s for task '%s'", msg, taskKey)
+		return []Response{{
+			Code:    409,
+			Message: msg,
+			Config:  cfg.Name,
+			Rule:    rule.Name,
+		}}
+	}
+
+	if e.shutdown {
+		log.Warn("[async] Shutting down, rejecting request %s for task '%s'", req.RequestID, taskKey)
+		return []Response{{
+			Code:    503,
+			Message: "Server is shutting down, request not accepted",
+			Config:  cfg.Name,
+			Rule:    rule.Name,
+		}}
+	}
+
+	// Backpressure + policy + record insert are one critical section: a 429
+	// rejection never creates a record and never takes the rule's execution
+	// slot, and a duplicate that lost the insert race releases both cleanly.
+	e.asyncMu.Lock()
+
+	// Backpressure: reject synchronously when the async task limit is reached.
 	select {
 	case e.asyncSem <- struct{}{}:
 	default:
-		e.markDone(taskKey)
+		e.asyncMu.Unlock()
 		log.Warn("Async task limit reached, rejecting request for task '%s'", taskKey)
 		return []Response{{
 			Code:    429,
@@ -391,21 +572,56 @@ func (e *Engine) dispatchAsync(cfg *config.RuleConfig, rule config.Rule, taskKey
 		}}
 	}
 
-	e.execStore.Add(execstore.Record{
+	// Policy check + record insert. The record is inserted before the
+	// goroutine starts, so every accepted request is immediately queryable.
+	policy := e.resolvePolicy(cfg.Execution, rule.Execution)
+	if blocked := e.tryAcquire(taskKey, policy); blocked != nil {
+		<-e.asyncSem // release the slot reserved above
+		e.asyncMu.Unlock()
+		blocked.Config = cfg.Name
+		blocked.Rule = rule.Name
+		log.Info("Task '%s' blocked: %s", taskKey, blocked.Message)
+		return []Response{*blocked}
+	}
+
+	if _, inserted := e.execStore.Add(execstore.Record{
 		RequestID: req.RequestID,
 		Config:    cfg.Name,
 		Rule:      rule.Name,
 		Status:    execstore.StatusRunning,
 		StartedAt: time.Now(),
-	})
+	}); !inserted {
+		// A concurrent identical delivery won the insert race: reject this one.
+		<-e.asyncSem
+		e.markDone(taskKey)
+		e.asyncMu.Unlock()
+		msg := fmt.Sprintf("Duplicate request_id '%s', request not accepted", req.RequestID)
+		log.Warn("[async] %s for task '%s'", msg, taskKey)
+		return []Response{{
+			Code:    409,
+			Message: msg,
+			Config:  cfg.Name,
+			Rule:    rule.Name,
+		}}
+	}
+
+	// Track the task before releasing asyncMu, so the shutdown abort sweep can
+	// always see (and cancel) every accepted task. The WaitGroup increment
+	// happens under the accept read gate: BeginShutdown takes the write side,
+	// so once it returns no Add can still be racing DrainAsync's Wait.
+	ctx, cancel := context.WithCancel(context.Background())
+	e.trackRunning(req.RequestID, cancel)
+	e.asyncWG.Add(1)
+	e.asyncMu.Unlock()
 
 	log.Info("Rule '%s' matched (async), request %s accepted", taskKey, req.RequestID)
 
-	e.asyncWG.Add(1)
 	go func() {
 		defer e.asyncWG.Done()
 		defer func() { <-e.asyncSem }()
 		defer e.markDone(taskKey)
+		defer e.untrackRunning(req.RequestID)
+		defer cancel()
 		defer func() {
 			if r := recover(); r != nil {
 				log.Error("[async] Task '%s' panicked: %v", taskKey, r)
@@ -413,7 +629,7 @@ func (e *Engine) dispatchAsync(cfg *config.RuleConfig, rule config.Rule, taskKey
 			}
 		}()
 
-		completed, failed := e.executeActions(taskKey, rule.Actions, req, log)
+		completed, failed := e.executeActions(ctx, taskKey, rule.Actions, req, log)
 		if failed == nil {
 			log.Info("[async] Task '%s' completed (%d actions, request %s)", taskKey, completed, req.RequestID)
 			e.execStore.Complete(req.RequestID, execstore.StatusSucceeded, 0, "")
@@ -691,14 +907,14 @@ func (e *Engine) resolvePolicy(fileLevel, ruleLevel *config.ExecutionConfig) con
 // Response describing why the task is blocked. Holding a single lock across
 // check-and-set prevents concurrent requests from racing past the policy.
 func (e *Engine) tryAcquire(taskKey string, policy config.ExecutionConfig) *Response {
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.policyMu.Lock()
+	defer e.policyMu.Unlock()
 
 	switch policy.Policy {
 	case "always":
 		// never blocked
 	case "block":
-		if e.running[taskKey] {
+		if e.running[taskKey] > 0 {
 			return &Response{
 				Code:    409,
 				Message: fmt.Sprintf("Task '%s' is running, please try again later", taskKey),
@@ -719,22 +935,29 @@ func (e *Engine) tryAcquire(taskKey string, policy config.ExecutionConfig) *Resp
 		}
 	}
 
-	e.running[taskKey] = true
+	e.running[taskKey]++
 	e.lastRun[taskKey] = time.Now()
 	return nil
 }
 
-// markDone marks a task as no longer running.
+// markDone releases one execution hold on taskKey. Only the last release
+// clears the running flag, so overlapping executions cannot let a
+// "block"-policy task appear idle while a later run is still active.
 func (e *Engine) markDone(taskKey string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.running[taskKey] = false
+	e.policyMu.Lock()
+	defer e.policyMu.Unlock()
+	if n := e.running[taskKey]; n > 1 {
+		e.running[taskKey] = n - 1
+		return
+	}
+	delete(e.running, taskKey)
 }
 
 // executeActions runs all actions for a rule sequentially.
 // Returns the number of successfully completed actions and the result of the
-// last failed action (nil when every action succeeded).
-func (e *Engine) executeActions(taskKey string, actions []config.Action, req *RequestData, log logger.LogWriter) (int, *executor.ActionResult) {
+// last failed action (nil when every action succeeded). A cancelled ctx
+// (shutdown drain) stops the sequence and surfaces a failure.
+func (e *Engine) executeActions(ctx context.Context, taskKey string, actions []config.Action, req *RequestData, log logger.LogWriter) (int, *executor.ActionResult) {
 	completed := 0
 	var lastFailed *executor.ActionResult
 
@@ -746,6 +969,12 @@ func (e *Engine) executeActions(taskKey string, actions []config.Action, req *Re
 	}
 
 	for i, action := range actions {
+		if err := ctx.Err(); err != nil {
+			log.Warn("[%s] Cancelled before action %d/%d: %v", taskKey, i+1, len(actions), err)
+			lastFailed = &executor.ActionResult{ExitCode: -1, Error: err}
+			break
+		}
+
 		maxAttempts := 1
 		baseInterval := 0
 		if action.Retry != nil {
@@ -761,7 +990,7 @@ func (e *Engine) executeActions(taskKey string, actions []config.Action, req *Re
 				log.Info("[%s] Executing action %d/%d: type=%s", taskKey, i+1, len(actions), action.Type)
 			}
 
-			result = e.executeSingleAction(&action, req, configName, ruleName, log)
+			result = e.executeSingleAction(ctx, &action, req, configName, ruleName, log)
 
 			if result.Success() {
 				break
@@ -808,12 +1037,12 @@ func (e *Engine) executeActions(taskKey string, actions []config.Action, req *Re
 }
 
 // executeSingleAction runs a single action and returns the result.
-func (e *Engine) executeSingleAction(action *config.Action, req *RequestData, configName, ruleName string, log logger.LogWriter) *executor.ActionResult {
+func (e *Engine) executeSingleAction(ctx context.Context, action *config.Action, req *RequestData, configName, ruleName string, log logger.LogWriter) *executor.ActionResult {
 	switch action.Type {
 	case "command":
 		envVars := e.buildEnvVars(action, req)
 		resolvedCmd := e.resolveActionTemplates(action.Cmd, req, action.PassArgs, true)
-		return executor.ExecuteCommand(resolvedCmd, action.Timeout, action.Isolate, envVars)
+		return executor.ExecuteCommandContext(ctx, resolvedCmd, action.Timeout, action.Isolate, envVars)
 	case "script":
 		envVars := e.buildEnvVars(action, req)
 		resolvedPath := e.resolveActionTemplates(action.Path, req, nil, true)
@@ -821,7 +1050,7 @@ func (e *Engine) executeSingleAction(action *config.Action, req *RequestData, co
 		for _, arg := range action.Args {
 			resolvedArgs = append(resolvedArgs, e.resolveActionTemplates(arg, req, nil, false))
 		}
-		return executor.ExecuteScript(resolvedPath, resolvedArgs, action.Timeout, action.Isolate, envVars)
+		return executor.ExecuteScriptContext(ctx, resolvedPath, resolvedArgs, action.Timeout, action.Isolate, envVars)
 	case "webhook":
 		whResult := e.executeWebhook(action, req, configName, ruleName, log)
 		log.Info("[%s/%s] Webhook %s %s -> HTTP %d (%v)", configName, ruleName, action.Method, action.URL, whResult.StatusCode, whResult.Duration)

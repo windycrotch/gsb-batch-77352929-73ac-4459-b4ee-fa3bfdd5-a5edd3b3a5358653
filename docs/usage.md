@@ -339,7 +339,7 @@ When relay is configured, an additional `relay` field is included:
 GET /api/executions?limit=20
 ```
 
-Lists recent asynchronous executions (newest first), kept in memory (last 100). No authentication, consistent with `/health`. `limit` defaults to 20 and is capped at 100.
+Lists recent asynchronous executions (newest first). No authentication, consistent with `/health`. `limit` defaults to 20 and is capped at the store capacity (4096). Records are also persisted to `executions.json` in the log directory, so the list survives restarts.
 
 ```bash
 curl http://localhost:9000/api/executions?limit=5
@@ -362,7 +362,7 @@ curl http://localhost:9000/api/executions?limit=5
 }
 ```
 
-`status` is one of `running`, `succeeded`, or `failed`. Failed records carry `exit_code` (`-1` when not applicable) and an `error` message.
+`status` is one of `running`, `succeeded`, or `failed`. Each `request_id` appears at most once. Failed records carry `exit_code` (`-1` when not applicable) and an `error` message. A record reaches exactly one terminal state: late writes (e.g. an aborted task finishing after shutdown marked it failed) never overwrite it.
 
 ### Relay API
 

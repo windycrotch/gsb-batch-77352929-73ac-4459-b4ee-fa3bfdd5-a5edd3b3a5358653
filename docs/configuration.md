@@ -333,10 +333,13 @@ rules:
 Behavior details:
 
 - The 202 response carries a `request_id` used to correlate logs and execution records
-- Execution policies (`block` / `cooldown`) are still enforced — policy rejections (409/429) are returned synchronously
-- Backpressure: when the number of running background tasks reaches `server.max_async_tasks`, new requests are rejected with 429
-- Recent async executions are queryable via `GET /api/executions` (see Usage docs)
-- On shutdown, in-flight async tasks get a 30-second grace period before forced exit
+- Exactly one record per `request_id`: a repeated delivery of a `request_id` that is already known is rejected with **409** and never creates a second record
+- Execution policies (`block` / `cooldown`) are still enforced — policy rejections (409/429) are returned synchronously and leave no record
+- Backpressure: when the number of running background tasks reaches `server.max_async_tasks`, new requests are rejected with 429 — these rejections leave no record and do not consume the rule's execution slot
+- A request arriving while shutdown is draining is rejected with **503**
+- Every accepted request reaches exactly one terminal state (`succeeded` or `failed`) with an `exit_code` and, for failures, an `error` message — including timeouts and panics
+- Recent async executions are queryable via `GET /api/executions` (see Usage docs) and are persisted to `executions.json` inside the log directory, so records survive restarts; records still running when a previous process died are finalized as failed on startup
+- On shutdown, new requests are refused first, then in-flight async tasks get a grace period of at most **10 seconds**; tasks still running when it expires are aborted, marked failed (`"shutdown drain: ..."`) and the process exits with no `running` records left behind
 
 ### 2.3 `filters` — File-Level Filters
 
