@@ -1,137 +1,82 @@
 package main
 
 import (
-	"fmt"
 	"sync"
-	"time"
 
-	"github.com/google/uuid"
+	"github.com/blue0x1/rosemary/rosemary/connectlimit"
 )
 
+// Product concurrency limits for connection *establishment* (dial/connect
+// handshake), not for the lifetime of tunneled data connections.
 const (
-	maxAgentConnectDials  = 8
-	maxTargetConnectDials = 4
+	maxAgentConnectDials  = connectlimit.DefaultAgentLimit  // 8 per agent
+	maxTargetConnectDials = connectlimit.DefaultTargetLimit // 4 per agent+target
+	connectQueueWait      = connectlimit.DefaultWaitTimeout // 3s max queue wait
+	connectConvergeBudget = connectlimit.ConvergenceBudget  // 2s teardown SLA
 )
 
-type connectLease struct {
-	id        string
-	agentID   string
-	targetKey string
-	expires   time.Time
-}
+// connectLimitManager is the process-wide bounded establishment limiter used
+// by every agent-facing connect path: server-side reverse forwards, SOCKS5
+// agent tunnels, transparent-proxy dials and agent-listener forwards whose
+// open is dialed by the server.
+var connectLimitManager = connectlimit.New(connectlimit.DefaultConfig())
 
-var connectSlots = struct {
-	sync.Mutex
-	agent  map[string]map[string]*connectLease
-	target map[string]map[string]*connectLease
-}{
-	agent:  make(map[string]map[string]*connectLease),
-	target: make(map[string]map[string]*connectLease),
-}
-
+// connectTargetKey preserves the historical agent+target key format.
 func connectTargetKey(agentID, targetHost string, targetPort int) string {
-	return fmt.Sprintf("%s\x00%s:%d", agentID, targetHost, targetPort)
+	return connectlimit.TargetKey(agentID, targetHost, targetPort)
 }
 
-func cleanupExpiredConnectSlotsLocked(now time.Time) {
-	for agentID, leases := range connectSlots.agent {
-		for id, lease := range leases {
-			if now.After(lease.expires) {
-				delete(leases, id)
-				if targetLeases := connectSlots.target[lease.targetKey]; targetLeases != nil {
-					delete(targetLeases, id)
-					if len(targetLeases) == 0 {
-						delete(connectSlots.target, lease.targetKey)
-					}
-				}
-			}
-		}
-		if len(leases) == 0 {
-			delete(connectSlots.agent, agentID)
-		}
+// acquireConnectSlot admits one establishment for (agentID, targetHost:port).
+//
+// It returns:
+//   - release: an idempotent function that returns the slot; callers defer it
+//     and also invoke it as soon as the connect response/dial completes so
+//     the slot is held only for the establishment phase;
+//   - abort: a channel captured with the lease that closes when this exact
+//     scope is torn down (agent disconnect, forward deletion, server
+//     shutdown); establishment waits select on it alongside the
+//     connect_response/dial timeout so teardown converges immediately;
+//   - err: a *connectlimit.LimitError with a stable Code
+//     (connect_queue_timeout / connect_agent_unavailable /
+//     connect_forward_removed / connect_server_shutdown) when admission
+//     fails; errors.Is(err, connectlimit.ErrQueueTimeout) also works.
+func acquireConnectSlot(agentID, targetHost string, targetPort int) (release func(), abort <-chan struct{}, err error) {
+	lease, err := connectLimitManager.Acquire(nil, agentID, targetHost, targetPort)
+	if err != nil {
+		return nil, nil, err
 	}
-}
-
-func acquireConnectSlot(agentID, targetHost string, targetPort int) (func(), error) {
-	targetKey := connectTargetKey(agentID, targetHost, targetPort)
-	deadline := time.Now().Add(agentConnectResponseTimeout)
-	ticker := time.NewTicker(50 * time.Millisecond)
-	defer ticker.Stop()
-
-	for {
-		now := time.Now()
-		connectSlots.Lock()
-		cleanupExpiredConnectSlotsLocked(now)
-
-		agentLeases := connectSlots.agent[agentID]
-		targetLeases := connectSlots.target[targetKey]
-		if len(agentLeases) < maxAgentConnectDials && len(targetLeases) < maxTargetConnectDials {
-			lease := &connectLease{
-				id:        uuid.New().String(),
-				agentID:   agentID,
-				targetKey: targetKey,
-				expires:   now.Add(agentConnectResponseTimeout + 2*time.Second),
-			}
-			if agentLeases == nil {
-				agentLeases = make(map[string]*connectLease)
-				connectSlots.agent[agentID] = agentLeases
-			}
-			if targetLeases == nil {
-				targetLeases = make(map[string]*connectLease)
-				connectSlots.target[targetKey] = targetLeases
-			}
-			agentLeases[lease.id] = lease
-			targetLeases[lease.id] = lease
-			connectSlots.Unlock()
-
-			var once sync.Once
-			return func() {
-				once.Do(func() {
-					connectSlots.Lock()
-					if leases := connectSlots.agent[agentID]; leases != nil {
-						delete(leases, lease.id)
-						if len(leases) == 0 {
-							delete(connectSlots.agent, agentID)
-						}
-					}
-					if leases := connectSlots.target[targetKey]; leases != nil {
-						delete(leases, lease.id)
-						if len(leases) == 0 {
-							delete(connectSlots.target, targetKey)
-						}
-					}
-					connectSlots.Unlock()
-				})
-			}, nil
-		}
-		connectSlots.Unlock()
-
-		if now.After(deadline) {
-			if len(agentLeases) >= maxAgentConnectDials {
-				return nil, fmt.Errorf("connect queue full for agent %s", agentID)
-			}
-			return nil, fmt.Errorf("connect already pending for %s:%d via %s", targetHost, targetPort, agentID)
-		}
-
-		select {
-		case <-ticker.C:
-		case <-time.After(time.Until(deadline)):
-		}
+	var once sync.Once
+	release = func() {
+		once.Do(lease.Release)
 	}
+	return release, lease.Abort(), nil
 }
 
+// releaseConnectSlotsForAgent clears every queued wait and outstanding
+// establishment lease belonging to an agent. It is invoked from
+// cleanupAgentConn when the agent's control session is removed; the limiter
+// generation is reset so a later reconnect reusing the same agent ID starts
+// from zero counters and stale releases are no-ops.
 func releaseConnectSlotsForAgent(agentID string) {
-	connectSlots.Lock()
-	defer connectSlots.Unlock()
+	connectLimitManager.ResetAgent(agentID)
+}
 
-	leases := connectSlots.agent[agentID]
-	for id, lease := range leases {
-		if targetLeases := connectSlots.target[lease.targetKey]; targetLeases != nil {
-			delete(targetLeases, id)
-			if len(targetLeases) == 0 {
-				delete(connectSlots.target, lease.targetKey)
-			}
-		}
-	}
-	delete(connectSlots.agent, agentID)
+// cancelConnectSlotsForTarget clears waits/leases for one agent+target scope.
+// It is invoked when a port forward or reverse forward pointing at that
+// target is deleted; other targets of the same agent are unaffected and a
+// re-created forward on the same key is admitted immediately.
+func cancelConnectSlotsForTarget(agentID, targetHost string, targetPort int) {
+	connectLimitManager.CancelTarget(agentID, targetHost, targetPort)
+}
+
+// shutdownConnectSlots fails all waiting requests, closes every abort channel
+// and drops all accounting. Invoked when the server begins shutting down.
+func shutdownConnectSlots() {
+	connectLimitManager.Shutdown()
+}
+
+// connectLimitErrorCode extracts the stable machine-recognizable failure code
+// from a slot acquisition error (returns "" for non-limit errors).
+func connectLimitErrorCode(err error) string {
+	return connectlimit.ErrorCode(err)
 }

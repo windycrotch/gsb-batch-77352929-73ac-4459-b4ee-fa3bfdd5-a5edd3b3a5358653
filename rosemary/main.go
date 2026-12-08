@@ -1655,6 +1655,10 @@ func handleAPIForwardsDelete(w http.ResponseWriter, r *http.Request) {
 	delete(portForwards, id)
 	delete(portForwardLookup, fmt.Sprintf("%s:%d", pf.DestinationAgentID, pf.AgentListenPort))
 	connLock.Unlock()
+	// Immediately release/cancel any queued or in-flight establishments for
+	// this exact agent+target scope so deletion converges within the SLA and
+	// a re-created forward on the same target is admitted at once.
+	cancelConnectSlotsForTarget(pf.DestinationAgentID, pf.DestinationHost, pf.DestinationPort)
 	stopPayload, _ := json.Marshal(StopAgentListenerMessage{ListenerID: id})
 	msg := Message{
 		Type:            "stop-agent-listener",
@@ -3364,6 +3368,10 @@ func removeRoute(subnet string) error {
 
 func cleanupAll() {
 	log.Println("Cleaning up...")
+	// Fail every queued establishment and abort all in-flight connect waits
+	// immediately so the connect-limit state converges within the 2s SLA.
+	// Idempotent: the HTTP shutdown path may already have triggered it.
+	shutdownConnectSlots()
 	var routesToRemove []string
 	var iptablesToRemove []string
 	var udpIptablesToRemove []string
@@ -4686,6 +4694,7 @@ func handleStopPortForward(w http.ResponseWriter, r *http.Request) {
 	delete(portForwards, listenerID)
 	delete(portForwardLookup, fmt.Sprintf("%s:%d", pf.DestinationAgentID, pf.AgentListenPort))
 	connLock.Unlock()
+	cancelConnectSlotsForTarget(pf.DestinationAgentID, pf.DestinationHost, pf.DestinationPort)
 	log.Printf(colorBoldRed+"[-]"+colorReset+" Port forward stopped: "+colorDim+"%s"+colorReset+" (agent "+colorYellow+"%s"+colorReset+", port "+colorCyan+"%d"+colorReset+")", listenerID, pf.DestinationAgentID, pf.AgentListenPort)
 	triggerDashboardBroadcast()
 	w.Header().Set("Content-Type", "text/plain")
@@ -4864,7 +4873,7 @@ func handleReverseForwardConnDirect(clientConn net.Conn, targetHost string, targ
 func handleReverseForwardConn(clientConn net.Conn, agentID, targetHost string, targetPort int, listenerID string) {
 	defer clientConn.Close()
 
-	releaseSlot, err := acquireConnectSlot(agentID, targetHost, targetPort)
+	releaseSlot, abortCh, err := acquireConnectSlot(agentID, targetHost, targetPort)
 	if err != nil {
 		log.Printf("Reverse forward: connect throttled for %s:%d via %s: %v", targetHost, targetPort, agentID, err)
 		return
@@ -4902,7 +4911,14 @@ func handleReverseForwardConn(clientConn net.Conn, agentID, targetHost string, t
 		log.Printf("Reverse forward: timeout waiting for connect_response from agent %s connID %s", agentID, connID)
 		closePreConnAtAgent(agentID, connID)
 		return
+	case <-abortCh:
+		log.Printf("Reverse forward: connect aborted for %s:%d via %s (agent disconnected, forward removed or server shutting down)", targetHost, targetPort, agentID)
+		return
 	}
+	// Establishment phase finished: release the dial slot before entering the
+	// long-lived data plane so the 4/8 caps bound concurrent dials, not
+	// concurrent tunnel sessions. The deferred release is an idempotent no-op.
+	releaseSlot()
 	if !resp.Success {
 		log.Printf("Reverse forward: agent %s failed to dial %s:%d – %s", agentID, targetHost, targetPort, resp.Error)
 		return
@@ -4968,7 +4984,36 @@ func handleAgentFwdOpen(req AgentFwdOpen, agentID string) {
 	} else {
 		logVerbose("agent_fwd: accepted client on %s, dialing %s (conn %s)", agentID, targetAddr, req.ConnID)
 	}
-	conn, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
+
+	// Bound concurrent establishments per agent and per agent+target even on
+	// the web-console agent-listener forward path (the server performs the
+	// dial attributed to this agent). Queue wait is bounded to 3s and the
+	// failure carries a stable code the agent surfaces to its client.
+	releaseSlot, abortCh, slotErr := acquireConnectSlot(agentID, req.TargetHost, req.TargetPort)
+	if slotErr != nil {
+		log.Printf("agent_fwd: connect throttled for %s:%d via %s: %v", req.TargetHost, req.TargetPort, agentID, slotErr)
+		sendAck(false, "connect limit: "+slotErr.Error())
+		return
+	}
+	defer releaseSlot()
+
+	// Cancel the dial promptly when the agent disconnects, this forward is
+	// deleted or the server shuts down, instead of waiting out the dial timeout.
+	dialCtx, cancelDial := context.WithCancel(context.Background())
+	defer cancelDial()
+	dialFinished := make(chan struct{})
+	go func() {
+		select {
+		case <-abortCh:
+			cancelDial()
+		case <-dialFinished:
+		}
+	}()
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	conn, err := dialer.DialContext(dialCtx, "tcp", targetAddr)
+	close(dialFinished)
+	// Establishment complete: release the dial slot before bridging data.
+	releaseSlot()
 	if err != nil {
 		log.Printf("agent_fwd: failed to dial %s for agent %s: %v", targetAddr, agentID, err)
 		sendAck(false, err.Error())
@@ -5026,6 +5071,9 @@ func stopReverseForward(listenerID string) error {
 	if !ok {
 		return fmt.Errorf("reverse forward %s not found", listenerID)
 	}
+	// Cancel queued/in-flight establishments for this reverse forward's
+	// agent+target scope; existing data-plane tunnels are unaffected.
+	cancelConnectSlotsForTarget(rf.AgentID, rf.TargetHost, rf.TargetPort)
 	log.Printf(colorBoldRed+"[-]"+colorReset+" Reverse forward "+colorDim+"%s"+colorReset+" stopped", listenerID)
 	appendServerLog(fmt.Sprintf("[+] Reverse forward %s stopped", listenerID))
 	triggerDashboardBroadcast()
@@ -5413,6 +5461,9 @@ func handleShutdown(w http.ResponseWriter, r *http.Request) {
 	fmt.Fprintln(w, "Shutdown triggered - cleaning up in 3s...")
 
 	go func() {
+		// Start connect-slot convergence immediately rather than waiting the
+		// 3s grace period, so stuck/queued forwards are cleared within 2s.
+		shutdownConnectSlots()
 		time.Sleep(3 * time.Second)
 		cleanupAll()
 		os.Exit(0)

@@ -1040,9 +1040,13 @@ func consoleCmdForwardDel(args []string, out *strings.Builder) {
 	}
 	destAgentID := pf.DestinationAgentID
 	agentListenPort := pf.AgentListenPort
+	destHost := pf.DestinationHost
+	destPort := pf.DestinationPort
 	delete(portForwards, listenerID)
 	delete(portForwardLookup, fmt.Sprintf("%s:%d", destAgentID, agentListenPort))
 	connLock.Unlock()
+	// Clear queued/in-flight establishments for this forward's scope now.
+	cancelConnectSlotsForTarget(destAgentID, destHost, destPort)
 	stopMsgPayload, _ := json.Marshal(StopAgentListenerMessage{ListenerID: listenerID})
 	controlMessage := Message{
 		Type:            "stop-agent-listener",

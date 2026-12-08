@@ -409,7 +409,7 @@ func handleUDPPacket(localConn *net.UDPConn, clientAddr *net.UDPAddr, origDst *n
 	if val, ok := pendingUDPConns.Load(sessionKey); ok {
 		session = val.(*udpSession)
 	} else {
-		releaseSlot, err := acquireConnectSlot(agentID, origDst.IP.String(), origDst.Port)
+		releaseSlot, abortCh, err := acquireConnectSlot(agentID, origDst.IP.String(), origDst.Port)
 		if err != nil {
 			logVerbose("UDP connect throttled for %s:%d via %s: %v", origDst.IP, origDst.Port, agentID, err)
 			return
@@ -451,8 +451,9 @@ func handleUDPPacket(localConn *net.UDPConn, clientAddr *net.UDPAddr, origDst *n
 			return
 		}
 
+		var resp ConnectResponse
 		select {
-		case resp := <-responseChan:
+		case resp = <-responseChan:
 			respChanMap.Delete(connID)
 			if !resp.Success {
 				logVerbose("Agent failed to open UDP to %s:%d: %s", origDst.IP, origDst.Port, resp.Error)
@@ -468,7 +469,15 @@ func handleUDPPacket(localConn *net.UDPConn, clientAddr *net.UDPAddr, origDst *n
 			pendingUDPConns.Delete(sessionKey)
 			pendingUDPConns.Delete(connID)
 			return
+		case <-abortCh:
+			logVerbose("UDP connect aborted for %s:%d via %s (agent/forward gone or shutdown)", origDst.IP, origDst.Port, agentID)
+			respChanMap.Delete(connID)
+			pendingUDPConns.Delete(sessionKey)
+			pendingUDPConns.Delete(connID)
+			return
 		}
+		// Establishment complete: release the dial slot (deferred call is a no-op).
+		releaseSlot()
 	}
 
 	dataMsg := DataMessage{
@@ -519,7 +528,7 @@ func handleProxyConnection(localConn net.Conn) {
 	connID := popPreConn(poolKey)
 
 	if connID == "" {
-		releaseSlot, err := acquireConnectSlot(agentID, dstIP.String(), dstPort)
+		releaseSlot, abortCh, err := acquireConnectSlot(agentID, dstIP.String(), dstPort)
 		if err != nil {
 			logVerbose("Connect throttled for %s:%d via %s: %v", dstIP, dstPort, agentID, err)
 			resetConn()
@@ -550,8 +559,9 @@ func handleProxyConnection(localConn net.Conn) {
 			return
 		}
 
+		var resp ConnectResponse
 		select {
-		case resp := <-responseChan:
+		case resp = <-responseChan:
 			respChanMap.Delete(connID)
 			if !resp.Success {
 				resetConn()
@@ -563,7 +573,14 @@ func handleProxyConnection(localConn net.Conn) {
 			closePreConnAtAgent(agentID, connID)
 			resetConn()
 			return
+		case <-abortCh:
+			respChanMap.Delete(connID)
+			logVerbose("connect aborted for %s:%d via %s (agent/forward gone or shutdown)", dstIP, dstPort, agentID)
+			resetConn()
+			return
 		}
+		// Establishment done: free the connect slot before the data relay loop.
+		releaseSlot()
 	}
 
 	go fillPreConnPool(agentID, dstIP.String(), dstPort)
@@ -1606,7 +1623,7 @@ func socks5DirectTunnel(client net.Conn, agentID, targetHost string, targetPort 
 }
 
 func socks5AgentTunnel(client net.Conn, agentID, routeAgentID, targetHost string, targetPort uint16) {
-	releaseSlot, err := acquireConnectSlot(routeAgentID, targetHost, int(targetPort))
+	releaseSlot, abortCh, err := acquireConnectSlot(routeAgentID, targetHost, int(targetPort))
 	if err != nil {
 		logVerbose("SOCKS connect throttled for %s:%d via %s: %v", targetHost, targetPort, routeAgentID, err)
 		client.Write([]byte{5, 6, 0, 1, 0, 0, 0, 0, 0, 0})
@@ -1628,17 +1645,24 @@ func socks5AgentTunnel(client net.Conn, agentID, routeAgentID, targetHost string
 		client.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0})
 		return
 	}
+	var resp ConnectResponse
 	select {
-	case resp := <-responseChan:
-		if !resp.Success {
-			client.Write([]byte{5, 4, 0, 1, 0, 0, 0, 0, 0, 0})
-			logVerbose("Agent %s failed to connect to %s:%d: %s", routeAgentID, targetHost, targetPort, resp.Error)
-			return
-		}
+	case resp = <-responseChan:
 	case <-time.After(agentConnectResponseTimeout):
 		client.Write([]byte{5, 6, 0, 1, 0, 0, 0, 0, 0, 0})
 		logVerbose("Timeout waiting for agent %s to connect to %s:%d", routeAgentID, targetHost, targetPort)
 		closePreConnAtAgent(routeAgentID, connID)
+		return
+	case <-abortCh:
+		client.Write([]byte{5, 1, 0, 1, 0, 0, 0, 0, 0, 0})
+		logVerbose("SOCKS5 connect aborted for %s:%d via %s (agent/forward gone or shutdown)", targetHost, targetPort, routeAgentID)
+		return
+	}
+	// Establishment done: release the dial slot before relaying data.
+	releaseSlot()
+	if !resp.Success {
+		client.Write([]byte{5, 4, 0, 1, 0, 0, 0, 0, 0, 0})
+		logVerbose("Agent %s failed to connect to %s:%d: %s", routeAgentID, targetHost, targetPort, resp.Error)
 		return
 	}
 	reply := []byte{5, 0, 0, 1, 0, 0, 0, 0, 0, 0}
