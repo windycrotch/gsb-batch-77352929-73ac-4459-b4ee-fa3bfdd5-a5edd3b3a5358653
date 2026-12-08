@@ -75,12 +75,14 @@ func main() {
 	connector := InitializeConnector(&config)
 	exitCode := 1
 	defer (func() {
+		// Stop every managed application (graceful 10s then force tree kill)
+		// so Octyne exits without leaving orphan processes behind.
+		connector.StopAll()
 		if err := connector.Authenticator.Close(); err != nil {
 			log.Println("Error when closing the authenticator!", err)
 		} else if err := connector.Logger.Zap.Sync(); err != nil {
 			log.Println("Error when syncing the logger!", err)
 		}
-		// TODO: connector.Processes.Range(func(key string, value *ExposedProcess) bool { value.StopProcess() })
 		os.Exit(exitCode)
 	})()
 

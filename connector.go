@@ -1,8 +1,8 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -74,6 +74,12 @@ type Connector struct {
 	*Logger
 	Processes *xsync.MapOf[string, *ExposedProcess]
 	Tickets   *xsync.MapOf[string, Ticket]
+
+	// configMu protects currentConfig; configApplyMu serialises whole-config
+	// reconciliation so concurrent saves cannot interleave their diffs.
+	configMu      sync.RWMutex
+	currentConfig *Config
+	configApplyMu sync.Mutex
 }
 
 // GetIP gets an IP address from http.Request.RemoteAddr.
@@ -123,6 +129,7 @@ func InitializeConnector(config *Config) *Connector {
 				return true
 			},
 		},
+		currentConfig: config,
 	}
 	return connector
 }
@@ -193,42 +200,32 @@ func (connector *Connector) GetMux(webUi bool) *http.ServeMux {
 	return mux
 }
 
-// AddProcess adds a process to the connector to be accessed via the HTTP API.
-func (connector *Connector) AddProcess(proc *Process) {
+// AddProcess wraps a Process in an ExposedProcess, registers it in the
+// connector and starts the single console output pump for the process.
+// Registration happens before the process is spawned by CreateProcess, so the
+// name is visible to /servers immediately.
+func (connector *Connector) AddProcess(proc *Process) *ExposedProcess {
+	if proc.hub == nil {
+		proc.hub = NewConsoleHub()
+	}
 	process := &ExposedProcess{
 		Process: proc,
 		Clients: xsync.NewMapOf[chan interface{}, string](),
 		Console: "",
 	}
 	connector.Processes.Store(process.Name, process)
-	// Run a function which will monitor the console output of this process.
-	go (func() {
-		for {
-			scanner := bufio.NewScanner(process.Output)
-			scanner.Split(bufio.ScanLines)
-			buf := make([]byte, 0, 64*1024) // Support up to 1 MB lines.
-			scanner.Buffer(buf, 1024*1024)
-			for scanner.Scan() {
-				m := scanner.Text()
-				// Truncate the console scrollback to 2500 to prevent excess memory usage and download cost.
-				// TODO: These limits aren't exactly the best, it maxes up to 2.5 GB.
-				(func() {
-					process.ConsoleLock.Lock()
-					defer process.ConsoleLock.Unlock()
-					truncate := strings.Split(process.Console, "\n")
-					if len(truncate) >= 2500 {
-						process.Console = strings.Join(truncate[len(truncate)-2500:], "\n")
-					}
-					process.Console = process.Console + "\n" + m
-					process.Clients.Range(func(connection chan interface{}, _ string) bool {
-						connection <- m
-						return true
-					})
-				})()
-			}
-			log.Println("Error in " + process.Name + " console: " + scanner.Err().Error())
-		}
-	})()
+	// One pump per process; the hub performs non-blocking fan-out so a slow
+	// subscriber can never stall this reader (and therefore the child's
+	// stdout pipe / process Wait).
+	go proc.hub.Pump(proc.Output)
+	return process
+}
+
+// CurrentConfig returns the most recently applied configuration snapshot.
+func (connector *Connector) CurrentConfig() *Config {
+	connector.configMu.RLock()
+	defer connector.configMu.RUnlock()
+	return connector.currentConfig
 }
 
 func httpError(w http.ResponseWriter, errMsg string, code int) {
@@ -278,12 +275,87 @@ func writeJsonStructRes(w http.ResponseWriter, resp interface{}) error {
 }
 
 // UpdateConfig updates the connector with the new Config passed in arguments.
+//
+// Deprecated: preserved for the original call signature; HTTP handlers and new
+// code should use ApplyConfig which returns an error so failed saves can be
+// reported to the caller while the previous configuration keeps serving.
 func (connector *Connector) UpdateConfig(config *Config) {
-	// Update logged actions.
+	if err := connector.ApplyConfig(config); err != nil {
+		log.Println("Failed to apply configuration update:", err)
+	}
+}
+
+// ApplyConfig atomically reconciles the running manager with a validated
+// configuration snapshot.
+//
+// The reconciliation is serialised by configApplyMu and driven from the single
+// new snapshot: every existing app gets its configuration swapped (and is
+// restarted if its directory/command changed), new apps are registered in the
+// process map synchronously (so they are queryable before the save response),
+// and removed apps are marked for deletion and stopped in the background.
+// Validation failures return an error before any runtime state is touched, so
+// the old configuration continues to serve.
+func (connector *Connector) ApplyConfig(config *Config) error {
+	if config == nil {
+		return errors.New("configuration must not be null")
+	}
+	if err := config.Validate(); err != nil {
+		return err
+	}
+
+	connector.configApplyMu.Lock()
+	defer connector.configApplyMu.Unlock()
+
+	// Reload cross-cutting infrastructure (logging, authenticator). Failures
+	// here are non-fatal for server reconciliation: the previous engine keeps
+	// serving, matching the historical behaviour.
+	connector.reloadInfrastructure(config)
+
+	// Publish the new snapshot as the single current configuration.
+	connector.configMu.Lock()
+	connector.currentConfig = config
+	connector.configMu.Unlock()
+
+	// Add new processes and reconcile existing ones with the new snapshot.
+	for name, serverConfig := range config.Servers {
+		if exposed, ok := connector.Processes.Load(name); ok {
+			exposed.Process.ReconcileConfig(serverConfig)
+			continue
+		}
+		// Register first so the name is queryable immediately after the save;
+		// spawn asynchronously to keep the save response fast for many apps.
+		proc := NewProcess(name, serverConfig, connector)
+		connector.AddProcess(proc)
+		if serverConfig.Enabled {
+			go func(p *Process) {
+				if err := p.StartProcess(connector); err != nil {
+					log.Println("Failed to start newly added server "+name+":", err)
+				}
+			}(proc)
+		}
+	}
+
+	// Remove processes that are no longer in the configuration. RequestDelete
+	// stops the app (graceful 10s then force), removes the registry entry and
+	// notifies console subscribers; the entry stays visible with toDelete=true
+	// until that completes.
+	connector.Processes.Range(func(name string, value *ExposedProcess) bool {
+		if _, ok := config.Servers[name]; !ok {
+			go value.Process.RequestDelete()
+		}
+		return true
+	})
+	return nil
+}
+
+// reloadInfrastructure swaps the file logger and, when Redis settings changed,
+// the authenticator engine.
+func (connector *Connector) reloadInfrastructure(config *Config) {
+	// Update logged actions / zap logger.
 	func() {
 		connector.Logger.Lock.Lock()
 		defer connector.Logger.Lock.Unlock()
-		connector.Logger.Zap.Sync()
+		_ = connector.Logger.Zap.Sync()
 		connector.Logger.Zap = CreateZapLogger(config.Logging)
 		connector.Logger.LoggingConfig = config.Logging
 	}()
@@ -304,31 +376,14 @@ func (connector *Connector) UpdateConfig(config *Config) {
 			newAuthenticator, err = auth.NewMemoryAuthenticator(UsersJsonPath)
 		}
 		if err != nil {
-			// TODO: Propagate the error upwards to the user? Failed config reload should be reverted.
+			// Keep the previous authenticator serving; the save itself is
+			// still applied to managed servers.
 			log.Println("Failed to update authenticator during config reload!", err)
 		} else {
-			redisAuthenticator.Close()
+			if usingRedis {
+				_ = redisAuthenticator.Close()
+			}
 			replaceableAuthenticator.Engine = newAuthenticator
 		}
 	}
-	// Add new processes.
-	for key := range config.Servers {
-		if _, ok := connector.Processes.Load(key); !ok {
-			go CreateProcess(key, config.Servers[key], connector)
-		}
-	}
-	// Modify/remove existing processes.
-	connector.Processes.Range(func(key string, value *ExposedProcess) bool {
-		serverConfig, ok := config.Servers[key]
-		if ok {
-			value.Process.ServerConfigMutex.Lock()
-			defer value.Process.ServerConfigMutex.Unlock()
-			value.Process.ServerConfig = serverConfig
-			value.ToDelete.Swap(false)
-		} else {
-			value.ToDelete.Swap(true)
-		}
-		return true
-	})
-	// TODO: Reload HTTP/WebUI/Unix socket server.
 }

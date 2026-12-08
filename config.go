@@ -2,30 +2,36 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
+	"strings"
 
 	"github.com/tailscale/hujson"
 )
 
-var defaultConfig = Config{
-	Port: 42069,
-	UnixSocket: UnixSocketConfig{
-		Enabled: true,
-	},
-	Logging: LoggingConfig{
-		Enabled: true,
-		Path:    "logs",
-	},
-	WebUI: WebUIConfig{
-		Enabled: true,
-		Port:    7877,
-	},
-	Redis:   RedisConfig{URL: "redis://localhost"},
-	Servers: map[string]ServerConfig{},
+func newDefaultConfig() Config {
+	return Config{
+		Port: 42069,
+		UnixSocket: UnixSocketConfig{
+			Enabled: true,
+		},
+		Logging: LoggingConfig{
+			Enabled: true,
+			Path:    "logs",
+		},
+		WebUI: WebUIConfig{
+			Enabled: true,
+			Port:    7877,
+		},
+		Redis:   RedisConfig{URL: "redis://localhost"},
+		Servers: map[string]ServerConfig{},
+	}
 }
 
+var defaultConfig = newDefaultConfig()
+
 func ReadConfig() (Config, error) {
-	config := defaultConfig
+	config := newDefaultConfig()
 	contents, err := os.ReadFile(ConfigJsonPath)
 	if err != nil {
 		return config, err
@@ -38,7 +44,28 @@ func ReadConfig() (Config, error) {
 	if err != nil {
 		return config, err
 	}
+	if err := config.Validate(); err != nil {
+		return config, err
+	}
 	return config, nil
+}
+
+// Validate performs whole-configuration validation before an atomic hot
+// update. It is intentionally conservative: per-app spawn failures are
+// reported through the server status/console rather than rejecting the whole
+// save, but structurally unusable configurations are rejected so the previous
+// configuration keeps serving and the API returns a clear error.
+func (c Config) Validate() error {
+	// Stay intentionally lenient about per-app runtime settings (for example a
+	// not-yet-existing directory or an empty command is surfaced through the
+	// app status/console when it is started, matching historical behaviour).
+	// Only structurally unusable snapshots are rejected.
+	for name := range c.Servers {
+		if strings.TrimSpace(name) == "" {
+			return fmt.Errorf("server names must not be empty")
+		}
+	}
+	return nil
 }
 
 // Config is the main config for Octyne.
