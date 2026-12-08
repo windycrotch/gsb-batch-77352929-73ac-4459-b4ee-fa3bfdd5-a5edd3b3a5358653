@@ -2,9 +2,9 @@ package hypothesis
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
-	"os"
 
 	hyp "github.com/judell/hypothesis-go"
 	"github.com/turbot/steampipe-plugin-sdk/v6/grpc/proto"
@@ -45,16 +45,9 @@ func listSearchResults(ctx context.Context, d *plugin.QueryData, h *plugin.Hydra
 
 	plugin.Logger(ctx).Info("hypothesis.listSearchResults", "qs", qs)
 
-	hypothesisConfig := GetConfig(d.Connection)
-
-	token := os.Getenv("H_TOKEN")
-	if hypothesisConfig.Token != nil {
-		token = *hypothesisConfig.Token
-	}
-
 	u, err := url.Parse("https://hypothes.is/api/search?" + qs)
 	if err != nil {
-		panic(err)
+		return nil, fmt.Errorf("invalid search query %q: %w", qs, err)
 	}
 
 	m, _ := url.ParseQuery(u.RawQuery)
@@ -84,27 +77,28 @@ func listSearchResults(ctx context.Context, d *plugin.QueryData, h *plugin.Hydra
 
 	plugin.Logger(ctx).Info("hypothesis.listSearchResults", "searchParams", fmt.Sprintf("%+v", searchParams))
 
-	client := hyp.NewClient(
-		token,
-		searchParams,
-		0, // use library default
-	)
-
-	plugin.Logger(ctx).Info("hypothesis.listSearchResults", "client", fmt.Sprintf("%+v", client))
+	// Token resolution is shared with the profile table; search also works
+	// anonymously when no token is configured.
+	client := newClientFromConfig(GetConfig(d.Connection))
 
 	i := 0
-	for row := range client.SearchAll() {
-		i += 1
+	err = client.search(ctx, searchParams, func(row hyp.Row) bool {
+		i++
 		if i%500 == 0 {
 			plugin.Logger(ctx).Info("hypothesis.listSearchResults", "row", fmt.Sprintf(`%d`, i))
 		}
-
 		d.StreamListItem(ctx, row)
-
-		if d.RowsRemaining(ctx) == 0 {
-			break
+		// Stop paging as soon as the query limit is satisfied or the
+		// client cancelled: RowsRemaining returns 0 in both cases.
+		return d.RowsRemaining(ctx) != 0
+	})
+	if err != nil {
+		if errors.Is(err, context.Canceled) {
+			// Client went away mid-query; nothing to report.
+			return nil, nil
 		}
-
+		plugin.Logger(ctx).Error("hypothesis.listSearchResults", "error", err)
+		return nil, err
 	}
 	return nil, nil
 }

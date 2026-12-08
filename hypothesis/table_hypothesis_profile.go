@@ -2,9 +2,7 @@ package hypothesis
 
 import (
 	"context"
-	"os"
 
-	hyp "github.com/judell/hypothesis-go"
 	"github.com/turbot/steampipe-plugin-sdk/v6/grpc/proto"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin/transform"
@@ -27,29 +25,17 @@ func tableHypothesisProfile(ctx context.Context) *plugin.Table {
 }
 
 func listProfile(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
-	hypothesisConfig := GetConfig(d.Connection)
+	client := newClientFromConfig(GetConfig(d.Connection))
 
-	token := os.Getenv("H_TOKEN")
-	if hypothesisConfig.Token != nil {
-		token = *hypothesisConfig.Token
-	}
-
-	if token == "" {
-		return hyp.Profile{}, nil
-	}
-
-	client := hyp.NewClient(
-		token,
-		hyp.SearchParams{},
-		0, // use library default
-	)
-
-	profile, err := client.Profile()
+	profile, err := client.profile(ctx)
 	if err != nil {
-		panic(err)
+		// Never panic: surface a classified error for this query and keep
+		// the plugin process alive for subsequent queries.
+		plugin.Logger(ctx).Error("hypothesis.listProfile", "error", err)
+		return nil, err
 	}
 
-	d.StreamListItem(ctx, profile)
+	d.StreamListItem(ctx, *profile)
 
 	return nil, nil
 }

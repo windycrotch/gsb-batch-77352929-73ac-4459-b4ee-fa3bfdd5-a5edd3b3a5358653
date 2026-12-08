@@ -75,4 +75,36 @@ connection "hypothesis" {
 }
 ```
 
+### Environment variables
+
+| Variable | Description |
+| - | - |
+| `H_TOKEN` | API token, used when `token` is not set in the connection config. |
+| `HYPOTHESIS_API_BASE` | API base URL, used when `base_url` is not set in the connection config. Defaults to `https://hypothes.is`. |
+
+Connection config values take precedence over environment variables.
+
+### Error reporting
+
+Both tables classify upstream failures so you can tell them apart in query
+results: `[auth]` (invalid token), `[rate_limit]` (HTTP 429), `[network]`
+(connection failures), `[server]` (HTTP 5xx), `[config]` (missing token for
+`hypothesis_profile`) and `[circuit_open]` (too many consecutive upstream
+failures; queries fail fast for a cooldown period instead of retrying
+endlessly). A failed query never crashes the plugin process.
+
+### Local testing
+
+A reproducible mock of the Hypothesis API lives in `mock/`:
+
+```bash
+go run ./mock -addr 127.0.0.1:9999 -token test-token
+```
+
+Point the plugin at it with `base_url = "http://127.0.0.1:9999"` (or
+`HYPOTHESIS_API_BASE`). The mock serves 20 pages of 50 deterministic
+annotations with 20ms latency per page, enforces the bearer token on
+`/api/profile`, and injects 401/429/500 errors for
+`user=trigger-auth|trigger-ratelimit|trigger-error|trigger-flaky` searches.
+
 

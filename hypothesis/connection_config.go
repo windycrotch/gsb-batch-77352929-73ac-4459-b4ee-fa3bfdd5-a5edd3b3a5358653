@@ -5,7 +5,8 @@ import (
 )
 
 type hypothesisConfig struct {
-	Token *string `hcl:"token"`
+	Token   *string `hcl:"token"`
+	BaseURL *string `hcl:"base_url"`
 }
 
 func ConfigInstance() interface{} {
