@@ -1,0 +1,17 @@
+{
+  "name": "TSM Hub",
+  "short_name": "TSM Hub",
+  "description": "Tools + Skills + MCPs 能力中心管理台",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f6f7f9",
+  "theme_color": "#2563eb",
+  "icons": [
+    {
+      "src": "assets/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "name": "tsm-hub-console",
+  "version": "0.1.0",
+  "description": "Admin console for tsm-hub (Go + Angular)",
+  "private": true,
+  "scripts": {
+    "ng": "ng",
+    "start": "ng serve --proxy-config proxy.conf.json",
+    "build": "ng build",
+    "watch": "ng build --watch --configuration development",
+    "check:syntax": "node scripts/ts-syntax-check.cjs"
+  },
+  "engines": {
+    "node": ">=18.19.1"
+  },
+  "dependencies": {
+    "@angular/common": "^20.0.0",
+    "@angular/compiler": "^20.0.0",
+    "@angular/core": "^20.0.0",
+    "@angular/forms": "^20.0.0",
+    "@angular/platform-browser": "^20.0.0",
+    "@angular/router": "^20.0.0",
+    "rxjs": "~7.8.0",
+    "tslib": "^2.9.1",
+    "zone.js": "~0.15.1"
+  },
+  "devDependencies": {
+    "@angular-devkit/build-angular": "^20.0.0",
+    "@angular/cli": "^22.3.0",
+    "@angular/compiler-cli": "^20.0.0",
+    "typescript": "~5.9.3"
+  }
+}
