@@ -1,0 +1,37 @@
+name: Dependency maintenance
+
+on:
+  schedule:
+    - cron: "17 6 * * 2"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write
+  packages: read
+  pull-requests: read
+
+jobs:
+  update:
+    name: Propose policy-approved updates
+    uses: rvben/upd/.github/workflows/dependency-health.yml@b183939ff7dc62539afb00b3c555ffbfe3c5d58b # v0.18.2
+    with:
+      langs: rust,actions
+      lock: true
+      min-age: 7d
+      max-bump: minor
+      update-action-shas: true
+      prepare-command: rustup toolchain install 1.87.0 --profile minimal --component clippy,rustfmt && rustup default 1.87.0
+      validation-command: make fmt-check check lint test docs-check
+      fail-on-blocked: true
+      branch: automation/upd-dependencies
+      commit-message: "chore(deps): update dependencies with upd"
+      auto-merge: true
+      merge-method: squash
+      allowed-paths: >-
+        .github/workflows/*.yaml
+        .github/workflows/*.yml
+        Cargo.lock
+        Cargo.toml
+        fuzz/Cargo.lock
+        fuzz/Cargo.toml

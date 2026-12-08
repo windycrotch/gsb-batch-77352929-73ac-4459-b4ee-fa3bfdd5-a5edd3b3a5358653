@@ -1,0 +1,45 @@
+# Rust
+target/
+**/*.rs.bk
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Test artifacts
+*.log
+test-results/
+
+# Coverage reports
+coverage/
+tarpaulin-report.html
+cobertura.xml
+
+# Environment
+.env
+.env.local
+
+# Assets
+assets/*.png
+PRD.md
+RELEASE_CHECKLIST.md
+RELEASING.md
+
+# Build artifacts
+yamldap-linux-amd64
+docker-context/
+
+# Fuzz testing
+fuzz/artifacts/
+fuzz/corpus/
+
+# Code coverage profiling
+*.profraw
+*.profdata

@@ -1,0 +1,40 @@
+[package]
+name = "yamldap-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1.5", features = ["derive"] }
+bytes = "1.12"
+tokio-util = { version = "0.7", features = ["codec"] }
+
+[dependencies.yamldap]
+path = ".."
+version = "0"
+features = ["unstable-internals"]
+
+[[bin]]
+name = "fuzz_ldap_decoder"
+path = "fuzz_targets/fuzz_ldap_decoder.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_ldap_filter_parser"
+path = "fuzz_targets/fuzz_ldap_filter_parser.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "fuzz_ldap_structured"
+path = "fuzz_targets/fuzz_ldap_structured.rs"
+test = false
+doc = false
