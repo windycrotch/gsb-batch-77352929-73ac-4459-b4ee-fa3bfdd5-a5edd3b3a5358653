@@ -3,10 +3,12 @@ package lmtp
 import (
 	"bufio"
 	"bytes"
+	"errors"
 	"fmt"
 	"log"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"raven/internal/delivery/config"
@@ -14,6 +16,40 @@ import (
 	"raven/internal/delivery/parser"
 	"raven/internal/delivery/storage"
 )
+
+// maxDeliveryWorkers bounds how many mailbox deliveries run concurrently for
+// one message. Each worker opens its own per-user database connection, so the
+// cap protects file handles and disk write amplification even when a message
+// fans out to hundreds of recipients.
+const maxDeliveryWorkers = 8
+
+// noStorageQuotaLimit tells the storage layer to skip in-transaction quota
+// enforcement when quota checking is disabled in configuration.
+const noStorageQuotaLimit int64 = -1
+
+// mailboxOutcome is the delivery decision for one unique mailbox target. A
+// zero statusCode means the mailbox passed every gate and should receive the
+// message; any other code is the LMTP reply returned to every envelope
+// recipient mapped to that mailbox.
+type mailboxOutcome struct {
+	statusCode int
+	message    string
+}
+
+// recipientEntry holds one envelope recipient together with the mailbox
+// identity it maps to. One message can contain several envelope recipients
+// (including group expansions) that resolve to the same mailbox identity; the
+// delivery pass operates on unique mailbox identities while every envelope
+// recipient still gets its own LMTP response.
+type recipientEntry struct {
+	// address is the envelope recipient as given in RCPT TO and as it must
+	// appear in the per-recipient response.
+	address string
+	// mailbox is the actual storage target returned by the identity service.
+	// It equals address when no mapping is configured or the mapping is the
+	// identity itself.
+	mailbox string
+}
 
 // Session represents an LMTP session
 type Session struct {
@@ -25,8 +61,7 @@ type Session struct {
 	groupResolver *groupresolver.GroupResolver
 	identityRes   identityResolver
 	mailFrom      string
-	recipients    []string
-	recipientMap  map[string]string
+	recipients    []*recipientEntry
 	helo          string
 }
 
@@ -40,8 +75,7 @@ func NewSession(conn net.Conn, stor *storage.Storage, cfg *config.Config, gr *gr
 		config:        cfg,
 		groupResolver: gr,
 		identityRes:   newIdentityResolver(cfg),
-		recipients:    make([]string, 0),
-		recipientMap:  make(map[string]string),
+		recipients:    make([]*recipientEntry, 0),
 	}
 }
 
@@ -219,26 +253,36 @@ func (s *Session) handleRCPT(args string) error {
 	// Check if this is a group email and resolve members
 	resolvedRecipients, err := s.resolveGroupIfNeeded(to)
 	if err != nil {
-		// Log the error but still accept the recipient for backwards compatibility
-		log.Printf("Warning: failed to resolve group email %s: %v", to, err)
-		resolvedRecipients = []string{to}
+		log.Printf("Failed to resolve group email %s: %v", to, err)
+		return s.sendResponse(451, "4.3.0 Temporary failure resolving recipient <%s>: %v", to, err)
 	}
 
-	// Add resolved recipients (could be the original address or group members)
+	// Resolve every member's mailbox identity before appending anything so a
+	// single failure rejects the whole RCPT command atomically: a partially
+	// expanded group must never leave orphaned recipients in the transaction.
+	entries := make([]*recipientEntry, 0, len(resolvedRecipients))
 	for _, recipient := range resolvedRecipients {
-		if len(s.recipients) >= s.config.LMTP.MaxRecipients {
-			return s.sendResponse(452, "Too many recipients")
+		if len(s.recipients)+len(entries) >= s.config.LMTP.MaxRecipients {
+			return s.sendResponse(452, "4.5.3 Too many recipients")
 		}
 
 		mailboxIdentity, resolveErr := s.resolveMailboxIdentity(recipient)
 		if resolveErr != nil {
-			log.Printf("Warning: failed to resolve mailbox identity for %s: %v", recipient, resolveErr)
-			mailboxIdentity = recipient
+			// Fail closed: never fall back to the raw envelope address, which
+			// could deliver mail to the wrong mailbox. A 4xx reply asks the
+			// sending MTA to retry later; the session itself stays alive and
+			// subsequent recipients resolve independently once the service
+			// recovers. Nothing was appended, so transaction state is intact.
+			log.Printf("Identity resolution failed for %s: %v", recipient, resolveErr)
+			return s.sendResponse(451, "4.3.0 Temporary failure resolving recipient <%s>", recipient)
 		}
 
-		s.recipients = append(s.recipients, recipient)
-		s.recipientMap[recipient] = mailboxIdentity
+		entries = append(entries, &recipientEntry{
+			address: recipient,
+			mailbox: mailboxIdentity,
+		})
 	}
+	s.recipients = append(s.recipients, entries...)
 
 	return s.sendResponse(250, "2.1.5 Recipient OK")
 }
@@ -340,6 +384,9 @@ func (s *Session) handleDATA() error {
 	data, err := parser.ReadDataCommand(s.reader, s.config.LMTP.MaxSize)
 	if err != nil {
 		log.Printf("Error reading message data: %v", err)
+		// Reset the transaction regardless of what happens next so the
+		// connection can immediately serve the next message.
+		s.resetTransaction()
 		return s.sendResponse(554, "Error reading message: %v", err)
 	}
 
@@ -347,75 +394,206 @@ func (s *Session) handleDATA() error {
 	msg, err := parser.ParseMessage(bytes.NewReader(data))
 	if err != nil {
 		log.Printf("Error parsing message: %v", err)
+		s.resetTransaction()
 		return s.sendResponse(554, "Error parsing message: %v", err)
 	}
 
 	// Validate message
 	if err := parser.ValidateMessage(msg, s.config.LMTP.MaxSize); err != nil {
 		log.Printf("Message validation failed: %v", err)
+		s.resetTransaction()
 		return s.sendResponse(554, "Message validation failed: %v", err)
 	}
 
-	// Check quota for each recipient (if enabled)
-	if s.config.Delivery.QuotaEnabled {
-		for _, recipient := range s.recipients {
-			username, err := parser.ExtractLocalPart(recipient)
-			if err != nil {
-				continue
-			}
-
-			if err := s.storage.CheckQuota(username, msg.Size, s.config.Delivery.QuotaLimit); err != nil {
-				log.Printf("Quota check failed for %s: %v", recipient, err)
-				// Continue with other recipients
-			}
-		}
-	}
-
-	// Deliver to each envelope recipient (LMTP requires per-recipient response)
-	folder := s.config.Delivery.DefaultFolder
-	results := make(map[string]error, len(s.recipients))
-	deliveredTargets := make(map[string]error, len(s.recipients))
-	for _, recipient := range s.recipients {
-		targetRecipient := recipient
-		if mappedRecipient, ok := s.recipientMap[recipient]; ok && mappedRecipient != "" {
-			targetRecipient = mappedRecipient
-		}
-
-		if err, alreadyDelivered := deliveredTargets[targetRecipient]; alreadyDelivered {
-			results[recipient] = err
+	// Evaluate every unique mailbox target exactly once. Envelope recipients
+	// that map to the same mailbox share the outcome, which is what makes their
+	// per-recipient responses consistent: a mailbox cannot simultaneously be
+	// over quota for one alias and accepted for another.
+	outcomes := make(map[string]*mailboxOutcome)
+	// Preserve first-seen order of mailbox targets for deterministic logging.
+	mailboxOrder := make([]string, 0, len(s.recipients))
+	for _, entry := range s.recipients {
+		if _, seen := outcomes[entry.mailbox]; seen {
 			continue
 		}
-
-		err := s.storage.DeliverMessage(targetRecipient, msg, folder)
-		deliveredTargets[targetRecipient] = err
-		results[recipient] = err
+		mailboxOrder = append(mailboxOrder, entry.mailbox)
+		outcomes[entry.mailbox] = s.evaluateMailbox(entry.mailbox, msg)
 	}
 
-	// Send per-recipient responses
-	for _, recipient := range s.recipients {
-		if err := results[recipient]; err != nil {
-			log.Printf("Delivery failed for %s: %v", recipient, err)
-			_ = s.sendResponse(550, "5.3.0 Delivery failed for <%s>: %v", recipient, err)
-		} else {
-			log.Printf("Message delivered successfully to %s", recipient)
-			_ = s.sendResponse(250, "2.0.0 Message accepted for delivery to <%s>", recipient)
+	// Deliver once per unique mailbox that passed evaluation. Independent
+	// mailboxes are delivered concurrently through a bounded worker pool, while
+	// the storage layer itself serializes concurrent writes to the *same*
+	// mailbox. Each delivery is transactional, so the stored message count
+	// always matches the number of successful responses. When quota is enabled
+	// the limit is also enforced inside the transaction, closing the
+	// check-then-act race between this preliminary evaluation and the write.
+	folder := s.config.Delivery.DefaultFolder
+	quotaLimit := noStorageQuotaLimit
+	if s.config.Delivery.QuotaEnabled {
+		quotaLimit = s.config.Delivery.QuotaLimit
+	}
+
+	pending := make([]string, 0, len(mailboxOrder))
+	for _, mailbox := range mailboxOrder {
+		if outcomes[mailbox].statusCode == 0 {
+			pending = append(pending, mailbox)
 		}
 	}
 
-	// Reset session state
-	s.mailFrom = ""
-	s.recipients = make([]string, 0)
-	s.recipientMap = make(map[string]string)
+	// Parse the MIME structure once and share it across all mailbox
+	// deliveries: the bytes are identical for every recipient, so per-mailbox
+	// re-parsing would only burn CPU while holding workers. Each mailbox still
+	// gets its own independent transaction.
+	parsed, parseErr := parser.ParseMIMEMessage(msg.RawMessage)
+	if parseErr != nil {
+		// Parsing failure applies to every remaining recipient uniformly.
+		log.Printf("Failed to parse message for delivery: %v", parseErr)
+		for _, mailbox := range pending {
+			outcome := outcomes[mailbox]
+			outcome.statusCode = 554
+			outcome.message = "5.5.2 Message parsing failed"
+		}
+	} else {
+		s.deliverParallel(pending, outcomes, msg, parsed, folder, quotaLimit)
+	}
 
+	// Send one response per envelope recipient, in RCPT order. Recipients
+	// sharing a mailbox identity report the identical outcome.
+	for _, entry := range s.recipients {
+		outcome := outcomes[entry.mailbox]
+		if outcome.statusCode == 0 {
+			_ = s.sendResponse(250, "2.0.0 Message accepted for delivery to <%s>", entry.address)
+		} else {
+			_ = s.sendResponse(outcome.statusCode, "%s: %s", entry.address, outcome.message)
+		}
+	}
+
+	// Every transaction ends in the same clean state as RSET: a new MAIL FROM
+	// can start immediately on this connection.
+	s.resetTransaction()
 	return nil
+}
+
+// deliverParallel delivers to each mailbox in pending using a bounded worker
+// pool. Every mailbox appears at most once (deduplication happens before this
+// call), and each mailbox database has a single-connection pool, so workers
+// never write to the same database concurrently.
+//
+// Workers never touch the outcomes map: Go maps are unsafe for concurrent
+// writes even at distinct keys, so each worker records its result in a
+// pre-sized slice at its job index. The caller merges the slice back into the
+// map after the WaitGroup barrier, which supplies the happens-before edge.
+func (s *Session) deliverParallel(pending []string, outcomes map[string]*mailboxOutcome,
+	msg *parser.Message, parsed *parser.ParsedMessage, folder string, quotaLimit int64,
+) {
+	if len(pending) == 0 {
+		return
+	}
+
+	type jobResult struct {
+		statusCode int
+		message    string
+	}
+	results := make([]jobResult, len(pending))
+
+	workers := maxDeliveryWorkers
+	if len(pending) < workers {
+		workers = len(pending)
+	}
+
+	type job struct {
+		index   int
+		mailbox string
+	}
+	jobs := make(chan job)
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				deliverErr := s.storage.DeliverParsedWithQuota(j.mailbox, msg, parsed, folder, quotaLimit)
+				if deliverErr == nil {
+					log.Printf("Message delivered successfully to mailbox %s", j.mailbox)
+					continue
+				}
+
+				log.Printf("Delivery failed for mailbox %s: %v", j.mailbox, deliverErr)
+				if errors.Is(deliverErr, storage.ErrQuotaExceeded) {
+					// In-transaction quota backstop: another concurrent
+					// delivery consumed the remaining room between the
+					// preliminary check and this write.
+					results[j.index] = jobResult{
+						statusCode: 552,
+						message:    fmt.Sprintf("5.2.2 Mailbox quota exceeded for <%s>", j.mailbox),
+					}
+				} else {
+					results[j.index] = jobResult{
+						statusCode: 550,
+						message:    fmt.Sprintf("5.3.0 Delivery failed for mailbox <%s>", j.mailbox),
+					}
+				}
+			}
+		}()
+	}
+
+	for i, mailbox := range pending {
+		jobs <- job{index: i, mailbox: mailbox}
+	}
+	close(jobs)
+	wg.Wait()
+
+	// Merge on the session goroutine after all workers have stopped.
+	for i, mailbox := range pending {
+		if results[i].statusCode != 0 {
+			outcomes[mailbox].statusCode = results[i].statusCode
+			outcomes[mailbox].message = results[i].message
+		}
+	}
+}
+
+// evaluateMailbox runs the delivery gates for one unique mailbox target. A
+// nil/zero-code outcome means the mailbox may receive the message; otherwise
+// the returned code/message is the LMTP reply every envelope recipient mapped
+// to this mailbox must receive.
+func (s *Session) evaluateMailbox(mailbox string, msg *parser.Message) *mailboxOutcome {
+	outcome := &mailboxOutcome{}
+
+	if s.config.Delivery.QuotaEnabled {
+		err := s.storage.CheckMailboxQuota(mailbox, msg.Size, s.config.Delivery.QuotaLimit)
+		if err != nil {
+			if errors.Is(err, storage.ErrQuotaExceeded) {
+				// Hard gate: this mailbox must not receive the message and no
+				// row may be written for it.
+				log.Printf("Quota exceeded for mailbox %s: %v", mailbox, err)
+				outcome.statusCode = 552
+				outcome.message = fmt.Sprintf("5.2.2 Mailbox quota exceeded for <%s>", mailbox)
+			} else {
+				// Quota could not be evaluated (I/O/lock error). Refuse
+				// temporarily rather than bypassing the gate.
+				log.Printf("Quota check failed for mailbox %s: %v", mailbox, err)
+				outcome.statusCode = 452
+				outcome.message = fmt.Sprintf("4.3.0 Temporary quota check failure for <%s>", mailbox)
+			}
+			return outcome
+		}
+	}
+
+	return outcome
+}
+
+// resetTransaction clears all per-message state. RSET and the end of a DATA
+// transaction share this helper so their observable behavior is identical and
+// the session is always ready for the next message.
+func (s *Session) resetTransaction() {
+	s.mailFrom = ""
+	s.recipients = make([]*recipientEntry, 0)
 }
 
 // handleRSET handles the RSET command
 func (s *Session) handleRSET() error {
-	s.mailFrom = ""
-	s.recipients = make([]string, 0)
-	s.recipientMap = make(map[string]string)
-	return s.sendResponse(250, "Reset state")
+	s.resetTransaction()
+	return s.sendResponse(250, "2.0.0 Reset state")
 }
 
 func (s *Session) resolveMailboxIdentity(recipient string) (string, error) {

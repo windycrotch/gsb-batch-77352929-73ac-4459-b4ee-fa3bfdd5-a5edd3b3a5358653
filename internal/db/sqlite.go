@@ -751,6 +751,14 @@ func decodeContentForHashing(content string, encoding string) ([]byte, error) {
 	}
 }
 
+// storeBlobHashConflict is the recoverable unique-constraint error shared by
+// the two blob writers. Concurrent deliveries can race a check-then-insert on
+// the same content hash; the loser must adopt the winner's row rather than
+// failing the whole mailbox transaction.
+func isBlobUniqueConflict(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "UNIQUE constraint failed: blobs.sha256_hash")
+}
+
 // StoreBlobWithEncoding stores a blob with proper deduplication based on decoded content
 func StoreBlobWithEncoding(db *sql.DB, content string, encoding string) (int64, error) {
 	// Decode content before hashing to ensure same binary content produces same hash
@@ -781,10 +789,28 @@ func StoreBlobWithEncoding(db *sql.DB, content string, encoding string) (int64, 
 		VALUES (?, ?, ?, 'local', ?)
 	`, hashStr, len(content), content, 1)
 	if err != nil {
+		// A concurrent writer inserted the same hash first: adopt its row and
+		// account for this additional reference.
+		if isBlobUniqueConflict(err) {
+			return adoptExistingBlob(db, hashStr)
+		}
 		return 0, err
 	}
 
 	return result.LastInsertId()
+}
+
+// adoptExistingBlob re-reads a blob row that a concurrent transaction created
+// for hashStr and increments its reference count, returning the row id.
+func adoptExistingBlob(db *sql.DB, hashStr string) (int64, error) {
+	var blobID int64
+	if err := db.QueryRow("SELECT id FROM blobs WHERE sha256_hash = ?", hashStr).Scan(&blobID); err != nil {
+		return 0, err
+	}
+	if _, err := db.Exec("UPDATE blobs SET reference_count = reference_count + 1 WHERE id = ?", blobID); err != nil {
+		return 0, err
+	}
+	return blobID, nil
 }
 
 // StoreBlobS3WithEncoding stores a blob reference with S3 blob ID with proper deduplication based on decoded content
@@ -817,6 +843,10 @@ func StoreBlobS3WithEncoding(db *sql.DB, content string, s3BlobID string, encodi
 		VALUES (?, ?, ?, 's3', ?)
 	`, hashStr, len(content), s3BlobID, 1)
 	if err != nil {
+		// Same concurrent-insert race as the local path.
+		if isBlobUniqueConflict(err) {
+			return adoptExistingBlob(db, hashStr)
+		}
 		return 0, err
 	}
 

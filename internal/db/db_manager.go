@@ -11,6 +11,24 @@ import (
 	_ "github.com/mattn/go-sqlite3"
 )
 
+// sqliteDSNParameters are appended to every SQLite connection string.
+//
+//   - _busy_timeout makes concurrent writers wait instead of failing immediately with
+//     SQLITE_BUSY while another transaction is committing.
+//   - _journal_mode=WAL allows readers and one writer to proceed concurrently and is a
+//     requirement for the delivery service's concurrent inbound mail load.
+//   - _synchronous=NORMAL is safe in WAL mode and removes an fsync per transaction.
+//   - _foreign_keys=ON keeps referential integrity on every pooled connection.
+const sqliteDSNParameters = "_busy_timeout=5000&_journal_mode=WAL&_synchronous=NORMAL&_foreign_keys=on"
+
+// withSQLiteDSN appends the shared connection parameters to a database file path.
+func withSQLiteDSN(dbPath string) string {
+	if strings.Contains(dbPath, "?") {
+		return dbPath + "&" + sqliteDSNParameters
+	}
+	return dbPath + "?" + sqliteDSNParameters
+}
+
 // DBManager manages database connections for shared and per-user databases
 type DBManager struct {
 	basePath    string
@@ -73,17 +91,16 @@ func (m *DBManager) GetUserDB(email string) (*sql.DB, error) {
 		exists = true
 	}
 
-	// Open database
-	db, err := sql.Open("sqlite3", dbPath)
+	// Open database. A single pooled connection serializes access to this mailbox:
+	// SQLite permits only one writer per database, so concurrent deliveries to the same
+	// mailbox queue in the driver instead of racing for the write lock and failing with
+	// SQLITE_BUSY. Different mailboxes still get independent connections and run in
+	// parallel. The busy_timeout DSN parameter additionally covers cross-process writers.
+	db, err := sql.Open("sqlite3", withSQLiteDSN(dbPath))
 	if err != nil {
 		return nil, fmt.Errorf("failed to open user database: %v", err)
 	}
-
-	// Enable foreign key constraints
-	if _, err = db.Exec("PRAGMA foreign_keys = ON"); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("failed to enable foreign keys: %v", err)
-	}
+	db.SetMaxOpenConns(1)
 
 	// Initialize schema if this is a new database
 	if !exists {
@@ -103,14 +120,8 @@ func (m *DBManager) GetUserDB(email string) (*sql.DB, error) {
 func (m *DBManager) initSharedDB() error {
 	sharedPath := filepath.Join(m.basePath, "shared.db")
 
-	db, err := sql.Open("sqlite3", sharedPath)
+	db, err := sql.Open("sqlite3", withSQLiteDSN(sharedPath))
 	if err != nil {
-		return err
-	}
-
-	// Enable foreign key constraints
-	if _, err = db.Exec("PRAGMA foreign_keys = ON"); err != nil {
-		_ = db.Close()
 		return err
 	}
 

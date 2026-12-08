@@ -2,9 +2,12 @@ package lmtp
 
 import (
 	"bufio"
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"raven/internal/delivery/config"
@@ -35,52 +38,100 @@ func newIdentityResolver(cfg *config.Config) identityResolver {
 	return newSocketmapIdentityResolver(cfg)
 }
 
+// maxResolveTimeout caps how long a single identity resolution may take even
+// if the configured socketmap timeout is larger. The delivery service must
+// never block a session indefinitely on an unavailable mapping service.
+const maxResolveTimeout = 2 * time.Second
+
+// socketmapIdentityResolver maintains at most one persistent connection to the
+// socketmap service per LMTP session. All access is serialized: the LMTP
+// session itself is single-threaded, but a shared resolver must stay safe if
+// callers ever resolve concurrently, and the connection bookkeeping below must
+// not interleave.
 type socketmapIdentityResolver struct {
 	network string
 	address string
 	timeout time.Duration
-	conn    net.Conn
-	reader  *bufio.Reader
+
+	mu     sync.Mutex
+	conn   net.Conn
+	reader *bufio.Reader
 }
 
 func newSocketmapIdentityResolver(cfg *config.Config) identityResolver {
+	timeout := time.Duration(cfg.Socketmap.TimeoutSeconds) * time.Second
+	if timeout <= 0 || timeout > maxResolveTimeout {
+		timeout = maxResolveTimeout
+	}
 	return &socketmapIdentityResolver{
 		network: cfg.Socketmap.Network,
 		address: cfg.Socketmap.Address,
-		timeout: time.Duration(cfg.Socketmap.TimeoutSeconds) * time.Second,
+		timeout: timeout,
 	}
 }
 
+// Resolve maps one recipient to its mailbox identity.
+//
+// A resolution either succeeds or returns within the configured timeout (at
+// most two seconds): both the dial and every read/write are bounded, and the
+// single stale-connection retry shares the same overall deadline. On any
+// failure the broken connection is discarded, so once the mapping service
+// recovers the next Resolve on the same resolver (same LMTP connection) dials
+// fresh and succeeds.
 func (r *socketmapIdentityResolver) Resolve(recipient string) (string, error) {
-	if err := r.ensureConn(); err != nil {
-		return "", err
-	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 
-	identity, err := r.resolveWithConn(recipient)
+	deadline := time.Now().Add(r.timeout)
+
+	identity, err := r.attemptResolve(recipient, deadline)
 	if err == nil {
 		return identity, nil
 	}
 
-	// Retry once on stale/broken connection by reconnecting.
-	r.closeConn()
-	if retryErr := r.ensureConn(); retryErr != nil {
-		return "", retryErr
-	}
+	// The connection may be stale or half-open. Drop it and retry exactly
+	// once with the remaining time so a transient failure does not poison the
+	// whole LMTP session, while still bounding total wait time.
+	r.closeConnLocked()
 
-	return r.resolveWithConn(recipient)
+	identity, retryErr := r.attemptResolve(recipient, deadline)
+	if retryErr != nil {
+		r.closeConnLocked()
+		return "", fmt.Errorf("identity resolution failed for %q: %w", recipient, retryErr)
+	}
+	return identity, nil
 }
 
 func (r *socketmapIdentityResolver) Close() error {
-	r.closeConn()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.closeConnLocked()
 	return nil
 }
 
-func (r *socketmapIdentityResolver) ensureConn() error {
-	if r.conn != nil {
-		return nil
+// attemptResolve ensures a connection exists and performs one request/response
+// round trip. Caller holds r.mu.
+func (r *socketmapIdentityResolver) attemptResolve(recipient string, deadline time.Time) (string, error) {
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		return "", errors.New("identity resolution timed out")
 	}
 
-	conn, err := net.DialTimeout(r.network, r.address, r.timeout)
+	if r.conn == nil {
+		if err := r.dialLocked(remaining); err != nil {
+			return "", err
+		}
+	}
+
+	return r.resolveWithConnLocked(recipient, deadline)
+}
+
+func (r *socketmapIdentityResolver) dialLocked(timeout time.Duration) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, r.network, r.address)
 	if err != nil {
 		return fmt.Errorf("socketmap dial failed: %w", err)
 	}
@@ -90,8 +141,10 @@ func (r *socketmapIdentityResolver) ensureConn() error {
 	return nil
 }
 
-func (r *socketmapIdentityResolver) resolveWithConn(recipient string) (string, error) {
-	_ = r.conn.SetDeadline(time.Now().Add(r.timeout))
+func (r *socketmapIdentityResolver) resolveWithConnLocked(recipient string, deadline time.Time) (string, error) {
+	if err := r.conn.SetDeadline(deadline); err != nil {
+		return "", fmt.Errorf("socketmap deadline failed: %w", err)
+	}
 
 	if err := protocol.WriteNetstring(r.conn, fmt.Sprintf("user-exists %s", recipient)); err != nil {
 		return "", fmt.Errorf("socketmap write failed: %w", err)
@@ -121,7 +174,7 @@ func (r *socketmapIdentityResolver) resolveWithConn(recipient string) (string, e
 	return recipient, nil
 }
 
-func (r *socketmapIdentityResolver) closeConn() {
+func (r *socketmapIdentityResolver) closeConnLocked() {
 	if r.conn != nil {
 		_ = r.conn.Close()
 	}

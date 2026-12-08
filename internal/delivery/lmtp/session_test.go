@@ -365,8 +365,8 @@ func TestSession_HandleRCPT(t *testing.T) {
 		t.Errorf("Expected 1 recipient, got %d", len(session.recipients))
 	}
 
-	if session.recipients[0] != "recipient@example.com" {
-		t.Errorf("Expected recipient 'recipient@example.com', got %s", session.recipients[0])
+	if session.recipients[0].address != "recipient@example.com" {
+		t.Errorf("Expected recipient 'recipient@example.com', got %s", session.recipients[0].address)
 	}
 }
 
@@ -387,11 +387,11 @@ func TestSession_HandleRCPT_StoresResolvedMailboxIdentity(t *testing.T) {
 		t.Fatalf("Expected 1 recipient, got %d", len(session.recipients))
 	}
 
-	if got := session.recipients[0]; got != "testrole@example.com" {
+	if got := session.recipients[0].address; got != "testrole@example.com" {
 		t.Fatalf("Expected envelope recipient testrole@example.com, got %s", got)
 	}
 
-	if got := session.recipientMap["testrole@example.com"]; got != "role_testrole@example.com.db" {
+	if got := session.recipients[0].mailbox; got != "role_testrole@example.com.db" {
 		t.Fatalf("Expected resolved identity role_testrole@example.com.db, got %s", got)
 	}
 }
@@ -625,6 +625,37 @@ func TestSession_HandleRSET(t *testing.T) {
 
 	if len(session.recipients) != 0 {
 		t.Error("Expected recipients to be reset")
+	}
+
+	// RSET must leave a session able to start a brand-new transaction. A fresh
+	// connection stand-in keeps the same session object (and its identity
+	// resolver) but a clean command/response stream.
+	conn2 := newMockConn()
+	session.conn = conn2
+	session.reader = bufio.NewReader(conn2)
+	session.writer = bufio.NewWriter(conn2)
+	conn2.writeString("LHLO client.example.com\r\n")
+	conn2.writeString("MAIL FROM:<sender@example.com>\r\n")
+	conn2.writeString("RCPT TO:<recipient@example.com>\r\n")
+	conn2.writeString("RSET\r\n")
+	conn2.writeString("MAIL FROM:<other@example.com>\r\n")
+	conn2.writeString("RCPT TO:<other-recipient@example.com>\r\n")
+	conn2.writeString("QUIT\r\n")
+
+	if err := session.Handle(); err != nil {
+		t.Errorf("Session after RSET failed: %v", err)
+	}
+
+	written = conn2.getWritten()
+	if !strings.Contains(written, "Sender OK") || !strings.Contains(written, "Recipient OK") {
+		t.Error("Expected a clean post-RSET transaction to be accepted")
+	}
+	// The second RSET cleared the first transaction; the final MAIL/RCPT pair
+	// remains in state when QUIT closes the connection, proving RSET really
+	// reset only the transaction it followed.
+	if session.mailFrom != "other@example.com" || len(session.recipients) != 1 {
+		t.Errorf("Expected post-RSET transaction state preserved until QUIT, got mailFrom=%q recipients=%d",
+			session.mailFrom, len(session.recipients))
 	}
 }
 
@@ -926,8 +957,8 @@ func TestSession_MultipleRecipients(t *testing.T) {
 	}
 
 	for i, expected := range expectedRecipients {
-		if session.recipients[i] != expected {
-			t.Errorf("Expected recipient %s at index %d, got %s", expected, i, session.recipients[i])
+		if session.recipients[i].address != expected {
+			t.Errorf("Expected recipient %s at index %d, got %s", expected, i, session.recipients[i].address)
 		}
 	}
 }

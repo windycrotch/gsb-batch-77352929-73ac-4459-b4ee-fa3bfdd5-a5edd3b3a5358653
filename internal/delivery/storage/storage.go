@@ -1,6 +1,7 @@
 package storage
 
 import (
+	"errors"
 	"fmt"
 	"log"
 	"strings"
@@ -10,6 +11,12 @@ import (
 	"raven/internal/db"
 	"raven/internal/delivery/parser"
 )
+
+// ErrQuotaExceeded is returned when a mailbox has no room for an incoming
+// message. Callers can distinguish it from transient quota infrastructure
+// failures (locked database, I/O error) with errors.Is so LMTP can answer
+// 552 (permanent over-quota) versus 452 (temporary failure).
+var ErrQuotaExceeded = errors.New("mailbox quota exceeded")
 
 func isValidRecipient(recipient string) bool {
 	recipient = strings.TrimSpace(recipient)
@@ -83,8 +90,59 @@ func NewStorageWithS3(dbManager *db.DBManager, s3Storage *blobstorage.S3BlobStor
 	}
 }
 
-// DeliverMessage stores a message for a recipient
+// noQuotaLimit tells deliverParsed to skip the in-transaction quota
+// check (quota enforcement disabled in configuration).
+const noQuotaLimit int64 = -1
+
+// DeliverMessage stores a message for a recipient without in-transaction
+// quota enforcement. Prefer DeliverMessageWithQuota on the inbound mail path
+// so quota cannot be bypassed by a race between a preliminary check and the
+// actual write.
 func (s *Storage) DeliverMessage(recipient string, msg *parser.Message, folder string) error {
+	parsed, err := parser.ParseMIMEMessage(msg.RawMessage)
+	if err != nil {
+		return fmt.Errorf("failed to parse message: %w", err)
+	}
+	return s.deliverParsed(recipient, msg, parsed, folder, noQuotaLimit)
+}
+
+// DeliverMessageWithQuota stores a message only if the mailbox still fits
+// within quotaLimit as observed inside the delivery transaction. Because each
+// mailbox database uses a single pooled connection, concurrent deliveries
+// serialize here: a message that would overflow the mailbox is rejected with
+// ErrQuotaExceeded before any row is written, and the transaction rolls back.
+// A negative quotaLimit disables the check.
+func (s *Storage) DeliverMessageWithQuota(recipient string, msg *parser.Message, folder string, quotaLimit int64) error {
+	parsed, err := parser.ParseMIMEMessage(msg.RawMessage)
+	if err != nil {
+		return fmt.Errorf("failed to parse message: %w", err)
+	}
+	return s.deliverParsed(recipient, msg, parsed, folder, quotaLimit)
+}
+
+// DeliverParsedWithQuota is the fan-out entry point used when one message is
+// delivered to several mailboxes. The MIME structure is parsed once by the
+// caller and shared across all recipients instead of being re-parsed per
+// mailbox; every mailbox still gets its own independent transaction.
+func (s *Storage) DeliverParsedWithQuota(recipient string, msg *parser.Message,
+	parsed *parser.ParsedMessage, folder string, quotaLimit int64,
+) error {
+	return s.deliverParsed(recipient, msg, parsed, folder, quotaLimit)
+}
+
+// deliverParsed is the shared delivery implementation.
+//
+// The whole delivery runs inside a single transaction on the recipient's
+// mailbox database: message rows, headers, parts, the mailbox link and the
+// delivery record either all commit or all roll back. Combined with the
+// single-connection pool on each mailbox database, this makes the stored
+// message count exactly match the number of successful delivery responses,
+// even under concurrent inbound mail: there is no window in which a failure
+// can leave an orphaned message behind, and two deliveries can never grab the
+// same mailbox UID.
+func (s *Storage) deliverParsed(recipient string, msg *parser.Message, parsed *parser.ParsedMessage,
+	folder string, quotaLimit int64,
+) error {
 	if !isValidRecipient(recipient) {
 		return fmt.Errorf("invalid recipient: %q", recipient)
 	}
@@ -104,51 +162,79 @@ func (s *Storage) DeliverMessage(recipient string, msg *parser.Message, folder s
 		return fmt.Errorf("failed to get user database: %w", err)
 	}
 
-	// Get or create the target mailbox in the per-user database
-	mailboxID, err := db.GetMailboxByNamePerUser(targetDB, targetFolder)
+	tx, err := targetDB.Begin()
 	if err != nil {
-		// Mailbox doesn't exist, create it
-		// Determine special use flag for the mailbox
+		return fmt.Errorf("failed to begin delivery transaction: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+
+	// Authoritative quota gate inside the transaction. This is the backstop
+	// that closes the check-then-act race: any earlier CheckQuota result is
+	// re-validated while this connection holds the single write slot for the
+	// mailbox, so a rejection cannot leave partial rows behind.
+	if quotaLimit >= 0 {
+		var currentUsage int64
+		quotaQuery := `
+			SELECT COALESCE(SUM(m.size_bytes), 0)
+			FROM messages m
+			JOIN message_mailbox mm ON m.id = mm.message_id
+			JOIN mailboxes mb ON mm.mailbox_id = mb.id
+		`
+		if err := tx.QueryRow(quotaQuery).Scan(&currentUsage); err != nil {
+			return fmt.Errorf("failed to evaluate quota: %w", err)
+		}
+		if currentUsage+msg.Size > quotaLimit {
+			return fmt.Errorf("%w: current=%d, limit=%d, message=%d",
+				ErrQuotaExceeded, currentUsage, quotaLimit, msg.Size)
+		}
+	}
+
+	// Get or create the target mailbox inside the transaction.
+	mailboxID, err := db.GetMailboxByNamePerUserTx(tx, targetFolder)
+	if err != nil {
 		specialUse := ""
 		if targetFolder == "Spam" {
 			specialUse = "\\Junk"
 		}
-		mailboxID, err = db.CreateMailboxPerUser(targetDB, targetFolder, specialUse)
+		mailboxID, err = db.CreateMailboxPerUserTx(tx, targetFolder, specialUse)
 		if err != nil {
 			return fmt.Errorf("failed to create mailbox: %w", err)
 		}
 	}
 
-	// Parse the message into MIME structure
-	parsed, err := parser.ParseMIMEMessage(msg.RawMessage)
-	if err != nil {
-		return fmt.Errorf("failed to parse message: %w", err)
-	}
-
-	// Store the message in the target database (user or role mailbox) with S3 support and shared blob deduplication
-	// sharedDB is already obtained earlier for domain/user operations
-	messageID, err := parser.StoreMessagePerUserWithSharedDBAndS3(sharedDB, targetDB, parsed, s.s3Storage)
+	// Store the message rows. Blob deduplication happens on the shared
+	// database; all per-user rows are part of this transaction.
+	messageID, err := parser.StoreMessagePerUserTx(sharedDB, tx, parsed, s.s3Storage)
 	if err != nil {
 		return fmt.Errorf("failed to store message: %w", err)
 	}
 
-	// Add the message to the mailbox
 	internalDate := msg.Date
 	if internalDate.IsZero() {
 		internalDate = time.Now()
 	}
 
-	err = db.AddMessageToMailboxPerUser(targetDB, messageID, mailboxID, "", internalDate)
-	if err != nil {
+	if err := db.AddMessageToMailboxPerUserTx(tx, messageID, mailboxID, "", internalDate); err != nil {
 		return fmt.Errorf("failed to add message to mailbox: %w", err)
 	}
 
-	// Record delivery
-	err = db.RecordDeliveryPerUser(targetDB, messageID, recipient, msg.From, "delivered", "250 OK")
-	if err != nil {
-		// Log but don't fail - delivery tracking is not critical
-		fmt.Printf("Warning: failed to record delivery: %v\n", err)
+	// Record delivery inside the same transaction so the audit trail cannot
+	// diverge from the actual mailbox contents.
+	if err := db.RecordDeliveryPerUserTx(tx, messageID, recipient, msg.From, "delivered", "250 OK"); err != nil {
+		// Delivery tracking failure must not silently desynchronize the
+		// transaction: surface it so the caller reports a failure.
+		return fmt.Errorf("failed to record delivery: %w", err)
 	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("failed to commit delivery: %w", err)
+	}
+	committed = true
 
 	return nil
 }
@@ -200,19 +286,33 @@ func (s *Storage) GetUserQuota(email string) (int64, error) {
 	return totalSize, nil
 }
 
-// CheckQuota checks if a user has enough quota for a message
-func (s *Storage) CheckQuota(username string, messageSize int64, quotaLimit int64) error {
-	currentUsage, err := s.GetUserQuota(username)
+// CheckQuota checks if a mailbox has enough quota for a message. The argument
+// may be either a plain email address or a resolved mailbox identity (for
+// example a role mailbox "role_team@example.com.db"); GetUserDB normalizes
+// both. It returns ErrQuotaExceeded (wrapped, matchable with errors.Is) when
+// the mailbox is genuinely over quota, and a different error when the quota
+// itself could not be evaluated.
+func (s *Storage) CheckQuota(mailbox string, messageSize int64, quotaLimit int64) error {
+	currentUsage, err := s.GetUserQuota(mailbox)
 	if err != nil {
 		return fmt.Errorf("failed to get quota: %w", err)
 	}
 
 	if currentUsage+messageSize > quotaLimit {
-		return fmt.Errorf("quota exceeded: current=%d, limit=%d, message=%d",
-			currentUsage, quotaLimit, messageSize)
+		return fmt.Errorf("%w: current=%d, limit=%d, message=%d",
+			ErrQuotaExceeded, currentUsage, quotaLimit, messageSize)
 	}
 
 	return nil
+}
+
+// CheckMailboxQuota is the quota gate used by the LMTP delivery path. It is
+// deliberately separate from CheckQuota in name so callers cannot confuse the
+// mapped mailbox identity (the actual storage target) with the envelope
+// recipient: quota always applies to the mailbox that would receive the
+// message, including role/alias mailboxes reached through identity mapping.
+func (s *Storage) CheckMailboxQuota(mailboxIdentity string, messageSize int64, quotaLimit int64) error {
+	return s.CheckQuota(mailboxIdentity, messageSize, quotaLimit)
 }
 
 // GetMessageCount returns the total number of messages for a user (by email address)
