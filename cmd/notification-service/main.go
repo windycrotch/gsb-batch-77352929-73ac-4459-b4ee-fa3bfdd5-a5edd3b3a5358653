@@ -34,6 +34,7 @@ import (
 	"github.com/greenbone/opensight-notification-service/pkg/config"
 	"github.com/greenbone/opensight-notification-service/pkg/config/secretfiles"
 	"github.com/greenbone/opensight-notification-service/pkg/repository"
+	"github.com/greenbone/opensight-notification-service/pkg/repository/forwardingrepository"
 	"github.com/greenbone/opensight-notification-service/pkg/repository/notificationrepository"
 	"github.com/greenbone/opensight-notification-service/pkg/repository/originrepository"
 	"github.com/greenbone/opensight-notification-service/pkg/repository/rulerepository"
@@ -133,6 +134,11 @@ func run(config config.Config) error {
 		return fmt.Errorf("error creating Notification Channel Repository: %w", err)
 	}
 
+	forwardingRepo, err := forwardingrepository.NewForwardingRepository(pgClient)
+	if err != nil {
+		return fmt.Errorf("error creating Forwarding Repository: %w", err)
+	}
+
 	notificationTransport := http.Client{Timeout: 30 * time.Second}
 	mailService := notificationchannelservice.NewMailService()
 	mattermostService := notificationchannelservice.NewMattermostService(&notificationTransport)
@@ -152,11 +158,13 @@ func run(config config.Config) error {
 	}
 	notificationService := notificationservice.NewNotificationService(
 		notificationRepository,
+		forwardingRepo,
 		ruleService,
 		notificationChannelService,
 		mailService,
 		mattermostService,
 		teamsService,
+		config.ForwardQueueCapacity,
 	)
 	healthService := healthservice.NewHealthService(pgClient)
 
@@ -213,9 +221,22 @@ func run(config config.Config) error {
 
 	<-ctx.Done()
 	log.Info().Msg("Received signal. Shutting down")
-	err = srv.Shutdown(ctx)
-	if err != nil {
-		return fmt.Errorf("failed to shut down error: %w", err)
+
+	// stop accepting new HTTP requests and wait for in-flight ones to finish
+	if err := srv.Shutdown(ctx); err != nil {
+		return fmt.Errorf("failed to shut down http server: %w", err)
+	}
+
+	// let in-flight forwarding deliveries persist their final state; unfinished
+	// tasks remain durable in the database and resume on the next start
+	shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), config.ShutdownTimeout)
+	defer shutdownCancel()
+	if err := notificationService.Shutdown(shutdownCtx); err != nil {
+		log.Error().Err(err).Msg("graceful shutdown of forwarding workers timed out; unfinished tasks remain recoverable")
+	}
+
+	if err := scheduler.Shutdown(); err != nil {
+		log.Error().Err(err).Msg("failed to shut down scheduler")
 	}
 
 	return nil

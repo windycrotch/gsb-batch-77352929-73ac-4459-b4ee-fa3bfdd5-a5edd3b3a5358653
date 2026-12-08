@@ -18,6 +18,7 @@ import (
 	"github.com/greenbone/opensight-notification-service/pkg/config"
 	"github.com/greenbone/opensight-notification-service/pkg/models"
 	"github.com/greenbone/opensight-notification-service/pkg/pgtesting"
+	"github.com/greenbone/opensight-notification-service/pkg/repository/forwardingrepository"
 	"github.com/greenbone/opensight-notification-service/pkg/repository/notificationrepository"
 	"github.com/greenbone/opensight-notification-service/pkg/repository/originrepository"
 	"github.com/greenbone/opensight-notification-service/pkg/repository/rulerepository"
@@ -50,6 +51,8 @@ func setup(t *testing.T) (
 	})
 	notificationRepo, err := notificationrepository.NewNotificationRepository(db)
 	require.NoError(t, err)
+	forwardingRepo, err := forwardingrepository.NewForwardingRepository(db)
+	require.NoError(t, err)
 	channelRepo, err := notificationrepository.NewNotificationChannelRepository(db, encryptMgr)
 	require.NoError(t, err)
 	ruleRepo, err := rulerepository.NewRuleRepository(db)
@@ -68,11 +71,13 @@ func setup(t *testing.T) (
 
 	notificationSvc := notificationservice.NewNotificationService(
 		notificationRepo,
+		forwardingRepo,
 		ruleService,
 		channelService,
 		mockMailService,
 		nil,
 		nil,
+		1000,
 	)
 
 	registry := errmap.NewRegistry()
@@ -173,9 +178,11 @@ func TestForwardNotification(t *testing.T) {
 		Expect().
 		StatusCode(http.StatusCreated)
 
-	// Wait for both notifications to be forwarded or timeout
+	// Wait for both notifications to be forwarded or timeout. The generous
+	// timeout accounts for database round trips and worker scheduling under
+	// parallel test load; delivery itself is event-driven, not poll-bound.
 	var receivedRecipients []string
-	timeout := time.After(2 * time.Second)
+	timeout := time.After(15 * time.Second)
 	for range len(expectedRecipients) {
 		select {
 		case recipient := <-notificationReceived:

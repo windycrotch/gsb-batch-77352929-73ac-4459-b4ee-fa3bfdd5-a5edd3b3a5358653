@@ -6,6 +6,7 @@ package mocks
 
 import (
 	"context"
+	"time"
 
 	"github.com/greenbone/opensight-golang-libraries/pkg/query"
 	"github.com/greenbone/opensight-notification-service/pkg/models"
@@ -186,4 +187,30 @@ func (_c *NotificationRepository_ListNotifications_Call) Return(notifications []
 func (_c *NotificationRepository_ListNotifications_Call) RunAndReturn(run func(ctx context.Context, resultSelector query.ResultSelector) ([]models.Notification, uint64, error)) *NotificationRepository_ListNotifications_Call {
 	_c.Call.Return(run)
 	return _c
+}
+
+// CreateNotificationWithRuleTask provides a mock function for the type NotificationRepository
+func (_mock *NotificationRepository) CreateNotificationWithRuleTask(ctx context.Context, notificationIn models.Notification, nextExecution time.Time) (models.Notification, error) {
+	ret := _mock.Called(ctx, notificationIn, nextExecution)
+
+	if len(ret) == 0 {
+		panic("no return value specified for CreateNotificationWithRuleTask")
+	}
+
+	var r0 models.Notification
+	var r1 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Notification, time.Time) (models.Notification, error)); ok {
+		return returnFunc(ctx, notificationIn, nextExecution)
+	}
+	if returnFunc, ok := ret.Get(0).(func(context.Context, models.Notification, time.Time) models.Notification); ok {
+		r0 = returnFunc(ctx, notificationIn, nextExecution)
+	} else {
+		r0 = ret.Get(0).(models.Notification)
+	}
+	if returnFunc, ok := ret.Get(1).(func(context.Context, models.Notification, time.Time) error); ok {
+		r1 = returnFunc(ctx, notificationIn, nextExecution)
+	} else {
+		r1 = ret.Error(1)
+	}
+	return r0, r1
 }

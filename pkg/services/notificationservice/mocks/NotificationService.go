@@ -187,3 +187,41 @@ func (_c *NotificationService_ListNotifications_Call) RunAndReturn(run func(ctx 
 	_c.Call.Return(run)
 	return _c
 }
+
+// Shutdown provides a mock function for the type NotificationService
+func (_mock *NotificationService) Shutdown(ctx context.Context) error {
+	ret := _mock.Called(ctx)
+
+	if len(ret) == 0 {
+		panic("no return value specified for Shutdown")
+	}
+
+	var r0 error
+	if returnFunc, ok := ret.Get(0).(func(context.Context) error); ok {
+		r0 = returnFunc(ctx)
+	} else {
+		r0 = ret.Error(0)
+	}
+	return r0
+}
+
+// NotificationService_Shutdown_Call is a *mock.Call that shadows Run/Return methods with type explicit version for method 'Shutdown'
+type NotificationService_Shutdown_Call struct {
+	*mock.Call
+}
+
+// Shutdown is a helper method to define mock.On call
+//   - ctx context.Context
+func (_e *NotificationService_Expecter) Shutdown(ctx any) *NotificationService_Shutdown_Call {
+	return &NotificationService_Shutdown_Call{Call: _e.mock.On("Shutdown", ctx)}
+}
+
+func (_c *NotificationService_Shutdown_Call) Return(err error) *NotificationService_Shutdown_Call {
+	_c.Call.Return(err)
+	return _c
+}
+
+func (_c *NotificationService_Shutdown_Call) RunAndReturn(run func(context.Context) error) *NotificationService_Shutdown_Call {
+	_c.Call.Return(run)
+	return _c
+}

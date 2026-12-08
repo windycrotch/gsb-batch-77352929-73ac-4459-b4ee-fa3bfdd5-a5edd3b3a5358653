@@ -19,6 +19,12 @@ type Config struct {
 	RuleLimit             int                   `envconfig:"RULE_LIMIT" default:"100"`
 	ChannelLimit          ChannelLimits         `envconfig:"CHANNELLIMIT"`
 	DatabaseEncryptionKey DatabaseEncryptionKey `envconfig:"DATABASE_ENCRYPTION_KEY"`
+	// ForwardQueueCapacity limits the number of unfinished (pending or
+	// in-progress) notification forwarding tasks retained in the database.
+	ForwardQueueCapacity int `envconfig:"FORWARD_QUEUE_CAPACITY" default:"1000"`
+	// ShutdownTimeout bounds how long graceful shutdown waits for in-flight
+	// deliveries to persist their final state.
+	ShutdownTimeout time.Duration `envconfig:"SHUTDOWN_TIMEOUT" default:"30s"`
 }
 
 type ChannelLimits struct {

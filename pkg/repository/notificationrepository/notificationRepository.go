@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	pgquery "github.com/greenbone/opensight-golang-libraries/pkg/postgres/query"
 	"github.com/greenbone/opensight-golang-libraries/pkg/query"
@@ -24,6 +25,15 @@ type NotificationRepository interface {
 	CreateNotification(
 		ctx context.Context,
 		notificationIn models.Notification,
+	) (notification models.Notification, err error)
+	// CreateNotificationWithRuleTask stores the notification and its pending
+	// rule-evaluation task in one transaction. Either both rows are durable or
+	// neither is, so a request accepted by the API always has a definite result,
+	// even when the process is stopped immediately afterwards.
+	CreateNotificationWithRuleTask(
+		ctx context.Context,
+		notificationIn models.Notification,
+		nextExecution time.Time,
 	) (notification models.Notification, err error)
 }
 

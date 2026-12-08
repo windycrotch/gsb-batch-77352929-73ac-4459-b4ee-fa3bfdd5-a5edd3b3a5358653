@@ -20,6 +20,11 @@ const (
 	OriginAllName      = "--- ALL ---" // should stand out and be alphabetically first
 	// special origin which matches all origins in a notification
 	OriginAllClass = "/global/all"
+	// OriginClassSystem marks notifications created by the notification service
+	// itself (e.g. user-visible forwarding failure notifications). Rules never
+	// match this class, so such failure notifications cannot trigger forwarding
+	// and cannot cascade.
+	OriginClassSystem = "/global/system/notification-service"
 )
 
 // A rule determines which events cause which action.

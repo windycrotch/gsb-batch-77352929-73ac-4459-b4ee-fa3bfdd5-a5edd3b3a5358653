@@ -7,6 +7,7 @@ package config_test
 import (
 	"os"
 	"testing"
+	"time"
 
 	"github.com/greenbone/opensight-notification-service/pkg/config"
 	"github.com/kelseyhightower/envconfig"
@@ -34,4 +35,24 @@ func TestDatabase_MigrationStateSchema(t *testing.T) {
 			require.Equal(t, tt.value, cfg.Database.MigrationStateSchema)
 		})
 	}
+}
+
+func TestForwarding_DefaultsAndOverrides(t *testing.T) {
+	t.Run("defaults are applied", func(t *testing.T) {
+		require.NoError(t, os.Unsetenv("FORWARD_QUEUE_CAPACITY"))
+		require.NoError(t, os.Unsetenv("SHUTDOWN_TIMEOUT"))
+		var cfg config.Config
+		require.NoError(t, envconfig.Process("", &cfg))
+		require.Equal(t, 1000, cfg.ForwardQueueCapacity)
+		require.Equal(t, 30*time.Second, cfg.ShutdownTimeout)
+	})
+
+	t.Run("values can be overridden", func(t *testing.T) {
+		t.Setenv("FORWARD_QUEUE_CAPACITY", "250")
+		t.Setenv("SHUTDOWN_TIMEOUT", "45s")
+		var cfg config.Config
+		require.NoError(t, envconfig.Process("", &cfg))
+		require.Equal(t, 250, cfg.ForwardQueueCapacity)
+		require.Equal(t, 45*time.Second, cfg.ShutdownTimeout)
+	})
 }
