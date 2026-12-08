@@ -1,0 +1,61 @@
+{
+  "name": "@tygor/vite-plugin",
+  "version": "0.8.6",
+  "description": "Vite plugin for tygor - hot reload Go backend with error overlay",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "node scripts/build-client.js && tsc",
+    "build:client": "bun scripts/build-client.js",
+    "dev:client": "node scripts/build-client.js --watch",
+    "typecheck": "tsc --noEmit",
+    "test": "bun run build && bun test",
+    "dev": "tsc --watch",
+    "prepublishOnly": "npm run build"
+  },
+  "keywords": [
+    "vite",
+    "vite-plugin",
+    "tygor",
+    "hot-reload",
+    "go",
+    "golang",
+    "typescript"
+  ],
+  "author": "Ahimsa Labs",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://tygor.dev.git",
+    "directory": "vite-plugin"
+  },
+  "peerDependencies": {
+    "vite": "^5.0.0 || ^6.0.0 || ^7.0.0 || ^8.0.0"
+  },
+  "dependencies": {
+    "@tygor/client": "workspace:*",
+    "chokidar": "^3.6.0",
+    "picocolors": "^1.1.1",
+    "solid-js": "^1.9.15"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.2",
+    "esbuild": "^0.28.2",
+    "esbuild-plugin-solid": "^0.6.0",
+    "typescript": "^7.0.2",
+    "vite": "^8.3.0"
+  }
+}
