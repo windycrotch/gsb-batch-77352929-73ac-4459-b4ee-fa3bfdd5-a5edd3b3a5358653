@@ -1,0 +1,29 @@
+name: Publish Stable
+on:
+  workflow_dispatch:
+    inputs:
+      rc_tag:
+        description: RC tag that passed full verification
+        type: string
+        required: true
+      observation_override_reason:
+        description: Observation period override reason; normally left blank
+        type: string
+        default: ''
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: release-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    uses: ./.github/workflows/release-pipeline.yml
+    secrets:
+      DISCORD_WEBHOOK_PREVIEW: ${{ secrets.DISCORD_WEBHOOK_PREVIEW }}
+      DISCORD_WEBHOOK_RC: ${{ secrets.DISCORD_WEBHOOK_RC }}
+      DISCORD_WEBHOOK_RELEASE: ${{ secrets.DISCORD_WEBHOOK_RELEASE }}
+    with:
+      channel: stable
+      source: ${{ inputs.rc_tag }}
+      observation_override_reason: ${{ inputs.observation_override_reason }}

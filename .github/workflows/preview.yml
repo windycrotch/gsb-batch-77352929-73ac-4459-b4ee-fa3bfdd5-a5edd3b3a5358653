@@ -1,0 +1,29 @@
+name: Publish Preview
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: New channel tag to publish
+        type: string
+        required: true
+      source_sha:
+        description: Full commit SHA of preview HEAD
+        type: string
+        required: true
+permissions:
+  contents: write
+  actions: read
+concurrency:
+  group: release-publication
+  cancel-in-progress: false
+jobs:
+  publish:
+    uses: ./.github/workflows/release-pipeline.yml
+    secrets:
+      DISCORD_WEBHOOK_PREVIEW: ${{ secrets.DISCORD_WEBHOOK_PREVIEW }}
+      DISCORD_WEBHOOK_RC: ${{ secrets.DISCORD_WEBHOOK_RC }}
+      DISCORD_WEBHOOK_RELEASE: ${{ secrets.DISCORD_WEBHOOK_RELEASE }}
+    with:
+      channel: preview
+      source: ${{ inputs.source_sha }}
+      version: ${{ inputs.version }}

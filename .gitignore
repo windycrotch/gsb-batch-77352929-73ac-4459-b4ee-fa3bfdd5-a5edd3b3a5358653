@@ -1,0 +1,41 @@
+# Go 빌드 산출물
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+*.test
+*.out
+*.prof
+
+# 실행 파일과 빌드 출력물
+bin/
+dist/
+
+# 테스트 커버리지
+coverage/
+coverage*.out
+
+# Go 워크스페이스 파일
+go.work
+go.work.sum
+
+# 운영체제 생성 파일
+.DS_Store
+.idea/
+
+.gocache
+.claude/
+
+# 로컬 개발 작업 기록과 설계 초안
+/docs/work/
+
+examples/*
+!examples/security-config/
+examples/security-config/*
+!examples/security-config/main.go
+
+!examples/security-config/go.mod
+!examples/security-config/go.sum
+
+__pycache__/
