@@ -1,0 +1,1451 @@
+package sync
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/SyncYomi/SyncYomi/internal/backup"
+	"github.com/SyncYomi/SyncYomi/internal/backup/pb"
+	"github.com/SyncYomi/SyncYomi/internal/database"
+	"github.com/SyncYomi/SyncYomi/internal/domain"
+	"github.com/SyncYomi/SyncYomi/internal/logger"
+	"github.com/SyncYomi/SyncYomi/internal/merge"
+	"github.com/rs/zerolog"
+	"google.golang.org/protobuf/proto"
+)
+
+type fakeNotifier struct{}
+
+func (fakeNotifier) Find(context.Context, domain.NotificationQueryParams) ([]domain.Notification, int, error) {
+	return nil, 0, nil
+}
+func (fakeNotifier) FindByID(context.Context, int) (*domain.Notification, error) { return nil, nil }
+func (fakeNotifier) Store(context.Context, domain.Notification) (*domain.Notification, error) {
+	return nil, nil
+}
+func (fakeNotifier) Update(context.Context, domain.Notification) (*domain.Notification, error) {
+	return nil, nil
+}
+func (fakeNotifier) Delete(context.Context, int) error                         { return nil }
+func (fakeNotifier) Send(domain.NotificationEvent, domain.NotificationPayload) {}
+func (fakeNotifier) Test(context.Context, domain.Notification) error           { return nil }
+func (fakeNotifier) Close()                                                    {}
+
+func newTestService(t testing.TB) (*service, *database.DB) {
+	t.Helper()
+	dir := t.TempDir()
+	log := logger.Mock()
+	db, err := database.NewDB(&domain.Config{DatabaseType: "sqlite", ConfigPath: dir}, log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Open(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+
+	apiRepo := database.NewAPIRepo(log, db)
+	if err := apiRepo.Store(context.Background(), &domain.APIKey{Name: "t", Key: "key1", Scopes: []string{}}); err != nil {
+		t.Fatal(err)
+	}
+	svc := NewService(log, database.NewSyncRepo(log, db, 3), database.NewSyncStore(log, db, 3), fakeNotifier{}, apiRepo, backup.NoLimit).(*service)
+	svc.scheduleImport = func(apiKey string) {
+		if _, err := svc.ImportPending(context.Background(), apiKey); err != nil {
+			t.Errorf("inline import: %v", err)
+		}
+	}
+	svc.scheduleSnapshot = func(string) {}
+	t.Cleanup(svc.Close)
+	return svc, db
+}
+
+func mangaOf(source int64, url string, version int64, favorite bool, chapters ...*pb.BackupChapter) *pb.BackupManga {
+	m := &pb.BackupManga{Source: source, Url: url, Title: url, Version: version, Chapters: chapters}
+	backup.SetFavorite(m, favorite)
+	return m
+}
+
+func chapterOf(url string, version int64, read bool) *pb.BackupChapter {
+	return &pb.BackupChapter{Url: url, Name: url, Version: version, Read: read}
+}
+
+func sync2(t *testing.T, svc *service, device string, cursor int64, full bool, b *pb.Backup, deleted ...int64) *MergeResponse {
+	t.Helper()
+	dev := domain.DeviceInfo{ID: device, Name: device}
+	defer svc.ObserveSyncRequest("key1", dev)()
+	resp, err := svc.Merge(context.Background(), MergeRequest{
+		APIKey: "key1", Device: dev, Cursor: cursor, Full: full, Backup: b, DeletedCategories: deleted,
+	})
+	if err != nil {
+		t.Fatalf("%s merge: %v", device, err)
+	}
+	return resp
+}
+
+func urls(b *pb.Backup) map[string]*pb.BackupManga {
+	out := map[string]*pb.BackupManga{}
+	for _, m := range b.BackupManga {
+		out[m.Url] = m
+	}
+	return out
+}
+
+func TestMerge_TwoDeviceRace(t *testing.T) {
+	svc, _ := newTestService(t)
+
+	a := sync2(t, svc, "A", 0, true, &pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/old", 1, true)}})
+	b := sync2(t, svc, "B", 0, true, &pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/old", 1, true)}})
+	if len(b.Backup.BackupManga) != 1 {
+		t.Fatalf("B initial = %v", b.Backup.BackupManga)
+	}
+
+	a = sync2(t, svc, "A", a.Cursor, false, &pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/m", 1, true)}})
+	if a.Changed {
+		t.Errorf("A upload of its own manga reported changed=%v", a.Changed)
+	}
+
+	b = sync2(t, svc, "B", b.Cursor, false, &pb.Backup{})
+	if !b.Changed || urls(b.Backup)["/m"] == nil {
+		t.Fatalf("B did not receive M: changed=%v manga=%v", b.Changed, b.Backup.BackupManga)
+	}
+	b = sync2(t, svc, "B", b.Cursor, false, &pb.Backup{})
+	if b.Changed {
+		t.Errorf("B second delta changed=%v", b.Changed)
+	}
+
+	a = sync2(t, svc, "A", a.Cursor, false, &pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/old", 1, true), mangaOf(1, "/m", 1, true)}})
+	if a.Changed {
+		t.Errorf("A resync changed=%v", a.Changed)
+	}
+	snap, err := svc.Snapshot(context.Background(), "key1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	full, _ := backup.Decode(snap.Data, backup.NoLimit)
+	if len(full.BackupManga) != 2 {
+		t.Errorf("store has %d manga, want 2", len(full.BackupManga))
+	}
+}
+
+func TestMerge_SameCategoryNameDifferentUIDs(t *testing.T) {
+	svc, _ := newTestService(t)
+
+	catsA := []*pb.BackupCategory{{Name: "Reading", Order: 0, Uid: 10, Version: 1, LastModifiedAt: 100}}
+	mA := mangaOf(1, "/m", 1, true)
+	mA.Categories = []int64{0}
+	sync2(t, svc, "A", 0, true, &pb.Backup{BackupCategories: catsA, BackupManga: []*pb.BackupManga{mA}})
+
+	catsB := []*pb.BackupCategory{{Name: "Reading", Order: 0, Uid: 20, Version: 1, LastModifiedAt: 200}}
+	mB := mangaOf(1, "/m", 1, true)
+	mB.Categories = []int64{0}
+	b := sync2(t, svc, "B", 0, true, &pb.Backup{BackupCategories: catsB, BackupManga: []*pb.BackupManga{mB}})
+
+	m := urls(b.Backup)["/m"]
+	if m == nil {
+		t.Fatalf("B has no manga /m")
+	}
+	if len(m.Categories) != 1 {
+		t.Fatalf("B manga lost its categories: categories=%v, all cats=%v", m.Categories, b.Backup.BackupCategories)
+	}
+
+	a := sync2(t, svc, "A", 0, true, &pb.Backup{})
+	m = urls(a.Backup)["/m"]
+	if m == nil || len(m.Categories) != 1 {
+		t.Fatalf("A manga lost its categories on follow-up sync: categories=%v", m.Categories)
+	}
+}
+
+func TestMerge_ReadStateAndUnfavoriteFlow(t *testing.T) {
+	svc, _ := newTestService(t)
+
+	a := sync2(t, svc, "A", 0, true, &pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/m", 1, true, chapterOf("/c1", 1, false), chapterOf("/c2", 1, false))}})
+	b := sync2(t, svc, "B", 0, true, &pb.Backup{})
+	if urls(b.Backup)["/m"] == nil || len(urls(b.Backup)["/m"].Chapters) != 2 {
+		t.Fatalf("B full sync = %v", b.Backup.BackupManga)
+	}
+
+	b = sync2(t, svc, "B", b.Cursor, false, &pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/m", 1, true, chapterOf("/c1", 2, true))}})
+	if b.Changed {
+		t.Errorf("B own read reported changed")
+	}
+
+	a = sync2(t, svc, "A", a.Cursor, false, &pb.Backup{})
+	m := urls(a.Backup)["/m"]
+	if !a.Changed || m == nil || len(m.Chapters) != 2 {
+		t.Fatalf("A delta = changed=%v %v", a.Changed, a.Backup.BackupManga)
+	}
+	read := map[string]bool{}
+	for _, ch := range m.Chapters {
+		read[ch.Url] = ch.Read
+	}
+	if !read["/c1"] || read["/c2"] {
+		t.Errorf("chapter read state = %v", read)
+	}
+
+	a = sync2(t, svc, "A", a.Cursor, false, &pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/m", 2, false)}})
+	b = sync2(t, svc, "B", b.Cursor, false, &pb.Backup{})
+	m = urls(b.Backup)["/m"]
+	if !b.Changed || m == nil || backup.IsFavorite(m) {
+		t.Fatalf("B did not receive unfavorite: %v", b.Backup.BackupManga)
+	}
+
+	b = sync2(t, svc, "B", b.Cursor, false, &pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/m", 1, true)}})
+	m = urls(b.Backup)["/m"]
+	if !b.Changed || m == nil || m.Version != 2 {
+		t.Fatalf("stale resend: changed=%v %v", b.Changed, b.Backup.BackupManga)
+	}
+}
+
+func TestMerge_HistoryReachesOtherDeviceWithoutMangaBump(t *testing.T) {
+	svc, _ := newTestService(t)
+	seed := mangaOf(1, "/m", 5, true, chapterOf("/c1", 2, false))
+	seed.LastModifiedAt = 100
+	a := sync2(t, svc, "A", 0, true, &pb.Backup{BackupManga: []*pb.BackupManga{seed}})
+	b := sync2(t, svc, "B", 0, true, &pb.Backup{})
+
+	read := mangaOf(1, "/m", 5, true, chapterOf("/c1", 3, true))
+	read.LastModifiedAt = 100
+	read.History = []*pb.BackupHistory{{Url: "/c1", LastRead: 1_700_000_000_000, ReadDuration: 60}}
+	sync2(t, svc, "A", a.Cursor, false, &pb.Backup{BackupManga: []*pb.BackupManga{read}})
+	b = sync2(t, svc, "B", b.Cursor, false, &pb.Backup{})
+
+	m := urls(b.Backup)["/m"]
+	if !b.Changed || m == nil {
+		t.Fatalf("B delta = changed=%v %v", b.Changed, b.Backup.BackupManga)
+	}
+	if len(m.History) != 1 || m.History[0].LastRead != 1_700_000_000_000 {
+		t.Errorf("B history = %v, want the entry A recorded", m.History)
+	}
+}
+
+func TestMerge_HistoryOnlyChangeIsDelivered(t *testing.T) {
+	svc, _ := newTestService(t)
+	first := mangaOf(1, "/m", 5, true, chapterOf("/c1", 3, true))
+	first.History = []*pb.BackupHistory{{Url: "/c1", LastRead: 100}}
+	a := sync2(t, svc, "A", 0, true, &pb.Backup{BackupManga: []*pb.BackupManga{first}})
+	b := sync2(t, svc, "B", 0, true, &pb.Backup{})
+
+	reread := mangaOf(1, "/m", 5, true)
+	reread.History = []*pb.BackupHistory{{Url: "/c1", LastRead: 200}}
+	sync2(t, svc, "A", a.Cursor, false, &pb.Backup{BackupManga: []*pb.BackupManga{reread}})
+	b = sync2(t, svc, "B", b.Cursor, false, &pb.Backup{})
+
+	m := urls(b.Backup)["/m"]
+	if m == nil || len(m.Chapters) != 1 || len(m.History) != 1 || m.History[0].LastRead != 200 {
+		t.Fatalf("B delta = %v, want /m with its chapter and the newer history", b.Backup.BackupManga)
+	}
+}
+
+func TestMerge_CategoryDeleteAndRefs(t *testing.T) {
+	svc, _ := newTestService(t)
+
+	cats := []*pb.BackupCategory{{Name: "Reading", Order: 0, Uid: 10, Version: 1}, {Name: "Done", Order: 1, Uid: 20, Version: 1}}
+	m := mangaOf(1, "/m", 1, true)
+	m.Categories = []int64{1}
+	a := sync2(t, svc, "A", 0, true, &pb.Backup{BackupCategories: cats, BackupManga: []*pb.BackupManga{m}})
+
+	bcats := []*pb.BackupCategory{{Name: "Done", Order: 0, Uid: 20, Version: 1}, {Name: "Reading", Order: 1, Uid: 10, Version: 1}}
+	b := sync2(t, svc, "B", 0, true, &pb.Backup{BackupCategories: bcats})
+	got := urls(b.Backup)["/m"]
+	if got == nil || len(got.Categories) != 1 {
+		t.Fatalf("B manga = %v", b.Backup.BackupManga)
+	}
+	var doneOrder int64 = -1
+	for _, c := range b.Backup.BackupCategories {
+		if c.Name == "Done" {
+			doneOrder = c.Order
+		}
+	}
+	if got.Categories[0] != doneOrder {
+		t.Errorf("manga category order = %d, want Done's order %d", got.Categories[0], doneOrder)
+	}
+
+	b = sync2(t, svc, "B", b.Cursor, false, &pb.Backup{BackupCategories: []*pb.BackupCategory{bcats[1]}}, 20)
+	a = sync2(t, svc, "A", a.Cursor, false, &pb.Backup{BackupCategories: cats})
+	if !a.Changed || len(a.Backup.BackupCategories) != 1 || a.Backup.BackupCategories[0].Name != "Reading" {
+		t.Fatalf("A after delete: changed=%v cats=%v", a.Changed, a.Backup.BackupCategories)
+	}
+	if mm := urls(a.Backup)["/m"]; mm != nil && len(mm.Categories) != 0 {
+		t.Errorf("manga still references deleted category: %v", mm.Categories)
+	}
+}
+
+func TestMerge_CategoryTombstoneMarksStoreRow(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+
+	cats := []*pb.BackupCategory{{Name: "Done", Order: 0, Uid: 20, Version: 1}}
+	sync2(t, svc, "A", 0, true, &pb.Backup{BackupCategories: cats})
+	b := sync2(t, svc, "B", 0, true, &pb.Backup{BackupCategories: cats})
+
+	b = sync2(t, svc, "B", b.Cursor, false, &pb.Backup{}, 20)
+
+	var row *merge.Item
+	if err := svc.store.ReadTx(ctx, "key1", func(tx domain.SyncStoreReader) error {
+		found, err := tx.GetItems(ctx, merge.KindCategory, []string{"uid:20"})
+		if err != nil {
+			return err
+		}
+		row = found["uid:20"]
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if row == nil || !row.Deleted || row.Seq != b.Cursor || row.OriginDevice != "B" {
+		t.Fatalf("tombstoned category row = %+v (cursor %d)", row, b.Cursor)
+	}
+	now := time.Now().Unix()
+	if row.ModifiedAt <= 0 || row.ModifiedAt > now || row.ModifiedAt < now-60 {
+		t.Errorf("modified_at = %d, want unix seconds near %d", row.ModifiedAt, now)
+	}
+
+	c := sync2(t, svc, "C", 0, true, &pb.Backup{})
+	if len(c.Backup.BackupCategories) != 0 {
+		t.Errorf("render kept the deleted category: %v", c.Backup.BackupCategories)
+	}
+}
+
+func mustMarshal(t *testing.T, m proto.Message) []byte {
+	t.Helper()
+	data, err := proto.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestDeleteItemsAppliesAllKinds(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	dev := domain.DeviceInfo{ID: "B", Name: "B"}
+
+	seed := []*merge.Item{
+		{Kind: merge.KindManga, Key: "1|/m", Payload: mustMarshal(t, &pb.BackupManga{Source: 1, Url: "/m", Title: "/m"})},
+		{Kind: merge.KindChapter, Key: "1|/m\x1f/c", ParentKey: "1|/m", Payload: mustMarshal(t, &pb.BackupChapter{Url: "/c", Name: "/c"})},
+		{Kind: merge.KindHistory, Key: "1|/m\x1f/h", ParentKey: "1|/m", Payload: mustMarshal(t, &pb.BackupHistory{Url: "/h", LastRead: 1})},
+		{Kind: merge.KindCategory, Key: "uid:1", Name: "R", Payload: mustMarshal(t, &pb.BackupCategory{Name: "R", Uid: 1})},
+		{Kind: merge.KindSource, Key: "1", Payload: mustMarshal(t, &pb.BackupSource{SourceId: 1})},
+		{Kind: merge.KindAppPref, Key: "theme", Payload: mustMarshal(t, &pb.BackupPreference{Key: "theme"})},
+		{Kind: merge.KindSourcePref, Key: "theme", ParentKey: "1", Payload: mustMarshal(t, &pb.BackupPreference{Key: "theme"})},
+		{Kind: merge.KindExtStore, Key: "ext", Payload: mustMarshal(t, &pb.BackupExtensionStore{})},
+		{Kind: merge.KindSavedSearch, Key: "q", Payload: mustMarshal(t, &pb.BackupSavedSearch{Name: "q"})},
+		{Kind: merge.KindExtra, Key: merge.ExtraItemKey, Payload: []byte{0xc2, 0xb2, 0x04, 0x01, 0x41}},
+	}
+	if err := svc.store.Tx(ctx, "key1", func(tx domain.SyncStoreTx) error {
+		_, _, err := tx.Apply(ctx, &merge.Result{Writes: seed, ReturnKeys: map[merge.Kind][]string{}}, "A")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	tombstones := make([]merge.Tombstone, 0, len(seed)+1)
+	for _, it := range seed {
+		tombstones = append(tombstones, merge.Tombstone{Kind: it.Kind, Key: it.Key})
+	}
+	tombstones = append(tombstones, merge.Tombstone{Kind: merge.KindManga, Key: "missing"})
+
+	applied, err := svc.DeleteItems(ctx, "key1", dev, tombstones)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied != len(seed) {
+		t.Fatalf("applied = %d, want %d (unknown key must not count)", applied, len(seed))
+	}
+
+	deleted := map[merge.Kind]int{}
+	if err := svc.store.Tx(ctx, "key1", func(tx domain.SyncStoreTx) error {
+		all, err := tx.AllItems(ctx)
+		if err != nil {
+			return err
+		}
+		for _, it := range all {
+			if !it.Deleted || it.OriginDevice != "B" {
+				t.Errorf("%s %s not tombstoned: %+v", it.Kind, it.Key, it)
+			}
+			deleted[it.Kind]++
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range seed {
+		if deleted[it.Kind] == 0 {
+			t.Errorf("%s row missing after delete", it.Kind)
+		}
+	}
+
+	snap, err := svc.Snapshot(ctx, "key1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rendered, err := backup.Decode(snap.Data, backup.NoLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rendered.BackupManga) != 0 || len(rendered.BackupCategories) != 0 || len(rendered.BackupSources) != 0 ||
+		len(rendered.BackupPreferences) != 0 || len(rendered.BackupSourcePreferences) != 0 ||
+		len(rendered.BackupExtensionStores) != 0 || len(rendered.BackupSavedSearches) != 0 ||
+		len(rendered.ProtoReflect().GetUnknown()) != 0 {
+		t.Errorf("deleted rows rendered: %+v", rendered)
+	}
+}
+
+func TestMerge_ChapterDeletePropagates(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+
+	m := mangaOf(1, "/m", 1, true,
+		chapterOf("/c1", 1, false),
+		&pb.BackupChapter{Url: "/c2", Name: "/c2", Version: 1, LastModifiedAt: 500},
+	)
+	a := sync2(t, svc, "A", 0, true, &pb.Backup{BackupManga: []*pb.BackupManga{m}})
+
+	b := sync2(t, svc, "B", 0, true, &pb.Backup{})
+	if len(b.Backup.BackupManga) != 1 || len(b.Backup.BackupManga[0].Chapters) != 2 {
+		t.Fatalf("B chapters = %v", b.Backup.BackupManga)
+	}
+
+	if _, err := svc.DeleteItems(ctx, "key1", domain.DeviceInfo{ID: "B", Name: "B"},
+		[]merge.Tombstone{{Kind: merge.KindChapter, Key: backup.ChapterKey("1|/m", "/c2")}}); err != nil {
+		t.Fatal(err)
+	}
+
+	a = sync2(t, svc, "A", a.Cursor, false, &pb.Backup{})
+	mm := urls(a.Backup)["/m"]
+	if mm == nil {
+		t.Fatal("manga missing from delta")
+	}
+	if len(mm.Chapters) != 1 || mm.Chapters[0].Url != "/c1" {
+		t.Fatalf("A chapters = %v, want only /c1", mm.Chapters)
+	}
+
+	snap, err := svc.Snapshot(ctx, "key1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb, err := backup.Decode(snap.Data, backup.NoLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sm := urls(sb)["/m"]; sm == nil || len(sm.Chapters) != 1 || sm.Chapters[0].Url != "/c1" {
+		t.Fatalf("snapshot chapters = %v", sm)
+	}
+
+	b = sync2(t, svc, "B", b.Cursor, false, &pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(
+		1, "/m", 1, true, &pb.BackupChapter{
+			Url: "/c2", Name: "/c2", Version: 1,
+			LastModifiedAt: 1_000_000_000, DateFetch: 1_700_000_000_000,
+		},
+	)}})
+	a = sync2(t, svc, "A", a.Cursor, false, &pb.Backup{})
+	snap, err = svc.Snapshot(ctx, "key1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sb, err = backup.Decode(snap.Data, backup.NoLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if sm := urls(sb)["/m"]; sm == nil || len(sm.Chapters) != 1 || sm.Chapters[0].Url != "/c1" {
+		t.Fatalf("the stale copy must not resurrect /c2: %v", sm)
+	}
+
+	b = sync2(t, svc, "B", b.Cursor, false, &pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(
+		1, "/m", 1, true, &pb.BackupChapter{Url: "/c2", Name: "/c2", Version: 1, LastModifiedAt: time.Now().Unix() + 1},
+	)}})
+	a = sync2(t, svc, "A", a.Cursor, false, &pb.Backup{})
+	mm = urls(a.Backup)["/m"]
+	if mm == nil || len(mm.Chapters) != 2 {
+		t.Fatalf("A chapters after the re-add = %v, want /c1 and /c2", mm)
+	}
+}
+
+func historyURLs(m *pb.BackupManga) []string {
+	out := make([]string, 0, len(m.History))
+	for _, h := range m.History {
+		out = append(out, h.Url)
+	}
+	return out
+}
+
+func mustPayload(t *testing.T, m proto.Message) []byte {
+	t.Helper()
+	raw, err := proto.MarshalOptions{Deterministic: true}.Marshal(m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func applyTombstones(t testing.TB, svc *service, device string, tbs ...merge.Tombstone) {
+	t.Helper()
+	ctx := context.Background()
+	if err := svc.store.Tx(ctx, "key1", func(tx domain.SyncStoreTx) error {
+		_, _, err := tx.Apply(ctx, &merge.Result{Tombstones: tbs}, device)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDeleteItems_ActionTimeDecidesOverReceiptTime(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+
+	const (
+		mangaKey        = "1|/m"
+		writtenAt int64 = 2000
+	)
+	if err := svc.store.Tx(ctx, "key1", func(tx domain.SyncStoreTx) error {
+		_, _, err := tx.Apply(ctx, &merge.Result{
+			Writes:     []*merge.Item{{Kind: merge.KindManga, Key: mangaKey, Version: 1, ModifiedAt: writtenAt, Payload: mustPayload(t, mangaOf(1, "/m", 1, true))}},
+			ReturnKeys: map[merge.Kind][]string{},
+		}, "A")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	peer := sync2(t, svc, "B", 0, true, &pb.Backup{})
+	if m := urls(peer.Backup)["/m"]; m == nil {
+		t.Fatalf("B did not receive the manga: %v", peer.Backup.BackupManga)
+	}
+
+	applied, err := svc.DeleteItems(ctx, "key1", domain.DeviceInfo{ID: "C", Name: "C"},
+		[]merge.Tombstone{{Kind: merge.KindManga, Key: mangaKey, At: writtenAt - 1000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied != 0 {
+		t.Errorf("applied = %d, want 0: the stored row is newer than the deletion", applied)
+	}
+	stale := sync2(t, svc, "B", peer.Cursor, false, &pb.Backup{})
+	if len(stale.Backup.Deletions) != 0 {
+		t.Errorf("delta deletions = %v, want none for a superseded deletion", stale.Backup.Deletions)
+	}
+	if stale.Changed {
+		t.Error("delta reports a change for a superseded deletion")
+	}
+	if m := urls(stale.Backup)["/m"]; m != nil && m.Version != 1 {
+		t.Errorf("superseded deletion altered the manga: %v", m)
+	}
+
+	applied, err = svc.DeleteItems(ctx, "key1", domain.DeviceInfo{ID: "C", Name: "C"},
+		[]merge.Tombstone{{Kind: merge.KindManga, Key: mangaKey, At: writtenAt + 1000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied != 1 {
+		t.Errorf("applied = %d, want 1", applied)
+	}
+	resp := sync2(t, svc, "B", peer.Cursor, false, &pb.Backup{})
+	if resp.FullRequested {
+		t.Error("the tombstone asked for a full sync; it travels in deletions")
+	}
+	if len(resp.Backup.Deletions) != 1 || resp.Backup.Deletions[0].Kind != string(merge.KindManga) || resp.Backup.Deletions[0].Key != mangaKey {
+		t.Errorf("delta deletions = %v, want the manga tombstone", resp.Backup.Deletions)
+	}
+	if got := resp.Backup.Deletions[0].At; got != writtenAt+1000 {
+		t.Errorf("delta deletion time = %d, want the action time %d, not the receipt time", got, writtenAt+1000)
+	}
+	if len(resp.Backup.BackupManga) != 0 {
+		t.Errorf("delta still renders the deleted manga: %v", resp.Backup.BackupManga)
+	}
+}
+
+func TestDeleteItems_MillisecondActionTimeIsNormalized(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+
+	const (
+		mangaKey        = "1|/m"
+		writtenAt int64 = 1_700_000_500
+	)
+	if err := svc.store.Tx(ctx, "key1", func(tx domain.SyncStoreTx) error {
+		_, _, err := tx.Apply(ctx, &merge.Result{
+			Writes:     []*merge.Item{{Kind: merge.KindManga, Key: mangaKey, Version: 1, ModifiedAt: writtenAt, Payload: mustPayload(t, mangaOf(1, "/m", 1, true))}},
+			ReturnKeys: map[merge.Kind][]string{},
+		}, "A")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	applied, err := svc.DeleteItems(ctx, "key1", domain.DeviceInfo{ID: "C", Name: "C"},
+		[]merge.Tombstone{{Kind: merge.KindManga, Key: mangaKey, At: 1_700_000_000_000}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if applied != 0 {
+		t.Errorf("applied = %d, want 0: a millisecond deletion time must be read as seconds", applied)
+	}
+	if err := svc.store.ReadTx(ctx, "key1", func(tx domain.SyncStoreReader) error {
+		got, err := tx.GetItems(ctx, merge.KindManga, []string{mangaKey})
+		if err != nil {
+			return err
+		}
+		if it := got[mangaKey]; it == nil || it.Deleted || it.ModifiedAt != writtenAt {
+			t.Errorf("manga = %+v, want it live at %d", it, writtenAt)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMerge_FullResponseCarriesNoDeletions(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+
+	const (
+		mangaKey = "1|/m"
+		at       = int64(1_700_000_000)
+	)
+	if err := svc.store.Tx(ctx, "key1", func(tx domain.SyncStoreTx) error {
+		_, _, err := tx.Apply(ctx, &merge.Result{
+			Writes:     []*merge.Item{{Kind: merge.KindManga, Key: mangaKey, Version: 1, ModifiedAt: at - 500, Payload: mustPayload(t, mangaOf(1, "/m", 1, true))}},
+			ReturnKeys: map[merge.Kind][]string{},
+		}, "A")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	peer := sync2(t, svc, "B", 0, true, &pb.Backup{})
+	if err := svc.store.Tx(ctx, "key1", func(tx domain.SyncStoreTx) error {
+		_, _, err := tx.Apply(ctx, &merge.Result{
+			Tombstones: []merge.Tombstone{{Kind: merge.KindManga, Key: mangaKey, At: at}},
+			ReturnKeys: map[merge.Kind][]string{},
+		}, "C")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	delta := sync2(t, svc, "B", peer.Cursor, false, &pb.Backup{})
+	if len(delta.Backup.Deletions) != 1 || delta.Backup.Deletions[0].Key != mangaKey {
+		t.Fatalf("delta deletions = %v, want the one tombstone", delta.Backup.Deletions)
+	}
+
+	full := sync2(t, svc, "D", 0, true, &pb.Backup{})
+	if len(full.Backup.Deletions) != 0 {
+		t.Errorf("full response deletions = %v, want none: nothing in the upload lost to a tombstone", full.Backup.Deletions)
+	}
+
+	snap, err := svc.Snapshot(ctx, "key1", full.Cursor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := backup.Decode(snap.Data, backup.NoLimit)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Deletions) != 0 {
+		t.Errorf("snapshot deletions = %v, want none", b.Deletions)
+	}
+}
+
+func TestMerge_HistoryDeletePropagatesToDelta(t *testing.T) {
+	svc, _ := newTestService(t)
+
+	seed := mangaOf(1, "/m", 1, true, chapterOf("/c1", 1, true), chapterOf("/c2", 1, false))
+	seed.History = []*pb.BackupHistory{{Url: "/c1", LastRead: 100}, {Url: "/c2", LastRead: 200}}
+	a := sync2(t, svc, "A", 0, true, &pb.Backup{BackupManga: []*pb.BackupManga{seed}})
+	b := sync2(t, svc, "B", 0, true, &pb.Backup{})
+	if m := urls(b.Backup)["/m"]; m == nil || len(m.History) != 2 {
+		t.Fatalf("B history = %v", b.Backup.BackupManga)
+	}
+
+	applyTombstones(t, svc, "B", merge.Tombstone{Kind: merge.KindHistory, Key: backup.HistoryKey("1|/m", "/c1")})
+
+	a = sync2(t, svc, "A", a.Cursor, false, &pb.Backup{})
+	m := urls(a.Backup)["/m"]
+	if m == nil {
+		t.Fatalf("manga missing from the delta after a history tombstone: %v", a.Backup.BackupManga)
+	}
+	if a.FullRequested {
+		t.Error("history tombstone asked for a full sync; it is delta-observable")
+	}
+	if got := historyURLs(m); len(got) != 1 || got[0] != "/c2" {
+		t.Errorf("delta history = %v, want only the surviving /c2", got)
+	}
+	if len(m.Chapters) != 2 {
+		t.Errorf("delta chapters = %v, want the unchanged chapter list", m.Chapters)
+	}
+	if len(a.Backup.Deletions) != 1 {
+		t.Fatalf("delta deletions = %v, want the one history tombstone", a.Backup.Deletions)
+	}
+	if d := a.Backup.Deletions[0]; d.Kind != string(merge.KindHistory) || d.Key != backup.HistoryKey("1|/m", "/c1") || d.Seq == 0 {
+		t.Errorf("delta deletion = {%s %s %d}, want {history %s <seq>}",
+			d.Kind, d.Key, d.Seq, backup.HistoryKey("1|/m", "/c1"))
+	}
+}
+
+func TestMerge_DeltaCarriesTombstones(t *testing.T) {
+	seed := []*merge.Item{
+		{Kind: merge.KindManga, Key: "1|/m", Payload: mustPayload(t, &pb.BackupManga{Source: 1, Url: "/m", Title: "/m"})},
+		{Kind: merge.KindChapter, Key: "1|/m\x1f/c", ParentKey: "1|/m", Payload: mustPayload(t, &pb.BackupChapter{Url: "/c"})},
+		{Kind: merge.KindHistory, Key: "1|/m\x1f/h", ParentKey: "1|/m", Payload: mustPayload(t, &pb.BackupHistory{Url: "/h", LastRead: 1})},
+		{Kind: merge.KindCategory, Key: "uid:1", Name: "R", Payload: mustPayload(t, &pb.BackupCategory{Name: "R", Uid: 1})},
+		{Kind: merge.KindSource, Key: "1", Payload: mustPayload(t, &pb.BackupSource{SourceId: 1})},
+		{Kind: merge.KindAppPref, Key: "theme", Payload: mustPayload(t, &pb.BackupPreference{Key: "theme"})},
+		{Kind: merge.KindSourcePref, Key: "1\x1ftheme", ParentKey: "1", Payload: mustPayload(t, &pb.BackupPreference{Key: "theme"})},
+		{Kind: merge.KindExtStore, Key: "ext", Payload: mustPayload(t, &pb.BackupExtensionStore{})},
+		{Kind: merge.KindSavedSearch, Key: "q|1", Payload: mustPayload(t, &pb.BackupSavedSearch{Name: "q", Source: 1})},
+		{Kind: merge.KindExtra, Key: merge.ExtraItemKey, Payload: []byte{0xc2, 0xb2, 0x04, 0x01, 0x41}},
+	}
+
+	cases := []struct {
+		name string
+		tb   merge.Tombstone
+	}{
+		{"manga", merge.Tombstone{Kind: merge.KindManga, Key: "1|/m"}},
+		{"source", merge.Tombstone{Kind: merge.KindSource, Key: "1"}},
+		{"app_pref", merge.Tombstone{Kind: merge.KindAppPref, Key: "theme"}},
+		{"source_pref", merge.Tombstone{Kind: merge.KindSourcePref, Key: "1\x1ftheme"}},
+		{"ext_store", merge.Tombstone{Kind: merge.KindExtStore, Key: "ext"}},
+		{"saved_search", merge.Tombstone{Kind: merge.KindSavedSearch, Key: "q|1"}},
+		{"extra", merge.Tombstone{Kind: merge.KindExtra, Key: merge.ExtraItemKey}},
+		{"chapter", merge.Tombstone{Kind: merge.KindChapter, Key: "1|/m\x1f/c"}},
+		{"category", merge.Tombstone{Kind: merge.KindCategory, Key: "uid:1"}},
+		{"history", merge.Tombstone{Kind: merge.KindHistory, Key: "1|/m\x1f/h"}},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc, _ := newTestService(t)
+			ctx := context.Background()
+			if err := svc.store.Tx(ctx, "key1", func(tx domain.SyncStoreTx) error {
+				_, _, err := tx.Apply(ctx, &merge.Result{Writes: seed, ReturnKeys: map[merge.Kind][]string{}}, "A")
+				return err
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			peer := sync2(t, svc, "B", 0, true, &pb.Backup{})
+			applyTombstones(t, svc, "C", tc.tb)
+
+			resp := sync2(t, svc, "B", peer.Cursor, false, &pb.Backup{})
+			if resp.FullRequested {
+				t.Errorf("%s tombstone: fullRequested = true, want false: the tombstone is in deletions", tc.name)
+			}
+			want := []*pb.BackupDeletedItem{{Kind: string(tc.tb.Kind), Key: tc.tb.Key, Seq: 2}}
+			if !slices.EqualFunc(resp.Backup.Deletions, want, func(a, b *pb.BackupDeletedItem) bool {
+				return a.Kind == b.Kind && a.Key == b.Key && a.Seq == b.Seq
+			}) {
+				t.Errorf("%s tombstone: deletions = %v, want %v", tc.name, resp.Backup.Deletions, want)
+			}
+			if len(resp.Backup.Deletions) != 1 {
+				t.Errorf("%s tombstone: %d deletions, want exactly 1", tc.name, len(resp.Backup.Deletions))
+			}
+		})
+	}
+}
+
+func TestMerge_LegacyImportAndV1(t *testing.T) {
+	svc, db := newTestService(t)
+	ctx := context.Background()
+
+	legacy := &pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/legacy", 3, true, chapterOf("/c", 1, true))}, BackupCategories: []*pb.BackupCategory{{Name: "Old", Uid: 5}}}
+	raw, _ := backup.Encode(legacy)
+	repo := database.NewSyncRepo(logger.Mock(), db, 3)
+	legacyETag, err := repo.SetSyncData(ctx, "key1", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := svc.GetContent(ctx, "key1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(snap.Data, raw) {
+		t.Fatal("v1 get did not echo the legacy blob verbatim")
+	}
+	if snap.ETag != *legacyETag {
+		t.Errorf("etag after promotion = %q, want the original %q", snap.ETag, *legacyETag)
+	}
+
+	resp := sync2(t, svc, "N", 0, false, &pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(2, "/new", 1, true)}})
+	if urls(resp.Backup)["/legacy"] == nil {
+		t.Errorf("imported manga missing from v2 response: %v", resp.Backup.BackupManga)
+	}
+
+	snap, err = svc.GetContent(ctx, "key1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(snap.ETag, "seq=") {
+		t.Errorf("render fallback etag = %q", snap.ETag)
+	}
+	got, _ := backup.Decode(snap.Data, backup.NoLimit)
+	if len(got.BackupManga) != 2 {
+		t.Fatalf("render fallback manga = %v", got.BackupManga)
+	}
+
+	v1blob, _ := backup.Encode(&pb.Backup{BackupManga: []*pb.BackupManga{
+		mangaOf(1, "/legacy", 3, true, chapterOf("/c", 1, true)), mangaOf(2, "/new", 1, true), mangaOf(3, "/v1only", 1, true),
+	}})
+	if _, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{Name: "Old phone"}, "uuid=stale", v1blob); err != ErrPreconditionFailed {
+		t.Errorf("stale If-Match err = %v", err)
+	}
+	etag, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{Name: "Old phone"}, snap.ETag, v1blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(etag, "uuid=") {
+		t.Errorf("v1 put etag = %q", etag)
+	}
+	snap, _ = svc.GetContent(ctx, "key1")
+	if snap.ETag != etag {
+		t.Errorf("etag after put %q != get %q", etag, snap.ETag)
+	}
+	if !bytes.Equal(snap.Data, v1blob) {
+		t.Error("v1 get did not echo the uploaded blob verbatim")
+	}
+
+	resp = sync2(t, svc, "N", resp.Cursor, false, &pb.Backup{})
+	if urls(resp.Backup)["/v1only"] == nil {
+		t.Errorf("v1 upload missing from v2 delta: %v", resp.Backup.BackupManga)
+	}
+
+	gtag, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "", []byte("garbage"))
+	if err != nil {
+		t.Fatalf("garbage rejected: %v", err)
+	}
+	snap, _ = svc.GetContent(ctx, "key1")
+	if string(snap.Data) != "garbage" || snap.ETag != gtag {
+		t.Errorf("garbage echo = %q etag %q want %q", snap.Data, snap.ETag, gtag)
+	}
+	v2snap, err := svc.Snapshot(ctx, "key1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if v2got, _ := backup.Decode(v2snap.Data, backup.NoLimit); len(v2got.BackupManga) != 3 {
+		t.Errorf("garbage leaked into the item store: %v", v2got.BackupManga)
+	}
+
+	history, _ := svc.ListHistory(ctx, "key1")
+	if len(history) < 2 {
+		t.Fatalf("history = %v", history)
+	}
+	var restoreID int
+	for _, h := range history {
+		if h.ETag == etag {
+			restoreID = h.ID
+		}
+	}
+	if restoreID == 0 {
+		t.Fatalf("v1 upload not in history: %v", history)
+	}
+	if _, err := svc.RestoreHistory(ctx, "key1", restoreID); err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = svc.GetContent(ctx, "key1")
+	if !bytes.Equal(snap.Data, v1blob) {
+		t.Error("restore did not serve the restored payload verbatim")
+	}
+	resp = sync2(t, svc, "N", resp.Cursor, false, &pb.Backup{})
+	if !resp.Changed || len(resp.Backup.BackupManga) == 0 {
+		t.Errorf("after restore delta = changed=%v %d manga", resp.Changed, len(resp.Backup.BackupManga))
+	}
+}
+
+func TestV1_UndecodableLegacyPreserved(t *testing.T) {
+	svc, db := newTestService(t)
+	ctx := context.Background()
+
+	garbage := []byte{0xde, 0xad, 0xbe, 0xef, 0x01}
+	repo := database.NewSyncRepo(logger.Mock(), db, 3)
+	gtag, err := repo.SetSyncData(ctx, "key1", garbage)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := svc.GetContent(ctx, "key1")
+	if err != nil {
+		t.Fatalf("v1 get on undecodable legacy blob: %v", err)
+	}
+	if !bytes.Equal(snap.Data, garbage) || snap.ETag != *gtag {
+		t.Fatal("undecodable legacy blob not served verbatim")
+	}
+
+	if _, err := svc.Snapshot(ctx, "key1", 0); err != ErrNoData {
+		t.Errorf("v2 snapshot on empty store err = %v, want ErrNoData", err)
+	}
+	snap, err = svc.GetContent(ctx, "key1")
+	if err != nil || !bytes.Equal(snap.Data, garbage) {
+		t.Fatalf("legacy blob lost after v2 snapshot: %v", err)
+	}
+
+	blob, _ := backup.Encode(&pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/m", 1, true)}})
+	etag, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "", blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = svc.GetContent(ctx, "key1")
+	if !bytes.Equal(snap.Data, blob) || snap.ETag != etag {
+		t.Error("valid upload after undecodable legacy not echoed")
+	}
+}
+
+func oversizedGzipUpload(t *testing.T) (blob []byte, inflated int64) {
+	t.Helper()
+	b := &pb.Backup{BackupManga: []*pb.BackupManga{{Source: 1, Url: "/big", Title: strings.Repeat("t", 4096)}}}
+	raw, err := backup.Encode(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob, err = backup.EncodeGzip(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return blob, int64(len(raw))
+}
+
+func TestV1_OversizedUploadServedVerbatimNotImported(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	blob, inflated := oversizedGzipUpload(t)
+	svc.maxInflatedBytes = inflated - 1
+
+	etag, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "", blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := svc.GetContent(ctx, "key1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(snap.Data, blob) || snap.ETag != etag {
+		t.Error("oversized upload not served verbatim under its etag")
+	}
+	if _, err := svc.Snapshot(ctx, "key1", 0); err != ErrNoData {
+		t.Errorf("oversized upload was imported: snapshot err = %v, want ErrNoData", err)
+	}
+	if pending, current, _ := rawState(t, svc); pending || !current {
+		t.Errorf("oversized upload pending = %v current = %v, want it marked current so it is not decoded again", pending, current)
+	}
+}
+
+func TestV1_OversizedUploadLogNamesTheLimit(t *testing.T) {
+	svc, _ := newTestService(t)
+	var logs bytes.Buffer
+	svc.log = zerolog.New(&logs)
+	blob, inflated := oversizedGzipUpload(t)
+	svc.maxInflatedBytes = inflated - 1
+
+	if _, err := svc.PutContent(context.Background(), "key1", domain.DeviceInfo{}, "", blob); err != nil {
+		t.Fatal(err)
+	}
+
+	got := logs.String()
+	if !strings.Contains(got, `"level":"error"`) || !strings.Contains(got, "syncMaxBodySizeMB") {
+		t.Errorf("log = %s, want an error naming syncMaxBodySizeMB", got)
+	}
+	if strings.Contains(got, "/big") || strings.Contains(got, "key1") {
+		t.Errorf("log leaks payload or key data: %s", got)
+	}
+}
+
+func TestRestoreHistory_OversizedPayload(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	blob, inflated := oversizedGzipUpload(t)
+	etag, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "", blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	history, err := svc.ListHistory(ctx, "key1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := slices.IndexFunc(history, func(h domain.SyncHistoryEntry) bool { return h.ETag == etag })
+	if entry < 0 {
+		t.Fatalf("upload not in history: %v", history)
+	}
+	svc.maxInflatedBytes = inflated - 1
+
+	_, err = svc.RestoreHistory(ctx, "key1", history[entry].ID)
+
+	if !errors.Is(err, ErrBadPayload) || !errors.Is(err, backup.ErrTooLarge) {
+		t.Errorf("err = %v, want ErrBadPayload wrapping backup.ErrTooLarge", err)
+	}
+}
+
+func TestV1_V2Interplay(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+
+	sync2(t, svc, "A", 0, true, &pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/a", 1, true)}})
+	before, err := svc.Snapshot(ctx, "key1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	blob, _ := backup.Encode(&pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/a", 1, true)}})
+	if _, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "", blob); err != nil {
+		t.Fatal(err)
+	}
+	after, err := svc.Snapshot(ctx, "key1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before.Data, after.Data) || before.ETag != after.ETag {
+		t.Error("no-op v1 upload changed the v2 snapshot")
+	}
+
+	snap, _ := svc.GetContent(ctx, "key1")
+	if !bytes.Equal(snap.Data, blob) {
+		t.Error("v1 get did not echo while raw is current")
+	}
+
+	sync2(t, svc, "B", 0, true, &pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(2, "/b", 1, true)}})
+	snap, _ = svc.GetContent(ctx, "key1")
+	if !strings.HasPrefix(snap.ETag, "seq=") {
+		t.Errorf("etag after v2 write = %q, want render fallback", snap.ETag)
+	}
+	if got, _ := backup.Decode(snap.Data, backup.NoLimit); len(got.BackupManga) != 2 {
+		t.Errorf("render fallback = %v", got.BackupManga)
+	}
+	etag2, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, snap.ETag, blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap, _ = svc.GetContent(ctx, "key1")
+	if !bytes.Equal(snap.Data, blob) || snap.ETag != etag2 {
+		t.Error("echo did not resume after v1 upload")
+	}
+}
+
+func TestRestore_EmptyBackupRefreshesRender(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+
+	empty, _ := backup.Encode(&pb.Backup{})
+	if _, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "", empty); err != nil {
+		t.Fatal(err)
+	}
+	full, _ := backup.Encode(&pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/m", 1, true)}})
+	if _, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "", full); err != nil {
+		t.Fatal(err)
+	}
+	if snap, err := svc.Snapshot(ctx, "key1", 0); err != nil {
+		t.Fatal(err)
+	} else if got, _ := backup.Decode(snap.Data, backup.NoLimit); len(got.BackupManga) != 1 {
+		t.Fatalf("pre-restore snapshot = %v", got.BackupManga)
+	}
+
+	history, _ := svc.ListHistory(ctx, "key1")
+	emptyID := history[len(history)-1].ID
+	if _, err := svc.RestoreHistory(ctx, "key1", emptyID); err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := svc.Snapshot(ctx, "key1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := backup.Decode(snap.Data, backup.NoLimit); len(got.BackupManga) != 0 {
+		t.Errorf("v2 snapshot after empty restore still has %v", got.BackupManga)
+	}
+	v1snap, _ := svc.GetContent(ctx, "key1")
+	if !bytes.Equal(v1snap.Data, empty) {
+		t.Error("v1 get did not serve the restored empty payload")
+	}
+}
+
+func TestV1_EventTagsDeviceProtocol(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+
+	blob, _ := backup.Encode(&pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/m", 1, true)}})
+	if _, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "", blob); err != nil {
+		t.Fatal(err)
+	}
+	svc.RecordContentAccess(ctx, "key1", domain.DeviceInfo{}, true, ProtocolV1)
+	if err := svc.ReportSyncEvent(ctx, "key1", "SYNC_SUCCESS", domain.DeviceInfo{Name: "My Phone"}, ""); err != nil {
+		t.Fatal(err)
+	}
+	svc.Flush()
+
+	devices, err := svc.ListDevices(ctx, "key1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	byID := map[string]string{}
+	for _, d := range devices {
+		byID[d.DeviceID] = d.Protocol
+	}
+	if byID["My Phone"] != "v1" {
+		t.Errorf("event device protocol = %q, want v1 (devices: %+v)", byID["My Phone"], devices)
+	}
+
+	sync2(t, svc, "My Phone", 0, true, &pb.Backup{})
+	devices, _ = svc.ListDevices(ctx, "key1")
+	for _, d := range devices {
+		if d.DeviceID == "My Phone" && d.Protocol != "v2" {
+			t.Errorf("protocol after v2 sync = %q", d.Protocol)
+		}
+	}
+}
+
+func TestV1_IfMatch(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	blob, _ := backup.Encode(&pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/m", 1, true)}})
+
+	if _, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "uuid=anything", blob); err != ErrPreconditionFailed {
+		t.Errorf("If-Match on empty key err = %v", err)
+	}
+	etag, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "", blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "uuid=stale", blob); err != ErrPreconditionFailed {
+		t.Errorf("stale If-Match err = %v", err)
+	}
+	if _, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, etag, blob); err != nil {
+		t.Errorf("matching If-Match err = %v", err)
+	}
+}
+
+func TestMerge_CursorAheadAsksForFull(t *testing.T) {
+	svc, _ := newTestService(t)
+	resp := sync2(t, svc, "A", 999, false, &pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/m", 1, true)}})
+	if !resp.FullRequested || resp.Cursor != 1 {
+		t.Errorf("resp = %+v", resp)
+	}
+}
+
+func TestMerge_FixtureRoundTrip(t *testing.T) {
+	svc, _ := newTestService(t)
+	fixture := loadFixture(t)
+
+	resp := sync2(t, svc, "A", 0, true, fixture)
+	if len(resp.Backup.BackupManga) != len(fixture.BackupManga) {
+		t.Fatalf("manga = %d, want %d", len(resp.Backup.BackupManga), len(fixture.BackupManga))
+	}
+	again := sync2(t, svc, "A", resp.Cursor, false, fixture)
+	if again.Changed || again.Cursor != resp.Cursor {
+		t.Errorf("full resend not idempotent: changed=%v cursor %d -> %d", again.Changed, resp.Cursor, again.Cursor)
+	}
+	snap, err := svc.Snapshot(context.Background(), "key1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, _ := backup.Decode(snap.Data, backup.NoLimit)
+	if !proto.Equal(sortBackup(withoutUnnamedSourcesNoMangaUses(fixture)), sortBackup(got)) {
+		t.Error("snapshot differs from the uploaded fixture")
+	}
+}
+
+func withoutUnnamedSourcesNoMangaUses(b *pb.Backup) *pb.Backup {
+	used := map[int64]bool{}
+	for _, m := range b.BackupManga {
+		used[m.Source] = true
+	}
+	out := proto.Clone(b).(*pb.Backup)
+	out.BackupSources = slices.DeleteFunc(out.BackupSources, func(s *pb.BackupSource) bool {
+		return s.Name == "" && !used[s.SourceId]
+	})
+	return out
+}
+
+func rawState(t *testing.T, svc *service) (pending bool, current bool, exists bool) {
+	t.Helper()
+	err := svc.store.Tx(context.Background(), "key1", func(tx domain.SyncStoreTx) error {
+		raw, err := tx.RawBlob(context.Background())
+		if err != nil {
+			return err
+		}
+		if raw != nil {
+			pending, current = raw.Pending, raw.Seq == tx.Seq()
+		}
+		exists = tx.Exists()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return pending, current, exists
+}
+
+func TestV1_PutDefersImport(t *testing.T) {
+	svc, _ := newTestService(t)
+	svc.scheduleImport = func(string) {}
+	ctx := context.Background()
+
+	blob, _ := backup.Encode(&pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/m", 1, true, chapterOf("/c", 1, false))}})
+	etag, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "", blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending, current, exists := rawState(t, svc); !pending || !current || exists {
+		t.Fatalf("after put: pending=%v current=%v exists=%v", pending, current, exists)
+	}
+	snap, err := svc.GetContent(ctx, "key1")
+	if err != nil || !bytes.Equal(snap.Data, blob) || snap.ETag != etag {
+		t.Fatalf("echo before import: %v %q", err, snap.ETag)
+	}
+
+	if imported, err := svc.ImportPending(ctx, "key1"); err != nil || !imported {
+		t.Fatalf("import = %v, %v", imported, err)
+	}
+	if imported, err := svc.ImportPending(ctx, "key1"); err != nil || imported {
+		t.Fatalf("second import = %v, %v", imported, err)
+	}
+	if pending, current, exists := rawState(t, svc); pending || !current || !exists {
+		t.Fatalf("after import: pending=%v current=%v exists=%v", pending, current, exists)
+	}
+	v2, err := svc.Snapshot(ctx, "key1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := backup.Decode(v2.Data, backup.NoLimit); len(got.BackupManga) != 1 || len(got.BackupManga[0].Chapters) != 1 {
+		t.Errorf("snapshot after import = %v", got.BackupManga)
+	}
+	snap, _ = svc.GetContent(ctx, "key1")
+	if !bytes.Equal(snap.Data, blob) || snap.ETag != etag {
+		t.Error("echo lost after import")
+	}
+}
+
+func TestV1_SecondPutSupersedesPending(t *testing.T) {
+	svc, _ := newTestService(t)
+	svc.scheduleImport = func(string) {}
+	ctx := context.Background()
+
+	first, _ := backup.Encode(&pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/a", 1, true)}})
+	second, _ := backup.Encode(&pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/b", 1, true)}})
+	etag1, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "", first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	etag2, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, etag1, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if imported, err := svc.ImportPending(ctx, "key1"); err != nil || !imported {
+		t.Fatalf("import = %v, %v", imported, err)
+	}
+	v2, err := svc.Snapshot(ctx, "key1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := backup.Decode(v2.Data, backup.NoLimit); len(got.BackupManga) != 1 || got.BackupManga[0].Url != "/b" {
+		t.Errorf("store after two uploads = %v", got.BackupManga)
+	}
+	history, _ := svc.ListHistory(ctx, "key1")
+	tags := map[string]bool{}
+	for _, h := range history {
+		tags[h.ETag] = true
+	}
+	if !tags[etag1] || !tags[etag2] {
+		t.Errorf("history missing an upload: %v", history)
+	}
+}
+
+func TestV1_PendingGarbageClearsFlag(t *testing.T) {
+	svc, _ := newTestService(t)
+	svc.scheduleImport = func(string) {}
+	ctx := context.Background()
+
+	etag, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "", []byte("garbage"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if imported, err := svc.ImportPending(ctx, "key1"); err != nil || imported {
+		t.Fatalf("garbage import = %v, %v", imported, err)
+	}
+	if pending, current, exists := rawState(t, svc); pending || !current || exists {
+		t.Fatalf("after garbage import: pending=%v current=%v exists=%v", pending, current, exists)
+	}
+	snap, _ := svc.GetContent(ctx, "key1")
+	if string(snap.Data) != "garbage" || snap.ETag != etag {
+		t.Error("garbage not echoed")
+	}
+	if _, err := svc.Snapshot(ctx, "key1", 0); err != ErrNoData {
+		t.Errorf("snapshot err = %v, want ErrNoData", err)
+	}
+}
+
+func TestV1_LegacyPromotionIsPending(t *testing.T) {
+	svc, db := newTestService(t)
+	svc.scheduleImport = func(string) {}
+	ctx := context.Background()
+
+	legacy, _ := backup.Encode(&pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/legacy", 1, true)}})
+	repo := database.NewSyncRepo(logger.Mock(), db, 3)
+	legacyETag, err := repo.SetSyncData(ctx, "key1", legacy)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	snap, err := svc.GetContent(ctx, "key1")
+	if err != nil || !bytes.Equal(snap.Data, legacy) || snap.ETag != *legacyETag {
+		t.Fatalf("legacy get: %v", err)
+	}
+	if pending, current, exists := rawState(t, svc); !pending || !current || exists {
+		t.Fatalf("after promotion: pending=%v current=%v exists=%v", pending, current, exists)
+	}
+
+	resp := sync2(t, svc, "N", 0, false, &pb.Backup{})
+	if !resp.FullRequested || urls(resp.Backup)["/legacy"] == nil {
+		t.Errorf("v2 after promotion: full=%v manga=%v", resp.FullRequested, resp.Backup.BackupManga)
+	}
+	if pending, _, exists := rawState(t, svc); pending || !exists {
+		t.Errorf("after v2 merge: pending=%v exists=%v", pending, exists)
+	}
+}
+
+func TestV2_MergeAfterPendingDoesNotRequestFull(t *testing.T) {
+	svc, _ := newTestService(t)
+	svc.scheduleImport = func(string) {}
+	ctx := context.Background()
+
+	a := sync2(t, svc, "A", 0, true, &pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/a", 1, true)}})
+	blob, _ := backup.Encode(&pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/a", 1, true), mangaOf(1, "/v1", 1, true)}})
+	if _, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "", blob); err != nil {
+		t.Fatal(err)
+	}
+
+	a = sync2(t, svc, "A", a.Cursor, false, &pb.Backup{})
+	if a.FullRequested || !a.Changed || urls(a.Backup)["/v1"] == nil {
+		t.Errorf("delta after pending upload: full=%v changed=%v manga=%v", a.FullRequested, a.Changed, a.Backup.BackupManga)
+	}
+	if pending, _, _ := rawState(t, svc); pending {
+		t.Error("v2 merge left the upload pending")
+	}
+}
+
+func TestMerge_DeltaAgainstLargeStoreStaysExact(t *testing.T) {
+	svc, _ := newTestService(t)
+	lib := &pb.Backup{}
+	for i := 0; i < 100; i++ {
+		var chapters []*pb.BackupChapter
+		for c := 0; c < 60; c++ {
+			chapters = append(chapters, chapterOf(fmt.Sprintf("/m%d/c%d", i, c), 1, false))
+		}
+		lib.BackupManga = append(lib.BackupManga, mangaOf(1, fmt.Sprintf("/m%d", i), 1, true, chapters...))
+	}
+	a := sync2(t, svc, "A", 0, true, lib)
+	b := sync2(t, svc, "B", 0, true, &pb.Backup{})
+	if len(b.Backup.BackupManga) != 100 {
+		t.Fatalf("B full = %d manga", len(b.Backup.BackupManga))
+	}
+
+	changed := &pb.Backup{}
+	for i := 0; i < 10; i++ {
+		m := proto.Clone(lib.BackupManga[i]).(*pb.BackupManga)
+		m.Version = 2
+		for _, ch := range m.Chapters {
+			ch.Read, ch.Version = true, 2
+		}
+		changed.BackupManga = append(changed.BackupManga, m)
+	}
+	sync2(t, svc, "A", a.Cursor, false, changed)
+	b = sync2(t, svc, "B", b.Cursor, false, &pb.Backup{})
+	if !b.Changed || len(b.Backup.BackupManga) != 10 {
+		t.Fatalf("B delta = changed=%v %d manga, want the 10 changed", b.Changed, len(b.Backup.BackupManga))
+	}
+	for _, m := range b.Backup.BackupManga {
+		if m.Version != 2 || len(m.Chapters) != 60 || !m.Chapters[0].Read {
+			t.Errorf("delta manga %s = v%d %d chapters read=%v", m.Url, m.Version, len(m.Chapters), m.Chapters[0].Read)
+		}
+	}
+}
+
+func TestV1_BackgroundImport(t *testing.T) {
+	svc, _ := newTestService(t)
+	svc.scheduleImport = newImporter(5*time.Millisecond, svc.runImport).schedule
+	ctx := context.Background()
+
+	blob, _ := backup.Encode(&pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/m", 1, true)}})
+	if _, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "", blob); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		if pending, _, exists := rawState(t, svc); !pending && exists {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("background import did not run")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestKeyLocks_RespectContext(t *testing.T) {
+	var locks keyLocks
+	unlock, err := locks.lock(context.Background(), "k")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	if _, err := locks.lock(ctx, "k"); err == nil {
+		t.Fatal("second lock did not fail on a cancelled context")
+	}
+	unlock()
+	if unlock, err := locks.lock(context.Background(), "k"); err != nil {
+		t.Fatal(err)
+	} else {
+		unlock()
+	}
+}
+
+func TestV1_GetEchoDoesNotTakeKeyLock(t *testing.T) {
+	svc, _ := newTestService(t)
+	ctx := context.Background()
+	blob, _ := backup.Encode(&pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/m", 1, true)}})
+	etag, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "", blob)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	unlock, err := svc.locks.lock(ctx, "key1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	getCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	snap, err := svc.GetContent(getCtx, "key1")
+	if err != nil || !bytes.Equal(snap.Data, blob) || snap.ETag != etag {
+		t.Fatalf("echo while the key is locked: %v", err)
+	}
+}
+
+func TestSnapshot_FastPathMatchesLockedPath(t *testing.T) {
+	svc, _ := newTestService(t)
+	svc.scheduleImport = func(string) {}
+	ctx := context.Background()
+
+	sync2(t, svc, "A", 0, true, &pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/a", 1, true)}})
+	first, err := svc.Snapshot(ctx, "key1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := svc.Snapshot(ctx, "key1", 0)
+	if err != nil || !bytes.Equal(first.Data, second.Data) || first.ETag != second.ETag {
+		t.Fatalf("cached snapshot differs: %v", err)
+	}
+
+	blob, _ := backup.Encode(&pb.Backup{BackupManga: []*pb.BackupManga{mangaOf(1, "/a", 1, true), mangaOf(1, "/v1", 1, true)}})
+	if _, err := svc.PutContent(ctx, "key1", domain.DeviceInfo{}, "", blob); err != nil {
+		t.Fatal(err)
+	}
+	third, err := svc.Snapshot(ctx, "key1", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := backup.Decode(third.Data, backup.NoLimit); len(got.BackupManga) != 2 {
+		t.Errorf("snapshot after a pending upload = %v", got.BackupManga)
+	}
+}

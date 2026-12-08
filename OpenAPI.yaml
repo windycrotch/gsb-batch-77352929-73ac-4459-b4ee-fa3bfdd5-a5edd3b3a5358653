@@ -1,0 +1,2219 @@
+openapi: 3.0.0
+info:
+  title: SyncYomi Server API
+  description: SyncYomi Server API
+  contact:
+    name: Kaiser
+    email: kaiserbh@proton.me
+    url: https://github.com/SyncYomi/SyncYomi
+  version: 1.0.0
+servers:
+  - url: http://localhost:8282/api
+paths:
+  /auth/login:
+    post:
+      tags:
+        - Authentication
+      summary: User login
+      description: User login
+      operationId: loginUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/User'
+      responses:
+        '204':
+          description: Login successful
+        '400':
+          description: Bad request
+        '401':
+          description: Unauthorized
+        '413':
+          description: Request body larger than 4 KiB
+        '429':
+          description: Too many attempts from this client address in 15 minutes; see the Retry-After header
+        '500':
+          description: Internal server error
+        '503':
+          description: Too many password checks in progress; try again shortly
+  /auth/logout:
+    post:
+      tags:
+        - Authentication
+      summary: User logout
+      description: User logout
+      operationId: logoutUser
+      responses:
+        '204':
+          description: Logout successful
+        '500':
+          description: Internal server error
+  /auth/onboard:
+    get:
+      tags:
+        - Authentication
+      summary: Check if onboarding is possible
+      description: Check if onboarding is possible
+      operationId: canOnboard
+      responses:
+        '204':
+          description: Onboarding is possible
+        '403':
+          description: Onboarding is unavailable
+        '500':
+          description: Internal server error
+    post:
+      tags:
+        - Authentication
+      summary: User onboarding
+      description: User onboarding
+      operationId: onboardUser
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/User'
+      responses:
+        '204':
+          description: Onboarding successful
+        '400':
+          description: Bad request, or the password is shorter than 8 characters or longer than 1024 bytes
+        '403':
+          description: Forbidden
+        '413':
+          description: Request body larger than 4 KiB
+        '500':
+          description: Internal server error
+        '503':
+          description: Too many password checks in progress; try again shortly
+  /auth/validate:
+    get:
+      tags:
+        - Authentication
+      summary: Validate if a user is authenticated
+      description: Validate if a user is authenticated
+      operationId: validateUser
+      responses:
+        '204':
+          description: User is authenticated
+        '401':
+          description: Unauthorized
+        '500':
+          description: Internal server error
+  /auth/capabilities:
+    get:
+      tags:
+        - Authentication
+      summary: Which optional sign-in methods the server offers
+      description: Public. `passkeys` is true when `webauthnOrigin` is configured.
+      operationId: getAuthCapabilities
+      responses:
+        '200':
+          description: Capabilities
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthCapabilities'
+  /auth/passkey/login/begin:
+    post:
+      tags:
+        - Authentication
+      summary: Start a passkey sign-in
+      description: >-
+        Returns WebAuthn request options and sets a short-lived `passkey_ceremony` cookie
+        (5 minutes, single use). Not counted by the login rate limit.
+      operationId: beginPasskeyLogin
+      responses:
+        '200':
+          description: PublicKeyCredentialRequestOptions as JSON
+        '404':
+          description: Passkeys are not enabled
+        '500':
+          description: Internal server error
+  /auth/passkey/login/finish:
+    post:
+      tags:
+        - Authentication
+      summary: Finish a passkey sign-in
+      description: >-
+        Body is the browser's `PublicKeyCredential` JSON for the assertion. A passkey that fails
+        verification counts towards the same per-address limit as failed password logins.
+      operationId: finishPasskeyLogin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '200':
+          description: Signed in; the session cookie is set
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  username:
+                    type: string
+                required:
+                  - username
+        '400':
+          description: Missing, expired or already used ceremony, or malformed body
+        '401':
+          description: The passkey was not accepted
+        '404':
+          description: Passkeys are not enabled
+        '413':
+          description: Request body larger than 64 KiB
+        '415':
+          description: Content-Type is not application/json
+        '429':
+          description: Too many attempts from this client address in 15 minutes; see the Retry-After header
+        '500':
+          description: Internal server error
+  /auth/passkeys:
+    get:
+      tags:
+        - Authentication
+      summary: List registered passkeys
+      operationId: listPasskeys
+      security:
+        - CookieAuth: []
+      responses:
+        '200':
+          description: Registered passkeys, oldest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Passkey'
+        '401':
+          description: No valid web UI session
+        '404':
+          description: Passkeys are not enabled
+        '500':
+          description: Internal server error
+  /auth/passkeys/register/begin:
+    post:
+      tags:
+        - Authentication
+      summary: Start registering a passkey
+      description: >-
+        Requires the web UI session and the current password. A wrong password counts towards the
+        login rate limit. Returns WebAuthn creation options and sets the `passkey_ceremony` cookie.
+      operationId: beginPasskeyRegistration
+      security:
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterPasskeyRequest'
+      responses:
+        '200':
+          description: PublicKeyCredentialCreationOptions as JSON
+        '400':
+          description: Malformed body, or the name is empty or longer than 64 characters
+        '401':
+          description: No valid web UI session
+        '403':
+          description: The current password is incorrect
+        '404':
+          description: Passkeys are not enabled
+        '409':
+          description: The limit of 10 passkeys is reached
+        '413':
+          description: Request body larger than 4 KiB
+        '415':
+          description: Content-Type is not application/json
+        '429':
+          description: Too many attempts from this client address in 15 minutes; see the Retry-After header
+        '500':
+          description: Internal server error
+        '503':
+          description: Too many password checks in progress; try again shortly
+  /auth/passkeys/register/finish:
+    post:
+      tags:
+        - Authentication
+      summary: Finish registering a passkey
+      description: Body is the browser's `PublicKeyCredential` JSON for the attestation.
+      operationId: finishPasskeyRegistration
+      security:
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        '201':
+          description: The new passkey
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Passkey'
+        '400':
+          description: Missing, expired or already used ceremony, or the passkey could not be verified
+        '401':
+          description: No valid web UI session
+        '404':
+          description: Passkeys are not enabled
+        '409':
+          description: The limit of 10 passkeys is reached
+        '413':
+          description: Request body larger than 64 KiB
+        '415':
+          description: Content-Type is not application/json
+        '500':
+          description: Internal server error
+  /auth/passkeys/{id}:
+    delete:
+      tags:
+        - Authentication
+      summary: Remove a passkey
+      operationId: deletePasskey
+      security:
+        - CookieAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '204':
+          description: Removed
+        '400':
+          description: Invalid id
+        '401':
+          description: No valid web UI session
+        '404':
+          description: No such passkey, or passkeys are not enabled
+        '500':
+          description: Internal server error
+  /auth/password:
+    post:
+      tags:
+        - Authentication
+      summary: Change the web UI password
+      description: >-
+        Changes the password of the single web UI user. Requires the web UI session
+        (API keys are rejected) and the current password. Every other session is
+        signed out; the calling session stays valid. Passkeys stay registered unless
+        `revoke_passkeys` is true.
+      operationId: changePassword
+      security:
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ChangePasswordRequest'
+      responses:
+        '204':
+          description: Password changed
+        '400':
+          description: Malformed body, or the new password is shorter than 8 characters or longer than 1024 bytes
+        '401':
+          description: No valid web UI session
+        '403':
+          description: The current password is incorrect
+        '413':
+          description: Request body larger than 4 KiB
+        '415':
+          description: Content-Type is not application/json
+        '429':
+          description: Too many attempts from this client address in 15 minutes; see the Retry-After header
+        '500':
+          description: Internal server error
+        '503':
+          description: Too many password checks in progress; try again shortly
+  /changelog:
+    get:
+      summary: Get the release notes
+      description: Release notes for every released version, newest first, written for the people running the server, together with the version this server runs. Entries of type internal are included; clients decide whether to show them.
+      operationId: getChangelog
+      tags:
+        - Changelog
+      security:
+        - CookieAuth: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Changelog'
+        '401':
+          description: Unauthorized
+        '500':
+          description: Internal server error
+  /config:
+    get:
+      summary: Get server configuration
+      description: Get server configuration
+      operationId: getConfig
+      tags:
+        - Configuration
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigJson'
+        default:
+          description: Unexpected error
+    patch:
+      summary: Update server configuration
+      description: Update server configuration
+      operationId: updateConfig
+      tags:
+        - Configuration
+      requestBody:
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfigUpdate'
+      responses:
+        '204':
+          description: No Content
+        default:
+          description: Unexpected error
+  /healthz/liveness:
+    get:
+      summary: Get server liveness status
+      description: Get server liveness status
+      operationId: getLiveness
+      tags:
+        - Health Check
+      responses:
+        '200':
+          description: OK
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: OK
+        default:
+          description: Unexpected error
+  /healthz/readiness:
+    get:
+      summary: Get server readiness status
+      description: Get server readiness status
+      operationId: getReadiness
+      tags:
+        - Health Check
+      responses:
+        '200':
+          description: OK
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: OK
+        '500':
+          description: Unhealthy. Database unreachable
+          content:
+            text/plain:
+              schema:
+                type: string
+                example: Unhealthy. Database unreachable
+        default:
+          description: Unexpected error
+  /keys:
+    get:
+      tags:
+        - API Keys
+      summary: List all API keys
+      description: List all API keys
+      operationId: listAPIKeys
+      responses:
+        '200':
+          description: An array of API keys
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/APIKey'
+        '500':
+          description: Internal server error
+    post:
+      tags:
+        - API Keys
+      summary: Store a new API key
+      description: Store a new API key
+      operationId: storeAPIKey
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/APIKey'
+      responses:
+        '201':
+          description: API key created successfully
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/APIKey'
+        '500':
+          description: Internal server error
+  /keys/{apikey}:
+    delete:
+      tags:
+        - API Keys
+      summary: Delete an API key
+      description: Delete an API key
+      operationId: deleteAPIKey
+      parameters:
+        - name: apikey
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '204':
+          description: API key deleted successfully
+        '500':
+          description: Internal server error
+  /logs/files:
+    get:
+      summary: Get log files
+      description: Get log files
+      operationId: getLogFiles
+      tags:
+        - Logs
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/LogfilesResponse'
+        default:
+          description: Unexpected error
+
+  /logs/files/{logFile}:
+    get:
+      summary: Download log file
+      description: Download log file
+      operationId: downloadLogFile
+      tags:
+        - Logs
+      parameters:
+        - name: logFile
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        '200':
+          description: OK
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        default:
+          description: Unexpected error
+  /preferences:
+    get:
+      summary: Get the web UI appearance
+      description: The colour theme and mode saved for the signed-in account, so the web UI looks the same in every browser. A value that was never saved is an empty string.
+      operationId: getPreferences
+      tags:
+        - Preferences
+      security:
+        - CookieAuth: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Appearance'
+        '401':
+          description: No valid web UI session
+        '500':
+          description: Internal server error
+    put:
+      summary: Save the web UI appearance
+      description: Saves the fields that are present and leaves the others as they were. The server does not know the list of themes, so any slug of the allowed shape is stored. Unknown fields are ignored.
+      operationId: updatePreferences
+      tags:
+        - Preferences
+      security:
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AppearanceUpdate'
+      responses:
+        '200':
+          description: The stored appearance after the update
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Appearance'
+        '400':
+          description: Malformed JSON, a body larger than 1 KiB, neither field present, or an invalid value; nothing is saved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message:
+                    type: string
+                  status:
+                    type: integer
+                    example: 400
+        '401':
+          description: No valid web UI session
+        '500':
+          description: Internal server error
+  /notification:
+    get:
+      summary: List notifications
+      description: List notifications
+      operationId: listNotifications
+      tags:
+        - Notifications
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Notification'
+        default:
+          description: Unexpected error
+    post:
+      summary: Store notification
+      description: Store notification
+      operationId: storeNotification
+      tags:
+        - Notifications
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Notification'
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notification'
+        default:
+          description: Unexpected error
+  /notification/test:
+    post:
+      summary: Test notification
+      description: Test notification
+      operationId: testNotification
+      tags:
+        - Notifications
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Notification'
+      responses:
+        '204':
+          description: No Content
+        default:
+          description: Unexpected error
+  /notification/{notificationID}:
+    put:
+      summary: Update notification
+      description: Update notification
+      operationId: updateNotification
+      tags:
+        - Notifications
+      parameters:
+        - name: notificationID
+          in: path
+          required: true
+          schema:
+            type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Notification'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Notification'
+        default:
+          description: Unexpected error
+    delete:
+      summary: Delete notification
+      description: Delete notification
+      operationId: deleteNotification
+      tags:
+        - Notifications
+      parameters:
+        - name: notificationID
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '204':
+          description: No Content
+        default:
+          description: Unexpected error
+  /sync/content:
+    get:
+      tags:
+        - Sync
+      summary: Download sync data (protocol v1)
+      deprecated: true
+      description: |
+        Returns the library rendered from the server's item store as a Tachiyomi backup.
+        Kept for clients that have not adopted protocol v2; responses carry a `Deprecation`
+        header. New clients should use `/sync/v2/merge`.
+
+        Send the `ETag` from a previous response as `If-None-Match` to get `304` when
+        nothing changed. The ETag value is opaque and must be echoed back verbatim.
+      operationId: getSyncContent
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IfNoneMatch'
+        - $ref: '#/components/parameters/DeviceId'
+        - $ref: '#/components/parameters/DeviceName'
+        - $ref: '#/components/parameters/AppName'
+        - $ref: '#/components/parameters/AppVersion'
+      responses:
+        '200':
+          description: Sync payload
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: Opaque version tag of the payload
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '304':
+          description: Not modified since the `If-None-Match` ETag
+        '401':
+          description: Unauthorized
+        '404':
+          description: No sync data stored for this API key
+        '500':
+          description: Internal server error
+    put:
+      tags:
+        - Sync
+      summary: Upload sync data (protocol v1)
+      deprecated: true
+      description: |
+        Merges the uploaded backup into the server's item store (items present are merged,
+        absent items are kept) and returns the new `ETag`.
+
+        Send the last known `ETag` as `If-Match` to get `412` instead of overwriting data
+        another device uploaded in the meantime; the client should then download, merge and
+        upload again. Without `If-Match` the payload is replaced unconditionally.
+
+        The body may be gzip-compressed (`Content-Encoding: gzip`). Bodies larger than the
+        configured `syncMaxBodySizeMB` are rejected with `413`. A gzipped payload may inflate
+        to at most four times `syncMaxBodySizeMB`; a larger one is stored and served back
+        verbatim but never imported.
+      operationId: putSyncContent
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/DeviceId'
+        - $ref: '#/components/parameters/DeviceName'
+        - $ref: '#/components/parameters/AppName'
+        - $ref: '#/components/parameters/AppVersion'
+        - name: Content-Encoding
+          in: header
+          required: false
+          schema:
+            type: string
+            enum: [gzip]
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: Stored
+          headers:
+            ETag:
+              schema:
+                type: string
+              description: New opaque version tag of the payload
+        '400':
+          description: Body is not a valid backup
+        '401':
+          description: Unauthorized
+        '412':
+          description: The `If-Match` ETag does not match the stored payload
+        '413':
+          description: Body larger than the configured limit
+        '500':
+          description: Internal server error
+  /sync/event:
+    post:
+      tags:
+        - Sync
+      summary: Report sync event
+      description: |
+        Report a device-reported sync status (e.g. started, success, failed, cancelled).
+        Used by clients to notify the server of sync progress. Triggers configured
+        notifications (Discord, Telegram, etc.) and updates the device and status shown
+        in the web UI.
+      operationId: reportSyncEvent
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - $ref: '#/components/parameters/DeviceId'
+        - $ref: '#/components/parameters/DeviceName'
+        - $ref: '#/components/parameters/AppName'
+        - $ref: '#/components/parameters/AppVersion'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/SyncEventRequest'
+      responses:
+        '204':
+          description: Event reported successfully
+        '400':
+          description: Invalid event type or bad request body
+        '401':
+          description: Unauthorized (missing or invalid API key)
+        '500':
+          description: Internal server error
+  /sync/v2/capabilities:
+    get:
+      tags:
+        - Sync v2
+      summary: Discover protocol v2
+      description: |
+        Returns 200 on servers that implement protocol v2; older servers answer 404 and clients fall back to v1.
+        `features` and `fullSync` are absent on servers that predate full sync in parts, so a client must
+        check `features` before sending `X-Sync-Part`.
+        `knownFields` is absent on servers that predate `X-Sync-Known-Fields`.
+        Check `features` for `tracker-unlinks` before sending `X-Sync-Known-Trackers` or a `tracking` deletion.
+      operationId: syncV2Capabilities
+      security:
+        - ApiKeyAuth: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version:
+                    type: integer
+                    example: 2
+                  merge:
+                    type: string
+                    example: /api/sync/v2/merge
+                  deletions:
+                    type: string
+                    example: /api/sync/v2/deletions
+                  snapshot:
+                    type: string
+                    example: /api/sync/v2/snapshot
+                  features:
+                    type: array
+                    items:
+                      type: string
+                    example: [parts, items, known-fields, tracker-unlinks, keeps-unstated-lists]
+                    description: |
+                      Optional protocol features; `parts` means the server understands `X-Sync-Part`, `items`
+                      means it merges client-defined items carried in `Backup.items` (field 11001), `known-fields`
+                      means it honours `X-Sync-Known-Fields`, `tracker-unlinks` means it honours `X-Sync-Known-Trackers`
+                      (a tracker an upload leaves out is kept) and applies deletions of kind `tracking`,
+                      `keeps-unstated-lists` means a manga uploaded without categories or without tracking keeps the
+                      stored ones unless `X-Sync-Known-Fields` lists field 17 or 18 for `manga`
+                  fullSync:
+                    type: object
+                    properties:
+                      parts:
+                        type: integer
+                        minimum: 1
+                        maximum: 1024
+                        example: 39
+                        description: Suggested part count for a full sync, ceil(stored chapters of the key, tombstones included, / 10000), at least 1
+                  knownFields:
+                    type: object
+                    properties:
+                      kinds:
+                        type: array
+                        items:
+                          type: string
+                        example: [manga, chapter, history]
+                        description: The kinds `X-Sync-Known-Fields` may name; any other kind in the header is answered with `400`
+        '401':
+          description: Unauthorized
+        '500':
+          description: Internal server error
+  /sync/v2/merge:
+    post:
+      tags:
+        - Sync v2
+      summary: Merge the client's library and receive what it lacks
+      description: |
+        The body is a Tachiyomi backup (protobuf, optionally gzip-compressed) holding the
+        client's full library or only what changed since its last successful upload. Items
+        present are merged item by item (higher `version` wins, ties keep the server copy);
+        items absent are left untouched. Only explicit tombstones delete: category uids listed
+        in `X-Sync-Deleted-Categories`, and keys of any kind reported to `sync/v2/deletions`.
+
+        A gzipped backup may inflate to at most four times the configured `syncMaxBodySizeMB`;
+        a larger one is rejected with `413`.
+
+        A manga that wins replaces the stored copy whole, except that one uploaded with no categories or no
+        tracking keeps the stored ones unless `X-Sync-Known-Fields` lists field 17 or 18 for `manga`. With
+        `X-Sync-Known-Trackers` the stored tracking is always kept and only a `tracking` deletion removes a tracker. See
+        docs/sync-protocol-v2.md, "Lists an upload does not state".
+
+        The response is a backup with everything the client is missing: all live categories
+        plus manga, chapters, settings and client-defined items changed since `X-Sync-Cursor` by
+        other devices and any item where the server copy won. `X-Sync-Cursor: 0` or
+        `X-Sync-Full: true` returns the whole library, with the tombstones that won over an item of
+        the upload listed in `deletions`.
+
+        Client-defined items travel in `Backup.items` (field 11001). An invalid item (a kind that is
+        not a valid name or is built-in, an empty key, a key with a NUL byte or over 1024 bytes)
+        fails the whole request with `400` and a message that names the problem. On a full tie (equal `version` and `modified_at`, different payload)
+        the server keeps its copy and returns it. Kind names should be namespaced with a dot, for
+        example `sy.source_category`; SyncYomi never adds a built-in kind whose name contains a dot.
+        See docs/sync-protocol-v2.md, "Client-defined items".
+
+        With `X-Sync-Full: true` and `X-Sync-Part: <index>/<count>` the body is the client's complete
+        content for one part of the library (a manga belongs to part `crc32(manga key) % count`),
+        and the response holds only what the client lacks in that part, with the part echoed in
+        `X-Sync-Part`. See docs/sync-protocol-v2.md, "Full sync in parts".
+      operationId: syncV2Merge
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: X-Device-ID
+          in: header
+          required: true
+          schema:
+            type: string
+            maxLength: 128
+          description: Stable identifier of the device
+        - $ref: '#/components/parameters/DeviceName'
+        - $ref: '#/components/parameters/AppName'
+        - $ref: '#/components/parameters/AppVersion'
+        - name: X-Sync-Cursor
+          in: header
+          required: false
+          schema:
+            type: integer
+            format: int64
+          description: Cursor from the previous response (0 or absent for the first sync)
+        - name: X-Sync-Full
+          in: header
+          required: false
+          schema:
+            type: boolean
+          description: The body is the complete library; the response is the complete merged library
+        - name: X-Sync-Part
+          in: header
+          required: false
+          schema:
+            type: string
+            pattern: '^[0-9]+/[0-9]+$'
+            example: 2/4
+          description: |
+            `<index>/<count>` with `0 <= index < count <= 1024`. Requires `X-Sync-Full: true`. The body holds the
+            client's complete content for that part; every manga in it must belong to the part, otherwise `400`.
+            Check `features` in the capabilities first: an older server ignores it and answers with the complete library.
+        - name: X-Sync-Deleted-Categories
+          in: header
+          required: false
+          schema:
+            type: string
+          description: Comma-separated category uids the client deleted since its last sync
+        - name: X-Sync-Known-Fields
+          in: header
+          required: false
+          schema:
+            type: string
+            example: manga=1-9,13,14,16-18,100,101,103-106,109,111,112;chapter=1-13;history=1,2
+          description: |
+            The top-level protobuf field numbers this client models, per kind (`manga`, `chapter`, `history`), as
+            single numbers and `first-last` ranges. When an uploaded item replaces a stored one, the server keeps the
+            stored fields the client does not list and the upload does not carry. A malformed value is answered with
+            `400` and nothing is merged. Name only the kinds in `knownFields.kinds` of the capabilities. An older
+            server ignores the header and replaces each item whole.
+            Without this header a manga uploaded with no categories or no tracking keeps the stored ones. To remove
+            a manga from every category, list 17 for `manga` and upload it without categories; to remove a
+            tracker, send `X-Sync-Known-Trackers` and report a `tracking` deletion.
+            See docs/sync-protocol-v2.md, "Fields a client does not model".
+        - name: X-Sync-Known-Trackers
+          in: header
+          required: false
+          schema:
+            type: string
+            example: 1-5,7,11
+          description: |
+            The tracker ids this client can store, as single ids and `first-last` ranges. With this header the
+            tracking of an uploaded manga is merged additively: the upload's entries add or replace per tracker, and
+            every stored tracker the upload does not carry is kept, so leaving a tracker out never unlinks it. An
+            unlink is reported to `sync/v2/deletions` as kind `tracking`. An uploaded entry for a tracker that was
+            unlinked after the request's `X-Sync-Cursor` is a stale copy: it is dropped and the deletion is listed
+            in the answer. The answer also carries a manga when the server holds a listed tracker the upload left
+            out. The header cannot be empty: a client that stores no trackers, or has tracking sync off, does not
+            send it. A malformed or empty value is answered with `400` and nothing is merged. Send it only when
+            `features` lists `tracker-unlinks`; an older server ignores it and replaces the tracking whole.
+            Apply the tracking of a manga the server sends back also at an equal version, and list only
+            trackers you store. A cursor ahead of the server counts as 0.
+            See docs/sync-protocol-v2.md, "Trackers a client does not know".
+        - name: Content-Encoding
+          in: header
+          required: false
+          schema:
+            type: string
+            enum: [gzip]
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        '200':
+          description: Merged; body is the backup the client must apply
+          headers:
+            X-Sync-Cursor:
+              schema:
+                type: integer
+                format: int64
+              description: Cursor to send on the next request
+            X-Sync-Changed:
+              schema:
+                type: boolean
+              description: false when the body carries nothing the client does not already have
+            X-Sync-Full-Requested:
+              schema:
+                type: boolean
+              description: Present when the server wants a full library on the next request
+            X-Sync-Part:
+              schema:
+                type: string
+              description: Echo of the request's `X-Sync-Part`, present only when the server answered in part mode
+            ETag:
+              schema:
+                type: string
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '400':
+          description: Missing device id, invalid cursor, category list or `X-Sync-Part` (also without `X-Sync-Full`), invalid `X-Sync-Known-Fields` or `X-Sync-Known-Trackers`, a manga outside the declared part, body is not a backup, or an invalid client-defined item (the message names the problem)
+        '401':
+          description: Unauthorized
+        '413':
+          description: Body larger than the configured limit
+        '500':
+          description: Internal server error
+  /sync/v2/deletions:
+    post:
+      tags:
+        - Sync v2
+      summary: Report the items the client deleted
+      description: |
+        The client reports items it deleted since its last successful sync, before it merges, so
+        the server tombstones them and the other devices stop receiving them. The canonical body
+        is `{"items": [{"kind", "key"}, ...]}` and accepts all eleven built-in kinds: `manga`, `chapter`,
+        `history`, `category`, `source`, `app_pref`, `source_pref`, `ext_store`, `saved_search`,
+        `extra` and `tracking` (a tracker unlink, key `<manga key>` + `0x1f` + `<tracker id>`, applied
+        only when the stored manga holds that tracker; its `at` is recorded and delivered but never compared,
+        and a missing, zero or negative one is replaced by the server's clock; report it before the merge and
+        do not merge while it is pending), and any client-defined kind name (1 to 64 characters of `[a-z0-9._-]`, starting
+        with a letter, not a built-in name; namespace it with a dot, for example
+        `sy.source_category`). Keys are the server's stored keys: manga `<source id>|<manga url>`,
+        chapters and history entries `<manga key>` + `0x1f` + `<url>`, categories `uid:<uid>`, and
+        the natural key for settings; a client-defined key is at most 1024 bytes. The legacy
+        `deletedChapters` and `deletedCategories` shapes are still accepted and map to `chapter` and
+        `category`. See docs/sync-protocol-v2.md, "Client-defined items".
+
+        The whole submission is one transaction, and a 200 means every input entry was processed,
+        so a client can clear the whole batch it sent. An entry whose kind is neither built-in nor a
+        valid client-defined name, or whose key is empty, contains a NUL byte or is longer than the
+        kind's limit (4096 bytes, 1024 for a client-defined kind) is acknowledged but not applied;
+        unknown and already-deleted keys are no-ops. `acknowledged` counts every input entry before
+        dedupe; `applied` counts only rows that actually changed. The only 400 answers are a body
+        that is not JSON and a missing or invalid `X-Device-ID`. An older server has no such route
+        and answers 404; a client must keep its deletions pending in that case and apply them once
+        the server is upgraded.
+      operationId: syncV2Deletions
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: X-Device-ID
+          in: header
+          required: true
+          schema:
+            type: string
+            maxLength: 128
+          description: Stable identifier of the device
+        - $ref: '#/components/parameters/DeviceName'
+        - $ref: '#/components/parameters/AppName'
+        - $ref: '#/components/parameters/AppVersion'
+        - name: Content-Encoding
+          in: header
+          required: false
+          schema:
+            type: string
+            enum: [gzip]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                items:
+                  type: array
+                  description: The items deleted since the client's last sync
+                  items:
+                    type: object
+                    properties:
+                      kind:
+                        type: string
+                        description: One of the eleven built-in item kinds, or a client-defined kind name
+                        example: sy.source_category
+                        pattern: '^[a-z][a-z0-9._-]{0,63}$'
+                      key:
+                        type: string
+                        description: The server's stored key for the item; at most 1024 bytes for a client-defined kind
+                      at:
+                        type: integer
+                        format: int64
+                        description: |
+                          When the user made the deletion, in Unix seconds; optional, 0 or absent
+                          stamps the receipt time and applies unconditionally
+                    required: [kind, key]
+                deletedChapters:
+                  type: array
+                  description: Legacy shape; chapter keys deleted since the client's last sync
+                  items:
+                    type: string
+                deletedCategories:
+                  type: array
+                  description: Legacy shape; category uids deleted since the client's last sync
+                  items:
+                    type: integer
+                    format: int64
+      responses:
+        '200':
+          description: Acknowledged
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  acknowledged:
+                    type: integer
+                    description: Number of input entries the server processed, before dedupe
+                  applied:
+                    type: integer
+                    description: Number of rows that actually changed
+        '400':
+          description: Body is not JSON, or the device id is missing or invalid
+        '401':
+          description: Unauthorized
+        '413':
+          description: Body larger than the configured limit
+        '500':
+          description: Internal server error
+  /sync/v2/snapshot:
+    get:
+      tags:
+        - Sync v2
+      summary: Download the whole merged library
+      operationId: syncV2Snapshot
+      security:
+        - ApiKeyAuth: []
+      parameters:
+        - name: X-Sync-Cursor
+          in: header
+          required: false
+          schema:
+            type: integer
+            format: int64
+          description: When equal to the server cursor the answer is 304
+      responses:
+        '200':
+          description: Full library
+          headers:
+            X-Sync-Cursor:
+              schema:
+                type: integer
+                format: int64
+            ETag:
+              schema:
+                type: string
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '304':
+          description: Nothing changed since the cursor
+        '401':
+          description: Unauthorized
+        '404':
+          description: Nothing stored for this API key yet
+  /sync/admin/{apikey}/status:
+    get:
+      tags:
+        - Sync Admin
+      summary: Sync status of an API key
+      operationId: getSyncStatus
+      security:
+        - CookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ApiKeyPath'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncStatus'
+        '401':
+          description: Unauthorized
+        '404':
+          description: Nothing known about this API key yet and no sync is in progress
+        '500':
+          description: Internal server error
+  /sync/admin/{apikey}/devices:
+    get:
+      tags:
+        - Sync Admin
+      summary: Devices that synced with an API key
+      operationId: listSyncDevices
+      security:
+        - CookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ApiKeyPath'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SyncDevice'
+        '401':
+          description: Unauthorized
+        '500':
+          description: Internal server error
+  /sync/admin/{apikey}/devices/{id}:
+    parameters:
+      - $ref: '#/components/parameters/ApiKeyPath'
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+        description: The `id` of the device in the list, not its `device_id`
+    patch:
+      tags:
+        - Sync Admin
+      summary: Rename a device
+      description: |
+        Sets the name the web UI shows for the device. The name is trimmed and at most 64
+        characters, without control characters; an empty name clears it. Sync requests never
+        change it, even when the device later reports a different `X-Device-Name`.
+      operationId: renameSyncDevice
+      security:
+        - CookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required:
+                - name
+              properties:
+                name:
+                  type: string
+                  maxLength: 64
+      responses:
+        '200':
+          description: The updated device
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncDevice'
+        '400':
+          description: Malformed JSON, missing `name`, a name that is too long or has control characters, or a non-numeric id
+        '401':
+          description: Unauthorized
+        '404':
+          description: No such device for this API key
+        '413':
+          description: Body larger than 4 KiB
+        '500':
+          description: Internal server error
+    delete:
+      tags:
+        - Sync Admin
+      summary: Forget a device
+      operationId: deleteSyncDevice
+      security:
+        - CookieAuth: []
+      responses:
+        '204':
+          description: Device removed from the list
+        '400':
+          description: Non-numeric id
+        '401':
+          description: Unauthorized
+        '404':
+          description: No such device for this API key
+        '500':
+          description: Internal server error
+  /sync/admin/{apikey}/history:
+    get:
+      tags:
+        - Sync Admin
+      summary: Previous sync payloads kept for an API key
+      description: |
+        Newest first. The number of entries kept is `syncHistoryLimit`. An entry is a v1
+        upload or a rendered backup; the full backup is rendered on demand (a v1 download or a
+        v2 snapshot) and at most every 15 minutes per key after a change, and each render adds
+        an entry.
+      operationId: listSyncHistory
+      security:
+        - CookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ApiKeyPath'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/SyncHistoryEntry'
+        '401':
+          description: Unauthorized
+        '500':
+          description: Internal server error
+  /sync/admin/{apikey}/log:
+    get:
+      tags:
+        - Sync Admin
+      summary: What each sync of an API key changed
+      description: |
+        One entry per sync, newest first, kept for the newest 200 syncs of the key. An entry
+        opens with the device's `SYNC_STARTED` event or its first v2 request and closes with
+        its `SYNC_SUCCESS`, `SYNC_FAILED`, `SYNC_ERROR` or `SYNC_CANCELLED` event, after a
+        silence of 30 minutes when it reported a start or two minutes when it did not
+        (`unreported`), or when the server stops. A request in progress is never silence, and
+        a device that neither merged nor reported a start leaves no entry. This is
+        observation only: the sync protocol still keeps no state between requests. Syncs made
+        with the deprecated v1 protocol are not listed.
+      operationId: listSyncLog
+      security:
+        - CookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ApiKeyPath'
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 100
+            default: 25
+        - name: before
+          in: query
+          description: Return entries older than this entry id; pass the previous page's `next_before`
+          schema:
+            type: integer
+            format: int64
+            minimum: 1
+        - name: filter
+          in: query
+          description: "`changes` keeps syncs with any non-zero change count, `failed` keeps `failed` and `error`"
+          schema:
+            type: string
+            enum: [all, changes, failed]
+            default: all
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SyncLogPage'
+        '400':
+          description: Unknown filter, or a limit or before that is not a number in range
+        '401':
+          description: Unauthorized
+        '404':
+          description: No such API key
+        '500':
+          description: Internal server error
+  /sync/admin/{apikey}/progress:
+    get:
+      tags:
+        - Sync Admin
+      summary: The syncs in progress for an API key
+      description: |
+        One entry per device that is syncing, oldest first; an empty list when none is. A sync
+        opens and closes as an entry of the sync history does, and a device that has been quiet
+        for two minutes is left out until its next request. Progress is kept in memory only
+        and is lost when the server restarts. Syncs made with the deprecated v1 protocol are not
+        listed. The route is cheap enough to poll every second.
+      operationId: listSyncProgress
+      security:
+        - CookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ApiKeyPath'
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [syncs]
+                properties:
+                  syncs:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/SyncProgress'
+        '401':
+          description: Unauthorized
+        '404':
+          description: No such API key
+        '500':
+          description: Internal server error
+  /sync/admin/{apikey}/history/{id}/restore:
+    post:
+      tags:
+        - Sync Admin
+      summary: Roll back to a previous sync payload
+      description: |
+        Makes the history entry the current payload under a new ETag. Devices holding the
+        old ETag get `412` on their next `If-Match` upload and re-sync.
+      operationId: restoreSyncHistory
+      security:
+        - CookieAuth: []
+      parameters:
+        - $ref: '#/components/parameters/ApiKeyPath'
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: integer
+      responses:
+        '200':
+          description: Restored
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  etag:
+                    type: string
+        '400':
+          description: Invalid id
+        '401':
+          description: Unauthorized
+        '404':
+          description: Unknown history entry
+        '500':
+          description: Internal server error
+  /updates/latest:
+    get:
+      summary: Get the latest release information
+      description: Get the latest release information
+      operationId: getLatestRelease
+      tags:
+        - Updates
+      responses:
+        '200':
+          description: Latest release information
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Release'
+        '204':
+          description: No latest release information available
+  /updates/check:
+    get:
+      summary: Check for updates
+      description: Check for updates
+      operationId: checkUpdates
+      tags:
+        - Updates
+      responses:
+        '204':
+          description: Check for updates request was successful
+  /updates/status:
+    get:
+      summary: Get when the server last checked for updates
+      description: Get when the server last completed a check for a newer release
+      operationId: getUpdateStatus
+      tags:
+        - Updates
+      responses:
+        '200':
+          description: Update check status
+          content:
+            application/json:
+              schema:
+                type: object
+                required:
+                  - checked_at
+                properties:
+                  checked_at:
+                    type: string
+                    format: date-time
+                    nullable: true
+                    description: Time of the last completed check, or null when none has completed since the server started
+tags:
+  - name: Authentication
+    description: Authentication endpoints
+  - name: API Keys
+    description: API Key endpoints
+  - name: Health Check
+    description: Health check endpoints
+  - name: Configuration
+    description: Configuration endpoints
+  - name: Logs
+    description: Log endpoints
+  - name: Notifications
+    description: Notification endpoints
+  - name: Updates
+    description: Update endpoints
+  - name: Changelog
+    description: Release notes shown in the web UI
+  - name: Preferences
+    description: Web UI appearance saved with the account
+  - name: Sync
+    description: Protocol v1 sync endpoints (deprecated, still supported)
+  - name: Sync v2
+    description: Protocol v2 sync endpoints (server-side merge, delta sync)
+  - name: Sync Admin
+    description: Sync inspection endpoints used by the web UI (session)
+
+components:
+  securitySchemes:
+    ApiKeyAuth:
+      type: apiKey
+      in: header
+      name: X-API-Token
+    CookieAuth:
+      type: apiKey
+      in: cookie
+      name: user_session
+  parameters:
+    ApiKeyPath:
+      name: apikey
+      in: path
+      required: true
+      schema:
+        type: string
+    IfNoneMatch:
+      name: If-None-Match
+      in: header
+      required: false
+      schema:
+        type: string
+      description: ETag from a previous response
+    IfMatch:
+      name: If-Match
+      in: header
+      required: false
+      schema:
+        type: string
+      description: ETag the client last saw
+    DeviceId:
+      name: X-Device-ID
+      in: header
+      required: false
+      schema:
+        type: string
+      description: Stable identifier of the client device (optional, used for the device list)
+    DeviceName:
+      name: X-Device-Name
+      in: header
+      required: false
+      schema:
+        type: string
+      description: Human readable device name (optional)
+    AppName:
+      name: X-App-Name
+      in: header
+      required: false
+      schema:
+        type: string
+        maxLength: 64
+      description: |
+        Name of the client app, for example `TachiyomiSY` (optional). Untrusted: the server trims
+        it, drops control characters and cuts it to 64 characters. When empty or absent the stored
+        value is kept.
+    AppVersion:
+      name: X-App-Version
+      in: header
+      required: false
+      schema:
+        type: string
+        maxLength: 64
+      description: |
+        Version of the client app, for example `1.12.0` (optional). Handled like `X-App-Name`.
+  schemas:
+    APIKey:
+      type: object
+      properties:
+        name:
+          type: string
+        key:
+          type: string
+        scopes:
+          type: array
+          items:
+            type: string
+        created_at:
+          type: string
+          format: date-time
+      required:
+        - name
+        - key
+        - scopes
+        - created_at
+    User:
+      type: object
+      properties:
+        username:
+          type: string
+        password:
+          type: string
+      required:
+        - username
+        - password
+    AuthCapabilities:
+      type: object
+      properties:
+        passkeys:
+          type: boolean
+      required:
+        - passkeys
+    Passkey:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+        last_used_at:
+          type: string
+          format: date-time
+          nullable: true
+      required:
+        - id
+        - name
+        - created_at
+    RegisterPasskeyRequest:
+      type: object
+      properties:
+        name:
+          type: string
+          maxLength: 64
+        current_password:
+          type: string
+          writeOnly: true
+      required:
+        - name
+        - current_password
+    Appearance:
+      type: object
+      properties:
+        color_theme:
+          type: string
+          description: Slug of the colour theme, or an empty string when none was saved.
+          example: sakura
+        mode:
+          type: string
+          enum:
+            - ''
+            - light
+            - dark
+            - system
+          description: Colour mode, or an empty string when none was saved.
+      required:
+        - color_theme
+        - mode
+    AppearanceUpdate:
+      type: object
+      minProperties: 1
+      properties:
+        color_theme:
+          type: string
+          pattern: '^[a-z0-9-]{1,32}$'
+          example: sakura
+        mode:
+          type: string
+          enum:
+            - light
+            - dark
+            - system
+    ChangePasswordRequest:
+      type: object
+      properties:
+        current_password:
+          type: string
+          writeOnly: true
+        new_password:
+          type: string
+          minLength: 8
+          writeOnly: true
+        revoke_passkeys:
+          type: boolean
+          default: false
+          description: Also remove every registered passkey. Passkeys are kept by default.
+      required:
+        - current_password
+        - new_password
+    ConfigJson:
+      type: object
+      properties:
+        host:
+          type: string
+        port:
+          type: integer
+        log_level:
+          type: string
+        log_path:
+          type: string
+        log_max_size:
+          type: integer
+        log_max_backups:
+          type: integer
+        base_url:
+          type: string
+        check_for_updates:
+          type: boolean
+        version:
+          type: string
+        commit:
+          type: string
+        date:
+          type: string
+        network_addresses:
+          type: array
+          maxItems: 3
+          items:
+            type: string
+          description: >-
+            Private IPv4 addresses of this computer that a phone on the same network could use, most likely
+            first. Empty inside a container or when none are found.
+        database_type:
+          type: string
+          enum: [sqlite, postgres]
+          description: The database the server stores its data in.
+        public_url:
+          type: string
+          description: >-
+            The `publicUrl` setting: the address of the web UI that notifications link back to. Empty when it
+            is not set. Read-only.
+    ConfigUpdate:
+      type: object
+      properties:
+        check_for_updates:
+          type: boolean
+        log_level:
+          type: string
+        log_path:
+          type: string
+    LogfilesResponse:
+      type: object
+      properties:
+        files:
+          type: array
+          items:
+            $ref: '#/components/schemas/LogFile'
+        count:
+          type: integer
+    LogFile:
+      type: object
+      properties:
+        filename:
+          type: string
+        size_bytes:
+          type: integer
+        size:
+          type: string
+        updated_at:
+          type: string
+          format: date-time
+    Notification:
+      type: object
+      properties:
+        id:
+          type: integer
+        name:
+          type: string
+        type:
+          type: string
+          enum:
+            - DISCORD
+            - NOTIFIARR
+            - IFTTT
+            - JOIN
+            - MATTERMOST
+            - MATRIX
+            - PUSH_BULLET
+            - PUSHOVER
+            - ROCKETCHAT
+            - SLACK
+            - TELEGRAM
+            - NTFY
+            - WEBHOOK
+        enabled:
+          type: boolean
+        events:
+          type: array
+          items:
+            type: string
+            enum:
+              - SERVER_UPDATE_AVAILABLE
+              - SYNC_STARTED
+              - SYNC_SUCCESS
+              - SYNC_FAILED
+              - SYNC_ERROR
+              - SYNC_CANCELLED
+              - PASSWORD_CHANGED
+              - LOGIN_BLOCKED
+              - PASSKEY_ADDED
+              - TEST
+        token:
+          type: string
+        api_key:
+          type: string
+        webhook:
+          type: string
+        title:
+          type: string
+        icon:
+          type: string
+        username:
+          type: string
+        host:
+          type: string
+        password:
+          type: string
+        channel:
+          type: string
+        rooms:
+          type: string
+        targets:
+          type: string
+        devices:
+          type: string
+        quiet_routine:
+          type: boolean
+          default: false
+          description: >-
+            Deliver `SYNC_STARTED`, `SYNC_SUCCESS` and `SYNC_CANCELLED` without sound. Every other event
+            is delivered as usual. Left out of a request, it is off.
+        created_at:
+          type: string
+          format: date-time
+        updated_at:
+          type: string
+          format: date-time
+    Changelog:
+      type: object
+      required:
+        - current_version
+        - releases
+      properties:
+        current_version:
+          type: string
+          description: The version this server runs
+          example: 1.8.1
+        releases:
+          type: array
+          description: Released versions, newest first
+          items:
+            $ref: '#/components/schemas/ChangelogRelease'
+    ChangelogRelease:
+      type: object
+      required:
+        - version
+        - date
+        - entries
+      properties:
+        version:
+          type: string
+          example: 1.8.1
+        date:
+          type: string
+          format: date
+          example: '2026-12-03'
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/ChangelogEntry'
+    ChangelogEntry:
+      type: object
+      required:
+        - type
+        - text
+        - author
+        - pr
+        - first_contribution
+      properties:
+        type:
+          type: string
+          enum:
+            - feature
+            - fix
+            - docs
+            - internal
+        text:
+          type: string
+          description: One paragraph of plain text, at most 300 characters, written for the person running the server
+        author:
+          type: string
+          description: GitHub login of the author, empty when unknown
+        pr:
+          type: integer
+          description: Pull request number, 0 when unknown
+        first_contribution:
+          type: boolean
+          description: True when the author has no entry in an earlier release
+    Release:
+      type: object
+      properties:
+        tag_name:
+          type: string
+          description: The tag name of the release
+        name:
+          type: string
+          description: The name of the release
+        body:
+          type: string
+          description: The description of the release
+        published_at:
+          type: string
+          format: date-time
+          description: The publication date and time of the release
+        assets:
+          type: array
+          items:
+            $ref: '#/components/schemas/Asset'
+    Asset:
+      type: object
+      properties:
+        name:
+          type: string
+          description: The name of the asset
+        size:
+          type: integer
+          format: int64
+          description: The size of the asset in bytes
+        browser_download_url:
+          type: string
+          description: The download URL for the asset
+    SyncStatus:
+      type: object
+      properties:
+        last_synced_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: Last successful upload
+        last_event_at:
+          type: string
+          format: date-time
+          nullable: true
+        last_event:
+          type: string
+        last_status:
+          type: string
+          enum: ['', running, success, error, cancelled]
+        last_device:
+          type: string
+        last_message:
+          type: string
+        data_size:
+          type: integer
+          format: int64
+          description: Size of the stored payload in bytes
+        data_updated_at:
+          type: string
+          format: date-time
+          nullable: true
+        payload_due_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: When the stored payload is next rebuilt; stays at the scheduled time while that rebuild runs. Null while the stored payload is current.
+        payload_interval_seconds:
+          type: integer
+          format: int64
+          description: Shortest time between two rebuilds of the stored payload
+        syncing:
+          type: integer
+          description: Syncs in progress for the key; see `/sync/admin/{apikey}/progress`
+    SyncDevice:
+      type: object
+      properties:
+        id:
+          type: integer
+        device_id:
+          type: string
+        device_name:
+          type: string
+          description: The name the device reports in `X-Device-Name`; the latest non-empty value wins
+        display_name:
+          type: string
+          description: Name set by the user with `PATCH /sync/admin/{apikey}/devices/{id}`; empty when unset. Sync requests never change it
+        app_name:
+          type: string
+          description: Client app name from `X-App-Name`; empty when the device never sent one
+        app_version:
+          type: string
+          description: Client app version from `X-App-Version`; empty when the device never sent one
+        last_seen:
+          type: string
+          format: date-time
+        last_event:
+          type: string
+        last_status:
+          type: string
+        last_message:
+          type: string
+        created_at:
+          type: string
+          format: date-time
+    SyncHistoryEntry:
+      type: object
+      properties:
+        id:
+          type: integer
+        etag:
+          type: string
+        size:
+          type: integer
+          format: int64
+        created_at:
+          type: string
+          format: date-time
+    SyncProgress:
+      type: object
+      required:
+        - device_id
+        - device_name
+        - kind
+        - stage
+        - parts
+        - upload
+        - bytes_received
+        - uploaded_items
+        - sent_items
+        - started_at
+      properties:
+        device_id:
+          type: string
+        device_name:
+          type: string
+          description: The name a user gave the device when set, else the name it reported
+        kind:
+          type: string
+          enum: [full, delta]
+        stage:
+          type: string
+          enum: [waiting, receiving, merging, sending]
+          description: >-
+            `receiving` while a merge request's body arrives, `merging` while the server applies it,
+            `sending` while the answer goes back, `waiting` between requests. With several parts in
+            flight it is the furthest of their stages.
+        parts:
+          type: object
+          nullable: true
+          description: Null unless the sync uses `X-Sync-Part`
+          required: [done, total]
+          properties:
+            done:
+              type: integer
+              description: Distinct parts answered so far
+            total:
+              type: integer
+        upload:
+          type: object
+          description: The merge requests in flight
+          required: [received, expected]
+          properties:
+            received:
+              type: integer
+              format: int64
+            expected:
+              type: integer
+              format: int64
+              description: From `Content-Length`; 0 when a length is unknown
+        bytes_received:
+          type: integer
+          format: int64
+          description: Bytes of the uploads merged so far, the figure the sync history records
+        uploaded_items:
+          type: integer
+        sent_items:
+          type: integer
+        started_at:
+          type: string
+          format: date-time
+    SyncLogPage:
+      type: object
+      required: [entries, next_before]
+      properties:
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/SyncLogEntry'
+        next_before:
+          type: integer
+          format: int64
+          nullable: true
+          description: Pass as `before` for the next page; null on the last page
+    SyncLogEntry:
+      type: object
+      properties:
+        id:
+          type: integer
+          format: int64
+        device_id:
+          type: string
+        device_name:
+          type: string
+          description: The name a user gave the device when set, else the name the device reported at the time
+        protocol:
+          type: string
+          description: "`v2`"
+        kind:
+          type: string
+          enum: [full, delta]
+          description: "`full` when any request of the sync was a full sync or a part of one"
+        status:
+          type: string
+          enum: [success, failed, error, cancelled, unreported]
+        message:
+          type: string
+          description: The device's message for `failed` and `error`, cut to 500 characters; empty otherwise
+        started_at:
+          type: string
+          format: date-time
+        finished_at:
+          type: string
+          format: date-time
+          description: When the closing event arrived; the last request for `unreported`
+        duration_ms:
+          type: integer
+          format: int64
+        uploaded_items:
+          type: integer
+          description: Items in the merge request bodies
+        sent_items:
+          type: integer
+          description: Items another device changed that a delta returned, or every item in the answers of a full sync
+        bytes_received:
+          type: integer
+          format: int64
+          description: Bytes of the merge request bodies as received
+        changes:
+          $ref: '#/components/schemas/SyncChanges'
+    SyncChanges:
+      type: object
+      description: |
+        What the merges and deletions of the sync applied to the stored library. `added`
+        counts items that were new or deleted before, `changed` items that existed,
+        `removed` applied deletions. `chapters_read` and `categories_renamed` are subsets of
+        the changed counts.
+      properties:
+        manga_added: { type: integer }
+        manga_changed: { type: integer }
+        manga_removed: { type: integer }
+        chapters_added: { type: integer }
+        chapters_changed: { type: integer }
+        chapters_removed: { type: integer }
+        chapters_read: { type: integer }
+        categories_added: { type: integer }
+        categories_changed: { type: integer }
+        categories_removed: { type: integer }
+        categories_renamed: { type: integer }
+        history_changed: { type: integer }
+        other_changed: { type: integer }
+    SyncEventRequest:
+      type: object
+      description: Body for reporting a device sync event (POST /sync/event)
+      required:
+        - event
+      properties:
+        event:
+          type: string
+          enum:
+            - SYNC_STARTED
+            - SYNC_SUCCESS
+            - SYNC_FAILED
+            - SYNC_ERROR
+            - SYNC_CANCELLED
+          description: The sync event type reported by the device
+        device_id:
+          type: string
+          description: Optional stable identifier of the device (the `X-Device-ID` header takes precedence)
+        device_name:
+          type: string
+          description: Optional name of the device that triggered the sync
+        message:
+          type: string
+          description: Optional detail (e.g. error message for SYNC_FAILED, reason for SYNC_CANCELLED)
