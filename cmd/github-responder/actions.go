@@ -38,9 +38,10 @@ func execArgs(env []string, args ...string) responder.HookHandler {
 		cmdArgs = append(cmdArgs, eventType, deliveryID)
 		input := bytes.NewBuffer(payload)
 
-		// actions run after the response is sent, when the request context is
-		// already cancelled, so don't let that cancellation kill the command
-		c := exec.CommandContext(context.WithoutCancel(ctx), name, cmdArgs...)
+		// the context is scoped to the executor (not the HTTP request), so the
+		// command keeps running after the response is sent, but is killed if
+		// the shutdown grace period is exceeded
+		c := exec.CommandContext(ctx, name, cmdArgs...)
 		c.Env = resolveEnv(env)
 		slog.DebugContext(ctx, "Received event, executing command",
 			"size", len(payload),

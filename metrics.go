@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"strings"
+	"sync"
 
 	"github.com/justinas/alice"
 	"github.com/prometheus/client_golang/prometheus"
@@ -64,15 +65,78 @@ var (
 			Objectives: sumObjectives,
 		}, httpLabels),
 	}
+
+	// deliveriesTotal counts webhook deliveries by outcome:
+	// "executed" (new delivery, actions dispatched), "duplicate" (same
+	// delivery ID already seen within the dedup window), "invalid" (signature
+	// validation failed) and "rejected" (shutting down).
+	deliveriesTotal = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "responder",
+		Name:      "deliveries_total",
+		Help:      "Webhook deliveries by outcome.",
+	}, []string{"result"})
+
+	// dedupRecords is the number of delivery IDs currently held in the
+	// dedup window (bounded by DEDUP_MAX_ENTRIES).
+	dedupRecords = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "responder",
+		Name:      "dedup_records",
+		Help:      "Delivery IDs currently tracked for deduplication.",
+	})
+
+	dedupDuplicatesTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: "responder",
+		Name:      "dedup_duplicates_total",
+		Help:      "Duplicate deliveries suppressed by the dedup window.",
+	})
+
+	dedupEvictedTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: "responder",
+		Name:      "dedup_evicted_total",
+		Help:      "Dedup records evicted because the record limit was reached.",
+	})
+
+	dedupExpiredTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: "responder",
+		Name:      "dedup_expired_total",
+		Help:      "Dedup records expired after the dedup window elapsed.",
+	})
+
+	// actionsInflight is the number of hook handlers currently running.
+	actionsInflight = prometheus.NewGauge(prometheus.GaugeOpts{
+		Namespace: "responder",
+		Name:      "actions_inflight",
+		Help:      "Hook handlers (commands) currently running.",
+	})
+
+	actionsKilledTotal = prometheus.NewCounter(prometheus.CounterOpts{
+		Namespace: "responder",
+		Name:      "actions_killed_total",
+		Help:      "Handlers terminated because the shutdown grace period was exceeded.",
+	})
+
+	registerMetricsOnce sync.Once
 )
 
 func initMetrics() {
-	o := make([]prometheus.Collector, 0, len(observers))
-	for _, m := range observers {
-		o = append(o, m)
-	}
+	registerMetricsOnce.Do(func() {
+		o := make([]prometheus.Collector, 0, len(observers)+7)
+		for _, m := range observers {
+			o = append(o, m)
+		}
 
-	MetricsRegisterer.MustRegister(o...)
+		o = append(o,
+			deliveriesTotal,
+			dedupRecords,
+			dedupDuplicatesTotal,
+			dedupEvictedTotal,
+			dedupExpiredTotal,
+			actionsInflight,
+			actionsKilledTotal,
+		)
+
+		MetricsRegisterer.MustRegister(o...)
+	})
 }
 
 func instrumentHTTP(handler string) alice.Chain {
