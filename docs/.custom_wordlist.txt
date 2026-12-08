@@ -1,0 +1,22 @@
+# Leave a blank line at the end of this file to support concatenation
+autostart
+autostarting
+backoff
+boolean
+Drepper
+idempotently
+liveness
+mkdir
+ns
+runit
+replan
+stdout
+subcommands
+supervisord
+systemd
+UIDs
+Ulrich
+Utils
+NSS
+SSSD
+LDAP

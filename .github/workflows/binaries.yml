@@ -1,0 +1,202 @@
+name: Binaries
+
+on:
+  pull_request:
+    branches: [master]
+  workflow_call:
+    inputs:
+      release-tag:
+        description: >-
+          Tag of the (possibly draft) GitHub release to check out, build,
+          and upload binaries to. If empty, binaries are still built for
+          validation but not uploaded anywhere.
+        required: false
+        type: string
+        default: ""
+      skip-amd64:
+        required: false
+        type: boolean
+        default: false
+      skip-arm64:
+        required: false
+        type: boolean
+        default: false
+      skip-armv6:
+        required: false
+        type: boolean
+        default: false
+      skip-ppc64le:
+        required: false
+        type: boolean
+        default: false
+      skip-riscv64:
+        required: false
+        type: boolean
+        default: false
+      skip-s390x:
+        required: false
+        type: boolean
+        default: false
+
+permissions: {}
+
+jobs:
+  # Computes which goarch values actually need a build/upload this run,
+  # before any build runners are spun up. This accounts for skip-<arch>
+  # inputs and (idempotency) architectures whose archive is already attached
+  # to the release, so a build runner never gets allocated just to discover
+  # it has nothing to do.
+  plan:
+    runs-on: ubuntu-latest
+    # contents: write (not just read) is required for `gh release view` to
+    # see a draft release -- drafts are only visible to callers with push
+    # access to the repo.
+    permissions:
+      contents: write
+    outputs:
+      goarch: ${{ steps.plan.outputs.goarch }}
+    steps:
+      - name: Compute architectures to build
+        id: plan
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ inputs.release-tag }}
+          EVENT_NAME: ${{ github.event_name }}
+          SKIP_AMD64: ${{ inputs.skip-amd64 }}
+          SKIP_ARM64: ${{ inputs.skip-arm64 }}
+          SKIP_ARMV6: ${{ inputs.skip-armv6 }}
+          SKIP_PPC64LE: ${{ inputs.skip-ppc64le }}
+          SKIP_RISCV64: ${{ inputs.skip-riscv64 }}
+          SKIP_S390X: ${{ inputs.skip-s390x }}
+        run: |
+          set -eu
+
+          # Pull request runs are just a test to check that everything
+          # still compiles, so amd64 and arm64 are sufficient.
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            CANDIDATES=(amd64 arm64)
+          else
+            CANDIDATES=(amd64 arm64 armv6 ppc64le riscv64 s390x)
+          fi
+
+          declare -A SKIP=(
+            [amd64]="$SKIP_AMD64"     [arm64]="$SKIP_ARM64"
+            [armv6]="$SKIP_ARMV6"     [ppc64le]="$SKIP_PPC64LE"
+            [riscv64]="$SKIP_RISCV64" [s390x]="$SKIP_S390X"
+          )
+
+          SELECTED=()
+          for GOARCH in "${CANDIDATES[@]}"; do
+            if [[ "${SKIP[$GOARCH]}" == "true" ]]; then
+              echo "Architecture $GOARCH skipped via input."
+              continue
+            fi
+
+            if [[ -n "$TAG" ]]; then
+              # Match the GOARCH rewrite done in the build step, where
+              # armvN (e.g. armv6) becomes arm (with GOARM=N), so the
+              # archive name reflects "arm" rather than "armv6".
+              ARCHIVE_GOARCH="$GOARCH"
+              if [[ "$GOARCH" == armv* ]]; then
+                ARCHIVE_GOARCH=arm
+              fi
+
+              PATTERN="pebble_${TAG}_linux_${ARCHIVE_GOARCH}.tar.gz"
+              if gh release view "$TAG" --json assets --jq '.assets[].name' 2>/dev/null | grep -qxF "$PATTERN"; then
+                echo "Archive $PATTERN already attached to release $TAG, skipping $GOARCH."
+                continue
+              fi
+            fi
+
+            echo "Architecture $GOARCH will be built."
+            SELECTED+=("$GOARCH")
+          done
+
+          GOARCH_JSON=$(jq -nc '$ARGS.positional' --args "${SELECTED[@]}")
+          echo "Building for: ${SELECTED[*]:-<none>}"
+          echo "goarch=$GOARCH_JSON" >> "$GITHUB_OUTPUT"
+
+  create-binaries:
+    needs: [plan]
+    # Only runs at all if plan actually selected at least one architecture.
+    if: needs.plan.outputs.goarch != '[]'
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    strategy:
+      matrix:
+        goos: [linux]
+        goarch: ${{ fromJSON(needs.plan.outputs.goarch) }}
+
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7
+      with:
+        persist-credentials: false
+        fetch-depth: 0
+        ref: ${{ inputs.release-tag }}
+
+    - name: Set up Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+      with:
+        go-version-file: "go.mod"
+        cache: false
+
+    - name: Build binary and create archive
+      id: build
+      env:
+        GOOS: ${{ matrix.goos }}
+        GOARCH: ${{ matrix.goarch }}
+        CGO_ENABLED: "0"
+      run: |
+        echo Generating version file
+        go generate ./cmd
+
+        # If GOARCH is armvN (e.g. armv6, armv5), set GOARCH=arm and GOARM=N
+        if [[ "$GOARCH" == armv* ]]; then
+          export GOARM="${GOARCH#armv}"
+          export GOARCH=arm
+          echo Using GOARM=$GOARM
+        fi
+
+        echo Building for $GOOS $GOARCH
+        go build -trimpath -ldflags='-s -w' -o dist/build/pebble ./cmd/pebble
+
+        # Get version via "pebble version" to ensure it matches that exactly
+        PEBBLE_VERSION=$(GOOS=linux GOARCH=amd64 go run ./cmd/pebble version --client)
+
+        ARCHIVE_FILE=pebble_${PEBBLE_VERSION}_${GOOS}_${GOARCH}.tar.gz
+        echo Creating archive $ARCHIVE_FILE
+        cp COPYING dist/build
+        cp README.md dist/build
+        tar -czf dist/$ARCHIVE_FILE -C dist/build $(ls -A dist/build)
+
+        # Share variables with subsequent steps
+        echo "ARCHIVE_FILE=${ARCHIVE_FILE}" >>$GITHUB_OUTPUT
+        echo "PEBBLE_VERSION=${PEBBLE_VERSION}" >>$GITHUB_OUTPUT
+
+    - name: Attest build provenance
+      if: inputs.release-tag != ''
+      uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6  # v4.2.2
+      with:
+        subject-path: dist/${{ steps.build.outputs.ARCHIVE_FILE }}
+
+    - name: Upload archive as Actions artifact
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7
+      with:
+        name: ${{ steps.build.outputs.ARCHIVE_FILE }}
+        path: dist/${{ steps.build.outputs.ARCHIVE_FILE }}
+
+    - name: Upload archive to release
+      env:
+        ARCHIVE_FILE: ${{ steps.build.outputs.ARCHIVE_FILE }}
+        TAG: ${{ inputs.release-tag }}
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      if: inputs.release-tag != ''
+      run: |
+        echo Uploading $ARCHIVE_FILE to release $TAG
+        gh release upload "$TAG" "dist/$ARCHIVE_FILE"

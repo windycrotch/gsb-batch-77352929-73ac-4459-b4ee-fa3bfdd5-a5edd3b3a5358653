@@ -1,0 +1,10 @@
+_build/
+cmd/pebble/pebble
+*.swp
+*.swo
+.idea
+.vscode
+/pebble
+dist/
+*.test
+.workshop.lock
