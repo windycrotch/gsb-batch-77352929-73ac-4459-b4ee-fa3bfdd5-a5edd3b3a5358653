@@ -269,10 +269,14 @@ func (p *batchPoller[TTx]) processResult(ctx context.Context, iter *driver.Itera
 	store := p.client.driver.Store()
 	log := p.client.log()
 
-	// Check if run was cancelled before processing batch result
+	// Check if the run reached a terminal state (cancelled/failed/completed)
+	// before processing this batch result. A late result for a finalized run
+	// must be discarded entirely; the SQL state guards enforce this even if
+	// a cancel lands in the race window below.
 	run, runErr := store.GetRun(ctx, iter.RunID)
-	if runErr == nil && run != nil && run.State == string(RunStateCancelled) {
-		log.Info("run was cancelled, discarding batch result", "run_id", iter.RunID)
+	if runErr == nil && run != nil && RunState(run.State).IsTerminal() {
+		log.Info("run is terminal, discarding late batch result",
+			"run_id", iter.RunID, "state", run.State)
 		return nil
 	}
 
@@ -326,6 +330,16 @@ func (p *batchPoller[TTx]) processResult(ctx context.Context, iter *driver.Itera
 	if err != nil {
 		return fmt.Errorf("failed to get run: %w", err)
 	}
+
+	// Re-check the terminal state after building the result. A cancel or
+	// rescue convergence may have committed while we were decoding the batch
+	// payload; never create messages or transition a finalized run.
+	if run != nil && RunState(run.State).IsTerminal() {
+		log.Info("run became terminal while processing batch result, discarding",
+			"run_id", iter.RunID, "state", run.State)
+		return nil
+	}
+
 	messageParams.SessionID = run.SessionID
 
 	message, err := store.CreateMessage(ctx, messageParams)

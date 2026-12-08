@@ -890,21 +890,7 @@ func (c *Client[TTx]) CancelRun(ctx context.Context, runID uuid.UUID) error {
 
 	// If there was an active batch, cancel it asynchronously via API
 	if batchID != "" {
-		go func() {
-			_, cancelErr := c.anthropic.Messages.Batches.Cancel(context.Background(), batchID)
-			if cancelErr != nil {
-				c.log().Warn("failed to cancel batch API request",
-					"batch_id", batchID,
-					"run_id", runID,
-					"error", cancelErr,
-				)
-			} else {
-				c.log().Info("cancelled batch API request",
-					"batch_id", batchID,
-					"run_id", runID,
-				)
-			}
-		}()
+		c.cancelBatchAPIAsync(batchID, runID)
 	}
 
 	// Fetch updated run and notify waiters
@@ -915,6 +901,45 @@ func (c *Client[TTx]) CancelRun(ctx context.Context, runID uuid.UUID) error {
 
 	c.log().Info("run cancelled", "run_id", runID)
 	return nil
+}
+
+// batchCancelTimeout bounds best-effort calls to the Anthropic Batch Cancel
+// endpoint so the helper never leaves a goroutine blocked indefinitely.
+const batchCancelTimeout = 15 * time.Second
+
+// cancelBatchAPIAsync asks Anthropic to cancel a batch that belongs to a run
+// which has just been cancelled or superseded by rescue. The goroutine is
+// bounded and panic-recovered so shutdown/concurrency tests never accumulate
+// leaked goroutines; it only performs an HTTP API call and never writes to
+// the database (the run's terminal state is enforced in SQL).
+func (c *Client[TTx]) cancelBatchAPIAsync(batchID string, runID uuid.UUID) {
+	if batchID == "" {
+		return
+	}
+	go func() {
+		defer func() {
+			if rec := recover(); rec != nil {
+				c.log().Error("panic cancelling batch API request",
+					"batch_id", batchID, "run_id", runID, "panic", rec)
+			}
+		}()
+
+		ctx, cancel := context.WithTimeout(context.Background(), batchCancelTimeout)
+		defer cancel()
+
+		if _, cancelErr := c.anthropic.Messages.Batches.Cancel(ctx, batchID); cancelErr != nil {
+			c.log().Warn("failed to cancel batch API request",
+				"batch_id", batchID,
+				"run_id", runID,
+				"error", cancelErr,
+			)
+		} else {
+			c.log().Info("cancelled batch API request",
+				"batch_id", batchID,
+				"run_id", runID,
+			)
+		}
+	}()
 }
 
 // RegenerateRun re-creates a run that was previously cancelled or failed.

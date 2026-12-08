@@ -224,6 +224,16 @@ func (w *streamingWorker[TTx]) processResult(ctx context.Context, iter *driver.I
 	store := w.client.driver.Store()
 	log := w.client.log()
 
+	// Re-check terminal state before persisting a streamed result. The
+	// conditional SQL writes and the terminal guard trigger enforce the same
+	// invariant under the cancel/rescue race.
+	current, err := store.GetRun(ctx, iter.RunID)
+	if err == nil && current != nil && RunState(current.State).IsTerminal() {
+		log.Info("run is terminal, discarding streaming result",
+			"run_id", iter.RunID, "state", current.State)
+		return nil
+	}
+
 	now := time.Now()
 
 	// Build content blocks

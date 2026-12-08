@@ -1508,6 +1508,208 @@ $$ LANGUAGE plpgsql;
 
 COMMENT ON FUNCTION agentpg_get_stuck_runs IS 'Returns runs that are stuck in non-terminal states and eligible for rescue. Excludes runs with pending/running tool executions.';
 
+-- -----------------------------------------------------------------------------
+-- Retire in-flight work of a run that is being rescued or cancelled
+-- -----------------------------------------------------------------------------
+-- A rescued run is reset to 'pending' and reprocessed from scratch. Its stale
+-- iteration(s) may still be marked 'in_progress' (the dead worker crashed while
+-- the Batch API call was outstanding). We must stop the poller from picking
+-- those iterations up and from writing their late results back into the
+-- rescued run. Marking them 'ended' (superseded) removes them from
+-- agentpg_get_iterations_for_poll, and the terminal/state guards discard any
+-- result that does arrive.
+-- -----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION agentpg_retire_run_work(p_run_id UUID)
+RETURNS VOID AS $$
+BEGIN
+    UPDATE agentpg_iterations
+    SET batch_status = 'ended'::agentpg_batch_status,
+        batch_completed_at = COALESCE(batch_completed_at, NOW()),
+        completed_at = COALESCE(completed_at, NOW()),
+        error_type = 'rescued_superseded',
+        error_message = 'iteration superseded by automatic run rescue'
+    WHERE run_id = p_run_id
+      AND batch_status = 'in_progress';
+
+    -- Defensive: skip tool executions still pending/running. The stuck scan
+    -- normally excludes runs with such executions, but the state may have
+    -- changed between scan and rescue.
+    UPDATE agentpg_tool_executions
+    SET state = 'skipped'::agentpg_tool_execution_state,
+        completed_at = NOW()
+    WHERE run_id = p_run_id
+      AND state IN ('pending', 'running');
+END;
+$$ LANGUAGE plpgsql;
+
+COMMENT ON FUNCTION agentpg_retire_run_work IS 'Retires stale in-flight iterations and tool executions for a run being rescued, preventing late results from writing back.';
+
+-- -----------------------------------------------------------------------------
+-- Atomic bulk rescue scan (leader-only entry point)
+-- -----------------------------------------------------------------------------
+-- Performs the entire rescue decision for a batch of stuck runs inside ONE
+-- database function call. Each candidate row is locked with FOR UPDATE SKIP
+-- LOCKED for the duration of the function, so the eligibility check, the
+-- rescue counter increment and the state transition are atomic with respect to
+-- concurrent rescue scans and to CancelRun (which takes the same row lock).
+--
+-- For every stuck run:
+--   * rescue_attempts >= p_max_rescue_attempts  -> converge to 'failed' with
+--     error_type='rescue_exhausted' and a recorded reason (no infinite retry)
+--   * state='pending_tools' with all tools finished -> persist the tool_result
+--     message and return to 'pending' (same atomic transition as
+--     agentpg_complete_tools_and_continue_run), then count the rescue
+--   * batch/streaming active states -> retire stale iterations, reset to
+--     'pending' (claimable again) and increment rescue_attempts exactly once
+--
+-- Returns one row per processed run with the action taken. The Go rescuer
+-- uses this set-based path so a 200-run scan is a single round trip and every
+-- run is counted at most once per scan round.
+--
+-- USAGE:
+--   SELECT * FROM agentpg_rescue_stuck_runs('5 minutes', 3, 200);
+-- -----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION agentpg_rescue_stuck_runs(
+    p_timeout INTERVAL DEFAULT '5 minutes',
+    p_max_rescue_attempts INTEGER DEFAULT 3,
+    p_limit INTEGER DEFAULT 200
+) RETURNS TABLE (
+    out_run_id UUID,
+    out_action TEXT,
+    out_attempts INTEGER,
+    out_state agentpg_run_state
+) AS $$
+DECLARE
+    v_rec RECORD;
+    v_new_attempts INTEGER;
+    v_session_id UUID;
+    v_blocks JSONB;
+BEGIN
+    FOR v_rec IN
+        SELECT r.id,
+               r.session_id,
+               r.state,
+               r.rescue_attempts
+        FROM agentpg_runs r
+        WHERE r.state IN (
+                'batch_submitting', 'batch_pending', 'batch_processing',
+                'streaming', 'pending_tools'
+              )
+          AND r.claimed_at IS NOT NULL
+          AND r.claimed_at < NOW() - p_timeout
+          -- Don't rescue runs that still have live tool work
+          AND NOT EXISTS (
+              SELECT 1 FROM agentpg_tool_executions te
+              WHERE te.run_id = r.id
+                AND te.state IN ('pending', 'running')
+          )
+        ORDER BY r.claimed_at ASC
+        LIMIT p_limit
+        FOR UPDATE OF r SKIP LOCKED
+    LOOP
+        IF v_rec.rescue_attempts >= p_max_rescue_attempts THEN
+            -- Cap reached: converge to a terminal failure with a recorded
+            -- reason. The conditional WHERE and the terminal guard trigger
+            -- ensure a concurrent cancel wins.
+            UPDATE agentpg_runs
+            SET state = 'failed'::agentpg_run_state,
+                previous_state = v_rec.state,
+                error_type = 'rescue_exhausted',
+                error_message = format(
+                    'run remained stuck after %s rescue attempt(s); maximum %s reached, automatic rescue stopped',
+                    v_rec.rescue_attempts, p_max_rescue_attempts),
+                finalized_at = NOW()
+            WHERE id = v_rec.id
+              AND state NOT IN ('completed', 'cancelled', 'failed');
+
+            IF FOUND THEN
+                PERFORM agentpg_retire_run_work(v_rec.id);
+                v_new_attempts := v_rec.rescue_attempts;
+                RETURN QUERY SELECT v_rec.id,
+                    'failed_exhausted'::TEXT, v_new_attempts, 'failed'::agentpg_run_state;
+            ELSE
+                RETURN QUERY SELECT v_rec.id,
+                    'skipped'::TEXT, v_rec.rescue_attempts, v_rec.state;
+            END IF;
+
+        ELSIF v_rec.state = 'pending_tools' THEN
+            -- Missed tool-completion continuation: reconstruct the
+            -- tool_result message from the finished executions and atomically
+            -- move the run back to pending, exactly like the tool worker path.
+            SELECT session_id INTO v_session_id
+            FROM agentpg_runs WHERE id = v_rec.id;
+
+            SELECT COALESCE(jsonb_agg(
+                jsonb_build_object(
+                    'type', 'tool_result',
+                    'tool_result_for_use_id', te.tool_use_id,
+                    'tool_content', COALESCE(NULLIF(te.tool_output, ''), te.error_message, ''),
+                    'is_error', te.is_error
+                ) ORDER BY te.created_at, te.id
+            ), '[]'::jsonb)
+            INTO v_blocks
+            FROM agentpg_tool_executions te
+            WHERE te.run_id = v_rec.id
+              AND te.iteration_id = (SELECT r2.current_iteration_id FROM agentpg_runs r2 WHERE r2.id = v_rec.id)
+              AND te.state IN ('completed', 'failed', 'skipped');
+
+            PERFORM agentpg_complete_tools_and_continue_run(
+                v_session_id, v_rec.id, v_blocks
+            );
+
+            -- Count the rescue only if the continuation actually moved the run
+            -- back to pending (a concurrent worker may have done it first).
+            UPDATE agentpg_runs
+            SET rescue_attempts = rescue_attempts + 1,
+                last_rescue_at = NOW()
+            WHERE id = v_rec.id
+              AND state = 'pending';
+
+            IF FOUND THEN
+                v_new_attempts := v_rec.rescue_attempts + 1;
+                RETURN QUERY SELECT v_rec.id,
+                    'continued_tools'::TEXT, v_new_attempts, 'pending'::agentpg_run_state;
+            ELSE
+                SELECT r.state INTO v_rec.state FROM agentpg_runs r WHERE r.id = v_rec.id;
+                RETURN QUERY SELECT v_rec.id,
+                    'skipped'::TEXT, v_rec.rescue_attempts, v_rec.state;
+            END IF;
+
+        ELSE
+            -- Batch/streaming active state: retire stale API work and return
+            -- the run to the claimable pending state with exactly one count.
+            PERFORM agentpg_retire_run_work(v_rec.id);
+
+            UPDATE agentpg_runs
+            SET state = 'pending'::agentpg_run_state,
+                previous_state = v_rec.state,
+                claimed_by_instance_id = NULL,
+                claimed_at = NULL,
+                started_at = NULL,
+                finalized_at = NULL,
+                rescue_attempts = rescue_attempts + 1,
+                last_rescue_at = NOW()
+            WHERE id = v_rec.id
+              AND state IN (
+                  'batch_submitting', 'batch_pending', 'batch_processing', 'streaming'
+              );
+
+            IF FOUND THEN
+                v_new_attempts := v_rec.rescue_attempts + 1;
+                RETURN QUERY SELECT v_rec.id,
+                    'rescued'::TEXT, v_new_attempts, 'pending'::agentpg_run_state;
+            ELSE
+                SELECT r.state INTO v_rec.state FROM agentpg_runs r WHERE r.id = v_rec.id;
+                RETURN QUERY SELECT v_rec.id,
+                    'skipped'::TEXT, v_rec.rescue_attempts, v_rec.state;
+            END IF;
+        END IF;
+    END LOOP;
+END;
+$$ LANGUAGE plpgsql;
+
+COMMENT ON FUNCTION agentpg_rescue_stuck_runs IS 'Atomic leader-only bulk rescue: resets stuck runs to pending, continues missed tool results, or converges cap-exhausted runs to failed with a reason. Race-safe with cancel via row locks.';
+
 -- =============================================================================
 -- NOTIFICATION TRIGGERS
 -- =============================================================================
@@ -1579,6 +1781,45 @@ CREATE TRIGGER agentpg_trg_run_state_change
     AFTER UPDATE ON agentpg_runs
     FOR EACH ROW
     EXECUTE FUNCTION agentpg_notify_run_state_change();
+
+-- -----------------------------------------------------------------------------
+-- Terminal run state immutability guard
+-- -----------------------------------------------------------------------------
+-- Once a run reaches a terminal state (completed / cancelled / failed) it is
+-- the single source of truth for that run. Any later writer — a late Batch
+-- API result, a tool result arriving after cancel, or a rescue scan racing
+-- with cancellation — must NOT move the row back to an active state or to a
+-- different terminal state.
+--
+-- The BEFORE trigger skips (RETURN NULL) any UPDATE that attempts to change
+-- the state of an already-terminal run. Conditional UPDATEs in the Go store
+-- and in the atomic functions provide the same guarantee for rows that are
+-- still non-terminal at statement start; this trigger is the backstop for
+-- every writer, including raw SQL and older driver code.
+--
+-- Cancellation and rescue are serialized on the run row lock: whichever
+-- transaction locks the row first linearizes the final state, and the
+-- conditional transitions make "cancel wins" hold whenever the cancel
+-- transition is the one that commits first.
+-- -----------------------------------------------------------------------------
+CREATE OR REPLACE FUNCTION agentpg_guard_terminal_run()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF OLD.state IN ('completed', 'cancelled', 'failed')
+       AND NEW.state IS DISTINCT FROM OLD.state THEN
+        RAISE NOTICE 'agentpg: ignoring forbidden terminal-state transition for run %: % -> %',
+            OLD.id, OLD.state, NEW.state;
+        RETURN NULL;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS agentpg_trg_run_terminal_guard ON agentpg_runs;
+CREATE TRIGGER agentpg_trg_run_terminal_guard
+    BEFORE UPDATE ON agentpg_runs
+    FOR EACH ROW
+    EXECUTE FUNCTION agentpg_guard_terminal_run();
 
 -- -----------------------------------------------------------------------------
 -- Tool execution created notification
@@ -1792,7 +2033,22 @@ DECLARE
     v_param JSONB;
     v_exec agentpg_tool_executions;
     v_max_attempts INTEGER;
+    v_run_state agentpg_run_state;
 BEGIN
+    -- Lock the run and reject late results for a run that already reached a
+    -- terminal state (e.g. cancelled while the Batch result was in flight).
+    -- Returning no rows means no tool executions are created and the run
+    -- state is never moved back to an active/terminal state.
+    SELECT state INTO v_run_state
+    FROM agentpg_runs
+    WHERE id = p_run_id
+    FOR UPDATE;
+
+    IF v_run_state IS NULL
+       OR v_run_state IN ('completed', 'cancelled', 'failed') THEN
+        RETURN;
+    END IF;
+
     -- Create all tool executions
     FOR v_param IN SELECT * FROM jsonb_array_elements(p_tool_params)
     LOOP
@@ -1816,7 +2072,8 @@ BEGIN
         RETURN NEXT v_exec;
     END LOOP;
 
-    -- Update run state atomically
+    -- Update run state atomically. The terminal guard keeps a concurrent
+    -- cancel/resolution from being overwritten.
     UPDATE agentpg_runs
     SET state = p_new_state,
         previous_state = state,
@@ -1833,13 +2090,14 @@ BEGIN
                 COALESCE((p_run_updates->>'finalized_at')::TIMESTAMPTZ, NOW())
             ELSE finalized_at
         END
-    WHERE id = p_run_id;
+    WHERE id = p_run_id
+      AND state NOT IN ('completed', 'cancelled', 'failed');
 
     RETURN;
 END;
 $$ LANGUAGE plpgsql;
 
-COMMENT ON FUNCTION agentpg_create_tool_executions_and_update_run IS 'Atomically creates tool executions and updates run state. Prevents partial state on crash.';
+COMMENT ON FUNCTION agentpg_create_tool_executions_and_update_run IS 'Atomically creates tool executions and updates run state. Prevents partial state on crash and discards late writes for terminal runs (cancel wins).';
 
 -- -----------------------------------------------------------------------------
 -- Complete tools and continue run atomically
@@ -1972,7 +2230,18 @@ BEGIN
         previous_state = v_run.state,
         finalized_at = NOW(),
         error_message = 'Run cancelled by user'
-    WHERE id = p_run_id;
+    WHERE id = p_run_id
+      AND state NOT IN ('completed', 'cancelled', 'failed');
+
+    -- Stop batch polling for this run's in-flight iterations. The batch_id
+    -- for the asynchronous Anthropic cancellation was captured above before
+    -- this update. Marking iterations 'canceling' removes them from
+    -- agentpg_get_iterations_for_poll (which only selects 'in_progress'), so
+    -- late poll/result processing cannot write back into the cancelled run.
+    UPDATE agentpg_iterations
+    SET batch_status = 'canceling'::agentpg_batch_status
+    WHERE run_id = p_run_id
+      AND batch_status = 'in_progress';
 
     -- Skip all pending/running tool executions for this run
     UPDATE agentpg_tool_executions

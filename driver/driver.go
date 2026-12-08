@@ -138,6 +138,8 @@ type Store[TTx any] interface {
 
 	// RescueRun resets a stuck run to pending state for reprocessing.
 	// Increments rescue_attempts and sets last_rescue_at.
+	// The transition is conditional: terminal runs (e.g. cancelled concurrently)
+	// are left untouched.
 	RescueRun(ctx context.Context, id uuid.UUID) error
 
 	// Message operations
@@ -190,6 +192,44 @@ type Store[TTx any] interface {
 	GetCompactionEvents(ctx context.Context, sessionID uuid.UUID, limit int) ([]*CompactionEvent, error)
 	// GetCompactionStats returns aggregate statistics for all compaction events.
 	GetCompactionStats(ctx context.Context) (*CompactionStats, error)
+}
+
+// Rescue action labels returned by BulkRescueStore.RescueStuckRuns.
+const (
+	// RescueActionRescued means a batch/streaming stuck run was reset to pending.
+	RescueActionRescued = "rescued"
+	// RescueActionContinuedTools means a pending_tools run's missed tool
+	// continuation was completed and the run returned to pending.
+	RescueActionContinuedTools = "continued_tools"
+	// RescueActionFailedExhausted means the run reached the max rescue attempts
+	// and was converged to the failed terminal state with a recorded reason.
+	RescueActionFailedExhausted = "failed_exhausted"
+	// RescueActionSkipped means the row was not transitioned (e.g. a concurrent
+	// cancel/worker won the race).
+	RescueActionSkipped = "skipped"
+)
+
+// RescueOutcome is the atomic result of rescuing one stuck run in a bulk scan.
+type RescueOutcome struct {
+	RunID          uuid.UUID
+	Action         string   // One of RescueAction*
+	RescueAttempts int      // rescue_attempts after the action
+	State          RunState // final run state after the action
+}
+
+// BulkRescueStore is an optional Store capability implemented by drivers that
+// can perform the whole stuck-run rescue scan as one atomic set-based database
+// operation. The root rescuer uses it when available and falls back to the
+// read-then-per-run methods otherwise, so third-party Store implementations
+// that only implement Store keep working.
+type BulkRescueStore[TTx any] interface {
+	Store[TTx]
+
+	// RescueStuckRuns performs one atomic leader scan: it locks candidate
+	// stuck runs, increments rescue counters exactly once per rescued run,
+	// converges cap-exhausted runs to failed with a reason, and returns the
+	// per-run outcomes. The scan is race-safe with CancelRun.
+	RescueStuckRuns(ctx context.Context, timeout time.Duration, maxRescueAttempts, limit int) ([]RescueOutcome, error)
 }
 
 // CompactionStats contains aggregate compaction statistics.

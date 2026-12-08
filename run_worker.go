@@ -186,14 +186,10 @@ func (w *runWorker[TTx]) processRun(ctx context.Context, run *driver.Run) error 
 
 	// Check if run was cancelled during batch submission
 	currentRun, checkErr := store.GetRun(ctx, run.ID)
-	if checkErr == nil && currentRun != nil && currentRun.State == string(RunStateCancelled) {
-		log.Info("run was cancelled during batch submission, cancelling batch", "run_id", run.ID, "batch_id", batch.ID)
-		go func() {
-			_, cancelErr := w.client.anthropic.Messages.Batches.Cancel(context.Background(), batch.ID)
-			if cancelErr != nil {
-				w.client.log().Warn("failed to cancel batch after run cancellation", "batch_id", batch.ID, "error", cancelErr)
-			}
-		}()
+	if checkErr == nil && currentRun != nil && isTerminalState(RunState(currentRun.State)) {
+		log.Info("run reached terminal state during batch submission, cancelling batch",
+			"run_id", run.ID, "state", currentRun.State, "batch_id", batch.ID)
+		w.client.cancelBatchAPIAsync(batch.ID, run.ID)
 		return nil
 	}
 
@@ -212,13 +208,26 @@ func (w *runWorker[TTx]) processRun(ctx context.Context, run *driver.Run) error 
 		return fmt.Errorf("failed to update iteration: %w", err)
 	}
 
-	// Update run state
+	// Update run state. UpdateRunState is guarded: if the run was cancelled
+	// (or otherwise finalized) concurrently, the UPDATE affects no row and
+	// the terminal state wins.
 	if err := store.UpdateRunState(ctx, run.ID, driver.RunState(RunStateBatchPending), map[string]any{
 		"current_iteration":    iterationNumber,
 		"current_iteration_id": iteration.ID,
 		"started_at":           now,
 	}); err != nil {
 		return fmt.Errorf("failed to update run state: %w", err)
+	}
+
+	// Re-check after the state write: a cancel landing in the window between
+	// the earlier check and the guarded update means the batch was submitted
+	// but the run is terminal. Cancel the batch so its result never writes
+	// back; the SQL state guards discard any late result regardless.
+	afterRun, afterErr := store.GetRun(ctx, run.ID)
+	if afterErr == nil && afterRun != nil && isTerminalState(RunState(afterRun.State)) {
+		log.Info("run terminal after batch state update, cancelling submitted batch",
+			"run_id", run.ID, "state", afterRun.State, "batch_id", batch.ID)
+		w.client.cancelBatchAPIAsync(batch.ID, run.ID)
 	}
 
 	return nil

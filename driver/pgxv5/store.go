@@ -615,7 +615,41 @@ func (s *Store) UpdateRunState(ctx context.Context, id uuid.UUID, state driver.R
 		updates = make(map[string]any)
 	}
 	updates["state"] = state
-	return s.updateRun(ctx, id, updates)
+	return s.updateRunGuarded(ctx, id, updates)
+}
+
+// updateRunGuarded applies a run update but never moves a terminal run
+// (completed/cancelled/failed) to another state. This is the write-path half
+// of cancel-wins convergence; the BEFORE UPDATE trigger
+// agentpg_trg_run_terminal_guard is the backstop for all other writers.
+func (s *Store) updateRunGuarded(ctx context.Context, id uuid.UUID, updates map[string]any) error {
+	sets := make([]string, 0, len(updates))
+	args := make([]any, 0, 1+len(updates))
+	args = append(args, id)
+	i := 2
+
+	for k, v := range updates {
+		sets = append(sets, fmt.Sprintf("%s = $%d", k, i))
+		switch val := v.(type) {
+		case map[string]any:
+			data, _ := json.Marshal(val)
+			args = append(args, data)
+		default:
+			args = append(args, v)
+		}
+		i++
+	}
+
+	if len(sets) == 0 {
+		return nil
+	}
+
+	query := fmt.Sprintf(
+		"UPDATE agentpg_runs SET %s WHERE id = $1 AND state NOT IN ('completed', 'cancelled', 'failed')",
+		joinStrings(sets, ", "),
+	)
+	_, err := s.pool.Exec(ctx, query, args...)
+	return err
 }
 
 func (s *Store) updateRun(ctx context.Context, id uuid.UUID, updates map[string]any) error {
@@ -1341,17 +1375,47 @@ func (s *Store) GetStuckRuns(ctx context.Context, timeout time.Duration, maxResc
 }
 
 func (s *Store) RescueRun(ctx context.Context, id uuid.UUID) error {
+	// Conditional transition: only rescue runs that are still in a stuck
+	// non-terminal state. A run that was cancelled (or otherwise finalized)
+	// concurrently is left untouched so cancellation always wins.
 	_, err := s.pool.Exec(ctx, `
 		UPDATE agentpg_runs
 		SET state = 'pending'::agentpg_run_state,
+			previous_state = state,
 			claimed_by_instance_id = NULL,
 			claimed_at = NULL,
 			started_at = NULL,
 			rescue_attempts = rescue_attempts + 1,
 			last_rescue_at = NOW()
 		WHERE id = $1
+		  AND state IN ('batch_submitting', 'batch_pending', 'batch_processing', 'streaming', 'pending_tools')
 	`, id)
 	return err
+}
+
+// RescueStuckRuns runs the atomic set-based rescue scan and returns the
+// per-run outcomes. See agentpg_rescue_stuck_runs in the migration.
+func (s *Store) RescueStuckRuns(ctx context.Context, timeout time.Duration, maxRescueAttempts, limit int) ([]driver.RescueOutcome, error) {
+	rows, err := s.pool.Query(ctx,
+		"SELECT * FROM agentpg_rescue_stuck_runs($1, $2, $3)",
+		timeout, maxRescueAttempts, limit)
+	if err != nil {
+		return nil, fmt.Errorf("failed to run atomic stuck-run rescue: %w", err)
+	}
+	defer rows.Close()
+
+	outcomes := make([]driver.RescueOutcome, 0)
+	for rows.Next() {
+		var o driver.RescueOutcome
+		if err := rows.Scan(&o.RunID, &o.Action, &o.RescueAttempts, &o.State); err != nil {
+			return nil, fmt.Errorf("failed to scan rescue outcome: %w", err)
+		}
+		outcomes = append(outcomes, o)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("rescue outcome rows error: %w", err)
+	}
+	return outcomes, nil
 }
 
 // Message operations
@@ -2188,5 +2252,6 @@ func (s *Store) DeleteRunMessages(ctx context.Context, runID uuid.UUID) (int, er
 	return deleted, nil
 }
 
-// Compile-time check
+// Compile-time checks
 var _ driver.Store[pgx.Tx] = (*Store)(nil)
+var _ driver.BulkRescueStore[pgx.Tx] = (*Store)(nil)
