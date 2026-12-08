@@ -1,15 +1,15 @@
 package rpc
 
 import (
-	"net"
-	"google.golang.org/grpc/reflection"
-	"google.golang.org/grpc"
-	"github.com/pengzj/swift/internal"
-	"google.golang.org/grpc/metadata"
-	"google.golang.org/grpc/codes"
 	"fmt"
-	"golang.org/x/net/context"
+	"github.com/pengzj/swift/internal"
 	"github.com/pengzj/swift/logger"
+	"golang.org/x/net/context"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/reflection"
+	"net"
 )
 
 type RpcServer struct {
@@ -20,13 +20,12 @@ var std *RpcServer
 
 var rpcHandler func()
 
-
 func GetServer() *RpcServer {
 	return std
 }
 
 func auth(ctx context.Context) error {
-	md , ok := metadata.FromIncomingContext(ctx)
+	md, ok := metadata.FromIncomingContext(ctx)
 	if !ok {
 		return grpc.Errorf(codes.Unauthenticated, "no token")
 	}
@@ -43,15 +42,14 @@ func auth(ctx context.Context) error {
 	return nil
 }
 
-
-func (rcpServer *RpcServer)Start(host, port string)  {
-	listener, err := net.Listen("tcp", host + ":" + port)
+func (rcpServer *RpcServer) Start(host, port string) {
+	listener, err := net.Listen("tcp", host+":"+port)
 	if err != nil {
 		logger.Fatal(err)
 	}
 
 	var interceptor grpc.UnaryServerInterceptor = func(ctx context.Context, req interface{},
-	info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp interface{}, err error) {
+		info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp interface{}, err error) {
 		err = auth(ctx)
 		if err != nil {
 			return
@@ -72,21 +70,19 @@ func (rcpServer *RpcServer)Start(host, port string)  {
 	}
 
 	reflection.Register(std.Server)
-	if err := std.Server.Serve(listener); err != nil {
+	if err := std.Server.Serve(listener); err != nil && err != grpc.ErrServerStopped {
 		logger.Fatal(err)
 	}
 }
 
-
-
-func RegisterRPC(handler func())  {
+func RegisterRPC(handler func()) {
 	if rpcHandler != nil {
 		panic("rpc handle has register twice!")
 	}
 	rpcHandler = handler
 }
 
-func (rpcServer *RpcServer) Close()  {
+func (rpcServer *RpcServer) Close() {
 	rpcServer.Server.Stop()
 }
 

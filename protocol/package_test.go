@@ -1,22 +1,22 @@
 package protocol
 
 import (
-	"testing"
 	"bytes"
 	"strings"
+	"testing"
 )
 
 var (
-	data []byte
-	body []byte
-	msgId int
-	routeId int
-	encode []byte
+	data        []byte
+	body        []byte
+	msgId       int
+	routeId     int
+	encode      []byte
 	packageType int
 )
 
 func TestMessageEncode(t *testing.T) {
-	data = MessageEncode(0,100, []byte("hello go"))
+	data = MessageEncode(0, 100, []byte("hello go"))
 	if len(data) != 10 {
 		t.Errorf("encode data length is incorrect, expect 10, result %v", len(data))
 	}
@@ -36,7 +36,6 @@ func TestMessageDecode(t *testing.T) {
 		t.Errorf("expect routeId 100, result %v", routeId)
 	}
 }
-
 
 func TestGetHeadLength(t *testing.T) {
 	length := GetHeadLength()
@@ -67,11 +66,10 @@ func TestGetBodyLength(t *testing.T) {
 	t.Log("body length: ", GetBodyLength(encode))
 }
 
-
 func TestDecode(t *testing.T) {
 	packageType, body = Decode(encode)
 	if packageType != TYPE_HANDSHAKE_ACK {
-		t.Errorf("expect " + string(TYPE_HANDSHAKE_ACK) + ", result %v", packageType)
+		t.Errorf("expect %d, result %v", TYPE_HANDSHAKE_ACK, packageType)
 	}
 	if bytes.Equal(data, body) == false {
 		t.Errorf("expect %v, result %v", data, body)
@@ -79,14 +77,14 @@ func TestDecode(t *testing.T) {
 }
 
 func BenchmarkMessageEncode(b *testing.B) {
-	for n :=0; n < b.N; n++ {
+	for n := 0; n < b.N; n++ {
 		MessageEncode(10, 20, []byte("hello go"))
 	}
 }
 
 func BenchmarkMessageDecode(b *testing.B) {
 	data := MessageEncode(10, 20, []byte("hello go"))
-	for n :=0; n < b.N; n++ {
+	for n := 0; n < b.N; n++ {
 		MessageDecode(data)
 	}
 }
@@ -103,9 +101,3 @@ func BenchmarkDecode(b *testing.B) {
 		Decode(data)
 	}
 }
-
-
-
-
-
-

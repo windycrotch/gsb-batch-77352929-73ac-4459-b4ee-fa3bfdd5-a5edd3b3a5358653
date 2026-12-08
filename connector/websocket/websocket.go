@@ -1,102 +1,102 @@
 package websocket
 
 import (
-	"github.com/gorilla/websocket"
-	"time"
+	"net"
 	"net/http"
-	"github.com/pengzj/swift/logger"
+	"sync"
+	"time"
+
+	"github.com/gorilla/websocket"
 	"github.com/pengzj/swift/hub"
-	"github.com/pengzj/swift/protocol"
-	"bytes"
+	"github.com/pengzj/swift/logger"
+)
+
+var (
+	// HeartbeatInterval drives the server->client ping and the read deadline.
+	// Exported so tests can shrink it.
+	HeartbeatInterval = 10 * time.Second
+
+	writeWait      = 5 * time.Second
+	maxMessageSize = int64(16 * 1024 * 1024)
 )
 
 var upgrader = websocket.Upgrader{
-	ReadBufferSize:1024,
-	WriteBufferSize:1024,
+	ReadBufferSize:  4096,
+	WriteBufferSize: 4096,
 }
 
-var (
-	heartbeatInterval = 10 * time.Second
-)
-
+// WebSocket listens for browser-style clients.
 type WebSocket struct {
-	server *http.Server
-	CloseChan chan bool
-	PongChan chan bool
-	certFile string
-	keyFile string
+	server    *http.Server
+	closeOnce sync.Once
 }
 
-const (
-	//time allowed to write a message to the peer.
-	writeWait = 10 * time.Second
+func (socket *WebSocket) Start(host, port string) {
+	upgrader.CheckOrigin = func(r *http.Request) bool { return true }
 
-	//Time allowed to read the next pong message from the peer
-	pongWait = 60 * time.Second
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", socket.serveWs)
+	socket.server = &http.Server{
+		Addr:    net.JoinHostPort(host, port),
+		Handler: mux,
+	}
 
-	// Send pings to peer with this period. Must be less than pongWait
-	pingPeriod = (pongWait * 9) / 10
+	if err := socket.server.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		logger.Fatal(err)
+	}
+}
 
-	// Maximum message size allowed from peer.
-	maxMessageSize = 1024
-)
-
-func (socket *WebSocket) Start(host, port string)  {
-	upgrader.CheckOrigin = func(r *http.Request) bool {return  true}
-	socket.server = &http.Server{Addr: host + ":" + port, Handler:nil}
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		serveWs(w, r)
+// Close stops accepting HTTP upgrades. In-flight sessions are drained
+// separately by hub.Stop.
+func (socket *WebSocket) Close() {
+	socket.closeOnce.Do(func() {
+		if socket.server != nil {
+			_ = socket.server.Close()
+		}
 	})
+}
 
-	var err error
-	if len(socket.certFile) > 0 && len(socket.keyFile) > 0 {
-		err = socket.server.ListenAndServeTLS(socket.certFile, socket.keyFile)
-	} else {
-		err = socket.server.ListenAndServe()
+func (socket *WebSocket) serveWs(w http.ResponseWriter, r *http.Request) {
+	h := hub.GetHub()
+	if h.IsStopped() {
+		http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
+		return
 	}
+
+	conn, err := upgrader.Upgrade(w, r, nil)
 	if err != nil {
-		logger.Fatal(err)
-	}
-}
-
-func (socket *WebSocket) Close()  {
-	close(socket.CloseChan)
-	socket.server.Close()
-}
-
-func serveWs(w http.ResponseWriter, r *http.Request)  {
-	conn, err := upgrader.Upgrade(w,r, nil)
-	if err != nil {
-		logger.Fatal(err)
+		return
 	}
 
-	session := &hub.Session{
-		Id: hub.UniqueId(),
-		Conn: conn,
-		Send: make(chan []byte, 10),
+	if h.IsStopped() {
+		_ = conn.Close()
+		return
 	}
-	hub.GetHub().Register <- session
 
-	go readDump(session)
-	go writeDump(session)
+	session := hub.NewSession(hub.UniqueId(), conn)
+	if session == nil {
+		_ = conn.Close()
+		return
+	}
+
+	go readPump(session)
+	go writePump(session)
 }
 
-func readDump(session *hub.Session)  {
+func readPump(session *hub.Session) {
 	defer session.Close()
 	conn := session.Conn.(*websocket.Conn)
-	conn.SetReadLimit(int64(1024 * 1024 * 1024))
-	conn.SetReadDeadline(time.Now().Add(pongWait))
+
+	idleTimeout := HeartbeatInterval + HeartbeatInterval/2
+	conn.SetReadLimit(maxMessageSize)
+	_ = conn.SetReadDeadline(time.Now().Add(idleTimeout))
 	conn.SetPongHandler(func(string) error {
-		conn.SetReadDeadline(time.Now().Add(pongWait))
-		return nil
+		return conn.SetReadDeadline(time.Now().Add(idleTimeout))
 	})
 
 	for {
 		messageType, p, err := conn.ReadMessage()
 		if err != nil {
-			if websocket.IsUnexpectedCloseError(err, websocket.CloseGoingAway) {
-				logger.Error(err)
-			}
 			return
 		}
 
@@ -104,57 +104,67 @@ func readDump(session *hub.Session)  {
 		case websocket.BinaryMessage, websocket.TextMessage:
 			session.HandleData(p)
 		case websocket.PingMessage:
-			err = conn.WriteControl(websocket.PongMessage, []byte{}, time.Now().Add(pongWait))
+			_ = conn.SetReadDeadline(time.Now().Add(idleTimeout))
+			err := conn.WriteControl(
+				websocket.PongMessage, []byte{},
+				time.Now().Add(writeWait),
+			)
 			if err != nil {
 				return
 			}
 		case websocket.CloseMessage:
-			session.Close()
 			return
 		}
 	}
 }
 
-func writeDump(session *hub.Session)  {
+func writePump(session *hub.Session) {
 	defer session.Close()
 	conn := session.Conn.(*websocket.Conn)
-	ticker := time.NewTicker(heartbeatInterval)
+
+	ticker := time.NewTicker(HeartbeatInterval * 9 / 10)
 	defer ticker.Stop()
-	var buffer bytes.Buffer
+
+	flush := func(payload []byte) bool {
+		_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+		writer, err := conn.NextWriter(websocket.BinaryMessage)
+		if err != nil {
+			return false
+		}
+		if _, err := writer.Write(payload); err != nil {
+			_ = writer.Close()
+			return false
+		}
+		return writer.Close() == nil
+	}
+
 	for {
 		select {
+		case <-session.Done():
+			return
 		case message := <-session.Send:
-			buffer.Write(message)
-			n := len(session.Send)
-
-			for i := 0; i < n; i++ {
-				buffer.Write(<-session.Send)
+			// Coalesce queued frames into one WebSocket message.
+			payload := make([]byte, 0, len(message))
+			payload = append(payload, message...)
+			drained := len(session.Send)
+			for i := 0; i < drained; i++ {
+				select {
+				case m := <-session.Send:
+					payload = append(payload, m...)
+				default:
+				}
 			}
-			conn.SetWriteDeadline(time.Now().Add(heartbeatInterval))
-			w, err := conn.NextWriter(websocket.BinaryMessage)
-			if err != nil {
-				logger.Error(err)
+			if !flush(payload) {
 				return
 			}
-			w.Write(buffer.Bytes())
-			if err = w.Close(); err != nil {
-				logger.Error(err)
-				return
-			}
-			buffer.Reset()
 		case <-ticker.C:
-			conn.SetWriteDeadline(time.Now().Add(heartbeatInterval))
-			w, err := conn.NextWriter(websocket.BinaryMessage)
-			if err != nil {
-				logger.Error(err)
-				return
-			}
-			w.Write(protocol.Encode(protocol.TYPE_HEARTBEAT, []byte{}))
-			if err = w.Close(); err != nil {
-				logger.Error(err)
+			_ = conn.SetWriteDeadline(time.Now().Add(writeWait))
+			if err := conn.WriteControl(
+				websocket.PingMessage, nil,
+				time.Now().Add(writeWait),
+			); err != nil {
 				return
 			}
 		}
 	}
 }
-

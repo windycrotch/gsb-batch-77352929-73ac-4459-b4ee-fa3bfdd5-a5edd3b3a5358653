@@ -6,15 +6,20 @@ import (
 )
 
 const (
-	TYPE_HANDSHAKE = 0x01
+	TYPE_HANDSHAKE     = 0x01
 	TYPE_HANDSHAKE_ACK = 0x02
-	TYPE_HEARTBEAT = 0x03
-	TYPE_KICK = 0x04
+	TYPE_HEARTBEAT     = 0x03
+	TYPE_KICK          = 0x04
 	//real data
-	TYPE_DATA_REQUEST = 0x05
+	TYPE_DATA_REQUEST  = 0x05
 	TYPE_DATA_RESPONSE = 0x06
-	TYPE_DATA_NOTIFY = 0x07
-	TYPE_DATA_PUSH = 0x08
+	TYPE_DATA_NOTIFY   = 0x07
+	TYPE_DATA_PUSH     = 0x08
+	// TYPE_ERROR is sent by the gateway when a request is rejected for
+	// lifecycle reasons (no handshake, session kicked/closed). The body uses
+	// the same message framing as a response so the client can correlate it
+	// with the original request id.
+	TYPE_ERROR = 0x09
 )
 
 /**
@@ -45,8 +50,7 @@ const (
  * data
  */
 
-
-func GetHeadLength() int  {
+func GetHeadLength() int {
 	return 4
 }
 
@@ -74,22 +78,21 @@ func Encode(packageType int, body []byte) []byte {
 	//write data
 	copy(buffer[4:], body)
 
-
 	return buffer
 }
 
 func Decode(data []byte) (packageType int, body []byte) {
 	packageType = int(data[0])
 	length := GetBodyLength(data)
-	body = data[4:(4+length)]
+	body = data[4:(4 + length)]
 
 	return
 }
 
-func MessageEncode(messageId int, routeId int, data[]byte) []byte {
+func MessageEncode(messageId int, routeId int, data []byte) []byte {
 	idLen := GetNumberBytes(messageId)
 	routeLen := GetNumberBytes(routeId)
-	var body []byte = make([]byte, idLen + routeLen + len(data))
+	var body []byte = make([]byte, idLen+routeLen+len(data))
 
 	encodeNum(messageId, body, 0)
 	encodeNum(routeId, body, idLen)
@@ -113,10 +116,10 @@ func MessageDecode(data []byte) (messageId int, routeId int, body []byte) {
 	}
 	var tp, idx, mid int
 	for i := 0; i < count; i++ {
-		idx = offset-(count-i)
+		idx = offset - (count - i)
 		tp = int(data[idx])
 
-		mid = int((tp & 0x7f) )* int(math.Pow(float64(2), float64(7 * (count-i-1))))
+		mid = int((tp & 0x7f)) * int(math.Pow(float64(2), float64(7*(count-i-1))))
 		messageId = messageId + mid
 	}
 
@@ -129,12 +132,11 @@ func MessageDecode(data []byte) (messageId int, routeId int, body []byte) {
 			break
 		}
 
-
 	}
 	for i := 0; i < count; i++ {
-		idx = offset-(count-i)
+		idx = offset - (count - i)
 		tp = int(data[idx])
-		mid = int(tp & 0x7f) * int(math.Pow(float64(2), float64(7 * (count-i-1))))
+		mid = int(tp&0x7f) * int(math.Pow(float64(2), float64(7*(count-i-1))))
 		routeId = routeId + mid
 	}
 
@@ -154,13 +156,13 @@ func GetNumberBytes(num int) int {
 	return length
 }
 
-func encodeNum(num int, buffer []byte, offset int)  {
-	var left , right int
+func encodeNum(num int, buffer []byte, offset int) {
+	var left, right int
 	var temp = make([]int, binary.MaxVarintLen64)
 	var count = 0
 	for {
-		left = num&0x7f
-		right =  num >> 7
+		left = num & 0x7f
+		right = num >> 7
 
 		temp[count] = left | 0x80
 		count++
@@ -172,8 +174,7 @@ func encodeNum(num int, buffer []byte, offset int)  {
 	}
 	temp[0] = 0x7f & temp[0]
 
-
 	for i := 0; i < count; i++ {
-		buffer[offset + (count -i-1)] = byte(temp[i])
+		buffer[offset+(count-i-1)] = byte(temp[i])
 	}
 }
