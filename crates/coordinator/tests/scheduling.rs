@@ -1,4 +1,4 @@
-use flow_coordinator::{Priority, Scheduler, SourceHealth, WalPressure};
+use flow_coordinator::{PressureGrade, Priority, Scheduler, SourceHealth, WalPressure};
 use flow_model::TableId;
 use std::time::{Duration, Instant};
 
@@ -212,5 +212,109 @@ fn wal_health_preserves_fixed_limits_and_handles_unlimited_and_large_budgets() {
     assert_eq!(
         pressure.health(u64::MAX, u64::MAX, u64::MAX),
         SourceHealth::SlotLost
+    );
+}
+
+#[test]
+fn pressure_grade_only_lengthens_permit_spacing_and_never_exceeds_cap() {
+    let start = Instant::now();
+    // max_rows=1 makes every pushed batch immediately deadline-ready; the
+    // permit gate is what this test exercises. 100 commits/s -> 10 ms spacing.
+    let mut scheduler = Scheduler::new(1, 1024, 100, start).unwrap();
+    scheduler.set_pressure_factors(0.5, 0.25).unwrap();
+    let table = TableId(1);
+    let push = |scheduler: &mut Scheduler, at: Instant| {
+        scheduler.push(table, Some(1), 1, Priority::Realtime, Duration::ZERO, at);
+    };
+
+    // First permit is due at the construction instant.
+    push(&mut scheduler, start);
+    assert_eq!(scheduler.take_ready(start), Some(table));
+    assert_eq!(scheduler.effective_commits_per_second(), 100.0);
+
+    // Healthy grade keeps the configured 10 ms spacing.
+    push(&mut scheduler, start + Duration::from_millis(9));
+    assert_eq!(scheduler.take_ready(start + Duration::from_millis(9)), None);
+    push(&mut scheduler, start + Duration::from_millis(10));
+    assert_eq!(
+        scheduler.take_ready(start + Duration::from_millis(10)),
+        Some(table)
+    );
+
+    // Warning halves the allowed rate: the next gate is measured from the
+    // last grant with the *current* grade interval (20 ms).
+    scheduler.set_pressure_grade(PressureGrade::Warning);
+    assert_eq!(scheduler.pressure_grade(), PressureGrade::Warning);
+    assert!((scheduler.effective_commits_per_second() - 50.0).abs() < 1e-9);
+    assert_eq!(scheduler.commit_interval(), Duration::from_millis(20));
+    // Last grant was at start+10ms; warning gate is start+30ms.
+    push(&mut scheduler, start + Duration::from_millis(29));
+    assert_eq!(
+        scheduler.take_ready(start + Duration::from_millis(29)),
+        None
+    );
+    push(&mut scheduler, start + Duration::from_millis(30));
+    assert_eq!(
+        scheduler.take_ready(start + Duration::from_millis(30)),
+        Some(table)
+    );
+
+    // AtRisk quarter rate -> 40 ms spacing from the grant at start+30ms,
+    // gate at start+70ms.
+    scheduler.observe_source_health(SourceHealth::AtRisk);
+    assert_eq!(scheduler.pressure_grade(), PressureGrade::AtRisk);
+    assert!((scheduler.effective_commits_per_second() - 25.0).abs() < 1e-9);
+    assert_eq!(scheduler.commit_interval(), Duration::from_millis(40));
+    push(&mut scheduler, start + Duration::from_millis(69));
+    assert_eq!(
+        scheduler.take_ready(start + Duration::from_millis(69)),
+        None
+    );
+    push(&mut scheduler, start + Duration::from_millis(70));
+    assert_eq!(
+        scheduler.take_ready(start + Duration::from_millis(70)),
+        Some(table)
+    );
+
+    // Recovery restores the full configured cap immediately; the gate is
+    // last grant (start+70) + 10ms = start+80ms.
+    scheduler.observe_source_health(SourceHealth::Healthy);
+    assert_eq!(scheduler.effective_commits_per_second(), 100.0);
+    assert_eq!(scheduler.commit_interval(), Duration::from_millis(10));
+    push(&mut scheduler, start + Duration::from_millis(79));
+    assert_eq!(
+        scheduler.take_ready(start + Duration::from_millis(79)),
+        None
+    );
+    push(&mut scheduler, start + Duration::from_millis(80));
+    assert_eq!(
+        scheduler.take_ready(start + Duration::from_millis(80)),
+        Some(table)
+    );
+}
+
+#[test]
+fn pressure_factor_configuration_is_validated_and_grade_mapping() {
+    let start = Instant::now();
+    let mut scheduler = Scheduler::new(100, 1024, 10, start).unwrap();
+    assert!(scheduler.set_pressure_factors(0.0, 0.5).is_err());
+    assert!(scheduler.set_pressure_factors(1.5, 0.5).is_err());
+    assert!(scheduler.set_pressure_factors(0.5, 0.0).is_err());
+    assert!(scheduler.set_pressure_factors(0.5, 0.25).is_ok());
+    assert_eq!(
+        PressureGrade::from_health(SourceHealth::Warning),
+        PressureGrade::Warning
+    );
+    assert_eq!(
+        PressureGrade::from_health(SourceHealth::AtRisk),
+        PressureGrade::AtRisk
+    );
+    assert_eq!(
+        PressureGrade::from_health(SourceHealth::SlotLost),
+        PressureGrade::AtRisk
+    );
+    assert_eq!(
+        PressureGrade::from_health(SourceHealth::Healthy),
+        PressureGrade::Healthy
     );
 }

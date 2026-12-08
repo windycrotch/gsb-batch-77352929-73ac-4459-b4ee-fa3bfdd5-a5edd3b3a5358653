@@ -23,6 +23,52 @@ impl Priority {
         }
     }
 }
+
+/// Default fraction of the configured commit cap allowed while the source is
+/// in the warning band. Throttling starts at the warning grade, while WAL
+/// headroom remains, rather than at the hard retention threshold.
+pub const DEFAULT_WARNING_RATE_FACTOR: f64 = 0.5;
+/// Default fraction allowed at the at-risk grade, near the hard limit.
+pub const DEFAULT_AT_RISK_RATE_FACTOR: f64 = 0.25;
+
+/// Graded source-pressure governor for the global commit permit.
+///
+/// The configured `commits_per_second` remains the hard ceiling in every
+/// grade: a grade only *lengthens* the spacing between permitted commits,
+/// never shortens it. Recovery to [`PressureGrade::Healthy`] restores the
+/// configured spacing immediately, so the cap is always respected and the
+/// scheduler never oscillates through an over-rate burst.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum PressureGrade {
+    #[default]
+    Healthy,
+    /// WAL retention or local journal usage entered its warning band.
+    Warning,
+    /// Retention/usage is at the hard threshold or the source reports a lost
+    /// slot; a live scheduler still drains with the smallest permit rate.
+    AtRisk,
+}
+
+impl PressureGrade {
+    pub fn from_health(health: SourceHealth) -> Self {
+        match health {
+            SourceHealth::Healthy => Self::Healthy,
+            SourceHealth::Warning => Self::Warning,
+            // A lost slot is connection-wide in the daemon and exits recovery;
+            // mapping it to AtRisk keeps a still-running scheduler conservative.
+            SourceHealth::AtRisk | SourceHealth::SlotLost => Self::AtRisk,
+        }
+    }
+
+    fn rate_factor(self, warning_factor: f64, at_risk_factor: f64) -> f64 {
+        match self {
+            Self::Healthy => 1.0,
+            Self::Warning => warning_factor.clamp(0.001, 1.0),
+            Self::AtRisk => at_risk_factor.clamp(0.001, 1.0),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 struct Pending {
     first: Instant,
@@ -37,8 +83,19 @@ pub struct Scheduler {
     pending: BTreeMap<TableId, Pending>,
     max_rows: u64,
     max_bytes: u64,
-    min_commit_interval: Duration,
-    next_permit: Instant,
+    commits_per_second: u32,
+    /// Spacing at the configured cap (healthy grade). Every pressure grade
+    /// derives a longer interval from this base.
+    base_commit_interval: Duration,
+    /// Clock anchor passed to [`Scheduler::new`]; the first permit is due then.
+    epoch: Instant,
+    /// Time of the last granted commit permit. The next gate is derived from
+    /// it plus the interval of the *current* pressure grade, so a grade change
+    /// takes effect on the very next permit decision.
+    last_grant: Option<Instant>,
+    grade: PressureGrade,
+    warning_factor: f64,
+    at_risk_factor: f64,
     service_times: BTreeMap<TableId, VecDeque<Duration>>,
 }
 impl Scheduler {
@@ -56,11 +113,83 @@ impl Scheduler {
             pending: BTreeMap::new(),
             max_rows,
             max_bytes,
-            min_commit_interval: Duration::from_secs_f64(1.0 / f64::from(commits_per_second)),
-            next_permit: now,
+            commits_per_second,
+            base_commit_interval: Duration::from_secs_f64(1.0 / f64::from(commits_per_second)),
+            epoch: now,
+            last_grant: None,
+            grade: PressureGrade::Healthy,
+            warning_factor: DEFAULT_WARNING_RATE_FACTOR,
+            at_risk_factor: DEFAULT_AT_RISK_RATE_FACTOR,
             service_times: BTreeMap::new(),
         })
     }
+
+    /// Override the pressure-grade rate fractions (for example from config).
+    /// Each must lie in `(0, 1]`; the healthy grade always uses factor `1`.
+    pub fn set_pressure_factors(
+        &mut self,
+        warning_factor: f64,
+        at_risk_factor: f64,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&warning_factor) && warning_factor > 0.0,
+            "warning pressure rate factor must be in (0, 1]"
+        );
+        anyhow::ensure!(
+            (0.0..=1.0).contains(&at_risk_factor) && at_risk_factor > 0.0,
+            "at-risk pressure rate factor must be in (0, 1]"
+        );
+        self.warning_factor = warning_factor;
+        self.at_risk_factor = at_risk_factor;
+        Ok(())
+    }
+
+    /// Apply the current source-pressure grade. Called from the runtime's
+    /// five-second WAL health observation; it never blocks or removes work.
+    pub fn set_pressure_grade(&mut self, grade: PressureGrade) {
+        self.grade = grade;
+    }
+
+    /// Map a [`SourceHealth`] observation onto the governor grade.
+    pub fn observe_source_health(&mut self, health: SourceHealth) {
+        self.grade = PressureGrade::from_health(health);
+    }
+
+    pub fn pressure_grade(&self) -> PressureGrade {
+        self.grade
+    }
+
+    /// The configured hard cap in commits per second.
+    pub fn configured_commits_per_second(&self) -> u32 {
+        self.commits_per_second
+    }
+
+    /// The rate currently allowed after pressure grading. Never exceeds the
+    /// configured cap because every grade factor is at most one.
+    pub fn effective_commits_per_second(&self) -> f64 {
+        f64::from(self.commits_per_second)
+            * self
+                .grade
+                .rate_factor(self.warning_factor, self.at_risk_factor)
+    }
+
+    /// Minimum spacing between two granted commits under the current grade.
+    pub fn commit_interval(&self) -> Duration {
+        let factor = self
+            .grade
+            .rate_factor(self.warning_factor, self.at_risk_factor);
+        self.base_commit_interval
+            .mul_f64(1.0 / factor.max(f64::MIN_POSITIVE))
+    }
+
+    /// Earliest instant at which the next global commit permit may be granted.
+    fn permit_gate(&self) -> Instant {
+        match self.last_grant {
+            Some(last) => last + self.commit_interval(),
+            None => self.epoch,
+        }
+    }
+
     pub fn push(
         &mut self,
         table: TableId,
@@ -127,14 +256,15 @@ impl Scheduler {
         self.pending.remove(&table);
     }
     pub fn next_deadline(&self) -> Option<Instant> {
+        let permit_gate = self.permit_gate();
         self.pending
             .values()
             .filter(|p| !p.stalled)
-            .map(|p| p.ready_at.max(self.next_permit))
+            .map(|p| p.ready_at.max(permit_gate))
             .min()
     }
     pub fn take_ready(&mut self, now: Instant) -> Option<TableId> {
-        if now < self.next_permit {
+        if now < self.permit_gate() {
             return None;
         }
         let id = self
@@ -144,7 +274,10 @@ impl Scheduler {
             .min_by_key(|(_, p)| (p.ready_at, p.priority))
             .map(|(id, _)| *id)?;
         self.pending.remove(&id);
-        self.next_permit = now + self.min_commit_interval;
+        // Record the grant time only; the next gate derives its interval from
+        // the grade active at the next decision, so pressure changes apply
+        // immediately without retroactively moving the current permit.
+        self.last_grant = Some(now);
         Some(id)
     }
 }

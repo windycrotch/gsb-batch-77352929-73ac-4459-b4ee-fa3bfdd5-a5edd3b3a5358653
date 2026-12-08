@@ -45,7 +45,15 @@ pending_transactions = 256
 # Optional cap on source transactions per publication epoch; unset by default.
 # epoch_max_transactions = 10000
 table_workers = 4
+# Hard ceiling on global publication commits (Iceberg epochs) per second. The
+# scheduler spaces permits at 1/commits_per_second and never exceeds it.
 commits_per_second = 100
+# When source WAL retention or journal usage enters the warning band, the
+# scheduler early-throttles to this fraction of the cap (permit interval
+# lengthens). At the at-risk band it uses pressure_at_risk_rate_factor.
+# Healthy source restores the full cap immediately. Values in (0, 1].
+pressure_warning_rate_factor = 0.5
+pressure_at_risk_rate_factor = 0.25
 journal_bytes = 68719476736
 spool_bytes = 34359738368
 # Concurrently open source transactions, and savepoints with rows per transaction.

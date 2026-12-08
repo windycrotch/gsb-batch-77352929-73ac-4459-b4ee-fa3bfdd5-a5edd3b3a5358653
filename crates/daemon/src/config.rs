@@ -573,6 +573,13 @@ pub struct Limits {
     pub epoch_max_transactions: Option<usize>,
     pub table_workers: usize,
     pub commits_per_second: u32,
+    /// Fraction of `commits_per_second` the scheduler may use once source WAL
+    /// retention or journal usage enters the warning band. The healthy grade
+    /// always uses the full configured cap; this only early-throttles.
+    pub pressure_warning_rate_factor: f64,
+    /// Fraction of `commits_per_second` allowed at the at-risk grade, near
+    /// the hard retention/quota threshold.
+    pub pressure_at_risk_rate_factor: f64,
     pub wal_soft_bytes: u64,
     pub wal_hard_bytes: u64,
     pub snapshot_retention_secs: u64,
@@ -624,6 +631,8 @@ impl Default for Limits {
             epoch_max_transactions: None,
             table_workers: 4,
             commits_per_second: 100,
+            pressure_warning_rate_factor: flow_coordinator::DEFAULT_WARNING_RATE_FACTOR,
+            pressure_at_risk_rate_factor: flow_coordinator::DEFAULT_AT_RISK_RATE_FACTOR,
             wal_soft_bytes: 16 << 30,
             wal_hard_bytes: 32 << 30,
             snapshot_retention_secs: 3600,
@@ -817,8 +826,12 @@ impl Config {
                 && l.pending_transactions > 0
                 && l.epoch_max_transactions != Some(0)
                 && l.table_workers > 0
-                && l.commits_per_second > 0,
-            "invalid batching limits"
+                && l.commits_per_second > 0
+                && (0.0..=1.0).contains(&l.pressure_warning_rate_factor)
+                && l.pressure_warning_rate_factor > 0.0
+                && (0.0..=1.0).contains(&l.pressure_at_risk_rate_factor)
+                && l.pressure_at_risk_rate_factor > 0.0,
+            "invalid batching or pressure-rate limits"
         );
         ensure!(
             l.wal_soft_bytes > 0 && l.wal_soft_bytes < l.wal_hard_bytes,

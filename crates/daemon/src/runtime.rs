@@ -26,8 +26,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use flow_coordinator::{
-    BuildScope, PreparationWait, Priority, ReadyCompaction, ReplanRequired, Scheduler,
-    SourceLedger, TableMaintenance, TablePublisher,
+    BuildScope, PreparationWait, PressureGrade, Priority, ReadyCompaction, ReplanRequired,
+    Scheduler, SourceLedger, TableMaintenance, TablePublisher,
 };
 use flow_model::{FileId, OperationId, PgLsn, SourceId, TableId, TableSchema};
 use flow_pg_source::Acknowledgement;
@@ -861,6 +861,12 @@ impl PublishRuntime {
             config.limits.commits_per_second,
             Instant::now(),
         )?;
+        // Pressure grades only reduce the effective cap; the configured
+        // commits_per_second stays the hard ceiling.
+        scheduler.set_pressure_factors(
+            config.limits.pressure_warning_rate_factor,
+            config.limits.pressure_at_risk_rate_factor,
+        )?;
         pending.refill(
             ledger,
             &mut scheduler,
@@ -1518,6 +1524,39 @@ impl PublishRuntime {
                 Some(result) = health_checks.next(), if !health_checks.is_empty() => {
                     let result: HealthCheckResult = observe_health(result, observation, config, ledger, capture_goal)?;
                     maintenance_admission.observe(result.source_health);
+                    // Grade the global commit permit from the same WAL/journal
+                    // classification. Unknown/unavailable checks leave the
+                    // previous grade in force, like MaintenanceAdmission.
+                    let grade = match result.source_health {
+                        SourceHealthStatus::Healthy => Some(PressureGrade::Healthy),
+                        SourceHealthStatus::Warning => Some(PressureGrade::Warning),
+                        SourceHealthStatus::AtRisk | SourceHealthStatus::SlotLost => {
+                            Some(PressureGrade::AtRisk)
+                        }
+                        SourceHealthStatus::Unknown
+                        | SourceHealthStatus::Unavailable
+                        | SourceHealthStatus::PublicationChanged => None,
+                    };
+                    if let Some(grade) = grade {
+                        if scheduler.pressure_grade() != grade {
+                            tracing::warn!(
+                                event = "scheduler_pressure_grade",
+                                grade = ?grade,
+                                effective_commits_per_second = scheduler.effective_commits_per_second(),
+                                configured_commits_per_second = scheduler.configured_commits_per_second(),
+                                "publication commit rate regraded from source pressure"
+                            );
+                        }
+                        scheduler.set_pressure_grade(grade);
+                        metrics::gauge!("flow_scheduler_pressure_grade")
+                            .set(match grade {
+                                PressureGrade::Healthy => 0.0,
+                                PressureGrade::Warning => 1.0,
+                                PressureGrade::AtRisk => 2.0,
+                            });
+                        metrics::gauge!("flow_scheduler_effective_commits_per_second")
+                            .set(scheduler.effective_commits_per_second());
+                    }
                     health_client = result.connection;
                 }
                 Some(result) = checkpoints.next(), if !checkpoints.is_empty() => {

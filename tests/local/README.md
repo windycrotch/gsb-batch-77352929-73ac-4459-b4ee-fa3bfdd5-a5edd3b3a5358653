@@ -89,6 +89,27 @@ capture must pause (not exit) with the source ACK held, then resume and replay
 exactly once the table can publish and the journal drains.
 This is a journal quota; it does not bound all index, control, or object storage.
 
+## Scheduler SLO coordination (200 tx/s × 8 tables, pressure, failure, restart)
+
+`scheduler_slo.py` drives the real daemon with eight alternately written tables
+at 200 transactions/s and measures per-table enqueue-to-visible latency from
+the durable materialization frontier (P95 ≤ 900 ms, P99 ≤ 2 s gates), the
+global `commits_per_second` cap, WAL-pressure early throttling via the
+`flow_scheduler_pressure_grade` /
+`flow_scheduler_effective_commits_per_second` gauges, one table's injected
+503 catalog failure with observable blocked state and ≤ 5 s recovery, and a
+SIGKILL restart with exact row/operation uniqueness. Full procedure, scenario
+construction and recorded deterministic measurements are in
+[SCHEDULER_SLO.md](SCHEDULER_SLO.md).
+
+The service-free companion runs in seconds and drives the production
+`Scheduler` through the same gates:
+
+```sh
+cargo test --locked -p flow-coordinator --test scheduler_slo -- --nocapture
+cargo run --locked -p flow-coordinator --example scheduler_slo_report -- --text
+```
+
 ## Sustained concurrency and background compaction
 
 `stress.py` reuses the same disposable services and connection arguments. It runs three independently seeded PostgreSQL writers for 120 seconds of active work by default. Writers use separate key ranges, with repeated changes to a small hot-key set within each range. Four checkpoints pause writers between transactions, wait for a source-wide materialization barrier, and compare every row and column in both tables with DuckDB.

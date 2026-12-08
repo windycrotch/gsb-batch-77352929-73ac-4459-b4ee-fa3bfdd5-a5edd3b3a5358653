@@ -19,6 +19,7 @@ mod partitioning;
 mod publication;
 mod scheduler;
 mod schema;
+pub mod slo_verification;
 
 pub use artifacts::{import_catalog_metadata, register_catalog_metadata};
 pub use layout::{Overlap, SortLayout, sort_layout};
@@ -36,7 +37,10 @@ pub use publication::{
     CollapseLimits, CollapsedEpoch, Epoch, Prefold, ReplanRequired, TablePublisher, collapse_epoch,
     collapse_epoch_prefolded, resolve_catalog_operation,
 };
-pub use scheduler::{Priority, Scheduler, SourceHealth, WalPressure};
+pub use scheduler::{
+    DEFAULT_AT_RISK_RATE_FACTOR, DEFAULT_WARNING_RATE_FACTOR, PressureGrade, Priority, Scheduler,
+    SourceHealth, WalPressure,
+};
 pub use schema::{
     SourceSchemaRecord, latest_source_schema, load_control_schema, load_source_schema,
     reconcile_index_schema, same_iceberg_schema, source_schema_key, source_schema_prefix,
