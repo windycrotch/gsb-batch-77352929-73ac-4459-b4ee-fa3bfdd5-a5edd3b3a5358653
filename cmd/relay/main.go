@@ -18,6 +18,7 @@ import (
 	"github.com/rajputomsingh/relay/internal/handlers"
 	"github.com/rajputomsingh/relay/internal/lifecycle"
 	"github.com/rajputomsingh/relay/internal/reconciler"
+	"github.com/rajputomsingh/relay/internal/replay"
 	"github.com/rajputomsingh/relay/internal/tenant"
 
 	_ "github.com/rajputomsingh/relay/docs"
@@ -132,6 +133,21 @@ func main() {
 	// Lifecycle aggregator is the sole writer of events.delivery_status.
 	aggregator := lifecycle.NewAggregator(eventsCollection, deliveriesCollection)
 
+	// Crash recovery for the replay claim lifecycle: any replay claim left
+	// in MongoDB belongs to a previous process that was terminated mid-replay
+	// (kill -9, crash, host failure). This process owns no replay claims yet,
+	// so clear all outstanding claims before serving traffic. Without this
+	// sweep, interrupted events would only become replayable after the claim
+	// TTL (30s); with it, restart recovery is immediate.
+	replayManager := replay.NewManager(eventsCollection)
+	recoveryCtx, recoveryCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	if cleared, recErr := replayManager.RecoverOrphanedClaims(recoveryCtx); recErr != nil {
+		slog.Error("startup recovery of orphaned replay claims failed", "error", recErr)
+	} else if cleared > 0 {
+		slog.Warn("recovered orphaned replay claims after (re)start", "count", cleared)
+	}
+	recoveryCancel()
+
 	workerCfg := workerDeliveryConfig(cfg)
 
 	worker := delivery.NewWorker(
@@ -239,7 +255,11 @@ func main() {
 		recStore,
 		recFanout,
 		aggregator,
-		reconciler.DefaultConfig,
+		reconciler.Config{
+			Interval:        time.Duration(cfg.ReconcileIntervalSeconds) * time.Second,
+			OrphanThreshold: reconciler.DefaultConfig.OrphanThreshold,
+			ReplayClaimTTL:  replay.DefaultClaimTTL,
+		},
 		slog.Default(),
 	)
 	go rec.Run(ctx)

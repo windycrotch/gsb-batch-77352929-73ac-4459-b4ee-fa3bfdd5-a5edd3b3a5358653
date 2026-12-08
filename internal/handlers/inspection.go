@@ -95,6 +95,7 @@ type attemptResponse struct {
 	EventID       string    `json:"event_id"`
 	EndpointID    string    `json:"endpoint_id,omitempty"`
 	AttemptNumber int       `json:"attempt_number"`
+	ReplayCycle   int       `json:"replay_cycle,omitempty"`
 	StartedAt     time.Time `json:"started_at"`
 	FinishedAt    time.Time `json:"finished_at"`
 	DurationMS    int64     `json:"duration_ms"`
@@ -109,6 +110,7 @@ type deliveryState struct {
 	Status        string        `bson:"status"`
 	Attempts      int           `bson:"attempts"`
 	MaxAttempts   int           `bson:"max_attempts"`
+	ReplayCycle   int           `bson:"replay_cycle,omitempty"`
 	NextAttemptAt *time.Time    `bson:"next_attempt_at,omitempty"`
 	DeliveredAt   *time.Time    `bson:"delivered_at,omitempty"`
 	FailedAt      *time.Time    `bson:"failed_at,omitempty"`
@@ -121,6 +123,7 @@ type deliveryStateResponse struct {
 	Status        string     `json:"status"`
 	Attempts      int        `json:"attempts"`
 	MaxAttempts   int        `json:"max_attempts"`
+	ReplayCycle   int        `json:"replay_cycle,omitempty"`
 	NextAttemptAt *time.Time `json:"next_attempt_at,omitempty"`
 	DeliveredAt   *time.Time `json:"delivered_at,omitempty"`
 	FailedAt      *time.Time `json:"failed_at,omitempty"`
@@ -327,6 +330,7 @@ func (h *InspectionHandler) getAttempts(w http.ResponseWriter, r *http.Request) 
 			ID:            attempt.ID.Hex(),
 			EventID:       attempt.EventID.Hex(),
 			AttemptNumber: attempt.AttemptNumber,
+			ReplayCycle:   attempt.ReplayCycle,
 			StartedAt:     attempt.StartedAt,
 			FinishedAt:    attempt.FinishedAt,
 			DurationMS:    attempt.DurationMS,
@@ -426,6 +430,7 @@ func (h *InspectionHandler) getDeliveries(w http.ResponseWriter, r *http.Request
 				Status:        d.Status,
 				Attempts:      d.Attempts,
 				MaxAttempts:   d.MaxAttempts,
+				ReplayCycle:   d.ReplayCycle,
 				NextAttemptAt: d.NextAttemptAt,
 				DeliveredAt:   d.DeliveredAt,
 				FailedAt:      d.FailedAt,

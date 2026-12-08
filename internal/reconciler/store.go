@@ -8,6 +8,7 @@ import (
 
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
+	"go.mongodb.org/mongo-driver/v2/mongo/options"
 )
 
 // Store handles the database operations required by the reconciler.
@@ -146,32 +147,121 @@ func (s *Store) FindIncompleteFanout(
 // The reconciler is a system-level worker and intentionally processes
 // eligible deliveries across tenants. Records without a valid tenant ID
 // are excluded.
+//
+// Reclamation is generation-fenced: each expired lease is scanned with its
+// current lease_token and then reset with a compare-and-swap on that exact
+// generation. If a worker (or another reclaimer) took the delivery over
+// between the scan and the write, the token (and possibly the renewed
+// lease_until) no longer matches and the document is left untouched. This
+// prevents an old reclamation from overwriting a result written by a new
+// lease. The returned count is the number of documents actually reset.
 func (s *Store) ResetExpiredLeases(
 	ctx context.Context,
 	now time.Time,
 ) (int64, error) {
-	filter := bson.M{
-		"tenant_id":   validTenantFilter(),
-		"status":      "processing",
-		"lease_until": bson.M{"$lte": now},
-	}
-
-	update := bson.M{
-		"$set": bson.M{
-			"status":     "pending",
-			"updated_at": now,
+	cursor, err := s.deliveriesCol.Find(
+		ctx,
+		bson.M{
+			"tenant_id":   validTenantFilter(),
+			"status":      "processing",
+			"lease_until": bson.M{"$lte": now},
 		},
-		"$unset": bson.M{
-			"lease_token": "",
-			"lease_until": "",
-		},
-	}
-
-	result, err := s.deliveriesCol.UpdateMany(ctx, filter, update)
+		options.Find().SetProjection(bson.M{
+			"_id":         1,
+			"lease_token": 1,
+		}),
+	)
 	if err != nil {
-		return 0, fmt.Errorf("reset expired leases: %w", err)
+		return 0, fmt.Errorf("scan expired leases: %w", err)
 	}
 
+	type expiredLease struct {
+		ID         bson.ObjectID `bson:"_id"`
+		LeaseToken string        `bson:"lease_token"`
+	}
+
+	var leases []expiredLease
+	if err := cursor.All(ctx, &leases); err != nil {
+		_ = cursor.Close(ctx)
+		return 0, fmt.Errorf("decode expired leases: %w", err)
+	}
+	if err := cursor.Close(ctx); err != nil {
+		return 0, fmt.Errorf("close expired lease cursor: %w", err)
+	}
+
+	var reset int64
+	for _, lease := range leases {
+		// Re-check the full expired-lease predicate together with the
+		// scanned generation token. A claim by a new owner replaces the
+		// token and pushes lease_until into the future; either change
+		// makes this guard miss, so the newer state survives.
+		guard := bson.M{
+			"_id":         lease.ID,
+			"tenant_id":   validTenantFilter(),
+			"status":      "processing",
+			"lease_until": bson.M{"$lte": now},
+		}
+		if lease.LeaseToken != "" {
+			guard["lease_token"] = lease.LeaseToken
+		} else {
+			// Legacy/seeded documents may lack a token entirely; only
+			// reclaim while the field is still absent so a token added
+			// by a concurrent claim is not swept.
+			guard["lease_token"] = bson.M{"$exists": false}
+		}
+
+		result, err := s.deliveriesCol.UpdateOne(
+			ctx,
+			guard,
+			bson.M{
+				"$set": bson.M{
+					"status":     "pending",
+					"updated_at": now,
+				},
+				"$unset": bson.M{
+					"lease_token": "",
+					"lease_until": "",
+				},
+			},
+		)
+		if err != nil {
+			return reset, fmt.Errorf("fenced reset expired lease %s: %w", lease.ID.Hex(), err)
+		}
+		reset += result.ModifiedCount
+	}
+
+	return reset, nil
+}
+
+// ReleaseStaleReplayClaims clears replay claims on event documents whose
+// claim age exceeds ttl. This is the background safety net for the
+// replay claim lifecycle; the replay handler performs the same stale
+// takeover atomically inside its claim. It returns the number of claims
+// released.
+func (s *Store) ReleaseStaleReplayClaims(
+	ctx context.Context,
+	now time.Time,
+	ttl time.Duration,
+) (int64, error) {
+	if ttl <= 0 {
+		ttl = 30 * time.Second
+	}
+
+	result, err := s.eventsCol.UpdateMany(
+		ctx,
+		bson.M{
+			"replay_in_flight":  true,
+			"replay_claimed_at": bson.M{"$lte": now.Add(-ttl)},
+		},
+		bson.M{"$unset": bson.M{
+			"replay_in_flight":   "",
+			"replay_claimed_at":  "",
+			"replay_claim_token": "",
+		}},
+	)
+	if err != nil {
+		return 0, fmt.Errorf("release stale replay claims: %w", err)
+	}
 	return result.ModifiedCount, nil
 }
 

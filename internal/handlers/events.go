@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/rajputomsingh/relay/internal/lifecycle"
+	"github.com/rajputomsingh/relay/internal/replay"
 	"github.com/rajputomsingh/relay/internal/tenant"
 	"go.mongodb.org/mongo-driver/v2/bson"
 	"go.mongodb.org/mongo-driver/v2/mongo"
@@ -35,6 +36,7 @@ type EventsHandler struct {
 	deliveries *mongo.Collection
 	fanout     FanoutService
 	aggregator *lifecycle.Aggregator
+	replayMgr  *replay.Manager
 }
 
 type createEventRequest struct {
@@ -54,6 +56,9 @@ func NewEventsHandler(
 		deliveries: deliveries,
 		fanout:     fanout,
 		aggregator: aggregator,
+		// A nil collection (unit tests that never reach replay) yields a
+		// manager that fails closed if Claim is ever invoked.
+		replayMgr: replay.NewManager(collection),
 	}
 }
 

@@ -13,17 +13,20 @@ import (
 )
 
 type Config struct {
-	Environment          string
-	Port                 string
-	MongoURI             string
-	MongoDatabase        string
-	RelayAPIKey          string
-	RelayMetricsAPIKey   string
-	WebhookURL           string
-	WorkerPollSeconds    int
-	WorkerConcurrency    int
-	MaxDeliveryAttempts  int
-	WebhookSigningSecret string
+	Environment         string
+	Port                string
+	MongoURI            string
+	MongoDatabase       string
+	RelayAPIKey         string
+	RelayMetricsAPIKey  string
+	WebhookURL          string
+	WorkerPollSeconds   int
+	WorkerConcurrency   int
+	MaxDeliveryAttempts int
+	// ReconcileIntervalSeconds controls the background healing pass
+	// (lease reclamation, stale parent repair, stale replay claims).
+	ReconcileIntervalSeconds int
+	WebhookSigningSecret     string
 
 	// AllowPrivateWebhookURLs permits RFC 1918, loopback, and link-local
 	// destinations for RELAY_WEBHOOK_URL. Default false.
@@ -163,6 +166,17 @@ func Load() (Config, error) {
 		cfg.MaxDeliveryAttempts > 20 {
 		return Config{}, errors.New(
 			"RELAY_MAX_DELIVERY_ATTEMPTS must be between 1 and 20",
+		)
+	}
+
+	cfg.ReconcileIntervalSeconds, err = strconv.Atoi(
+		getEnv("RELAY_RECONCILE_INTERVAL_SECONDS", "10"),
+	)
+	if err != nil ||
+		cfg.ReconcileIntervalSeconds < 2 ||
+		cfg.ReconcileIntervalSeconds > 300 {
+		return Config{}, errors.New(
+			"RELAY_RECONCILE_INTERVAL_SECONDS must be between 2 and 300",
 		)
 	}
 

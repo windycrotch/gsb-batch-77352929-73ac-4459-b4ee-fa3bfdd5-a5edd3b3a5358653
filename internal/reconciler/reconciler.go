@@ -33,6 +33,11 @@ var (
 		Help: "Total number of stale parent delivery_status values repaired by the reconciler",
 	})
 
+	replayClaimsReleased = promauto.NewCounter(prometheus.CounterOpts{
+		Name: "relay_reconciler_replay_claims_released_total",
+		Help: "Total number of stale replay claims released by the reconciler",
+	})
+
 	reconcileDuration = promauto.NewHistogram(prometheus.HistogramOpts{
 		Name:    "relay_reconciler_duration_seconds",
 		Help:    "Time taken for a single reconcile pass",
@@ -49,14 +54,20 @@ type EventFanouter interface {
 type Config struct {
 	Interval        time.Duration
 	OrphanThreshold time.Duration
+	// ReplayClaimTTL is the age after which an outstanding replay claim
+	// is considered stale and reaped by the background pass. It should
+	// match internal/replay.DefaultClaimTTL in single-process deployments.
+	ReplayClaimTTL time.Duration
 	// Deprecated: lease recovery now uses delivery.lease_until directly.
 	StuckThreshold time.Duration
 }
 
-// DefaultConfig provides safe defaults.
+// DefaultConfig provides safe defaults. The short reconcile interval keeps
+// parent-state and claim convergence within the task's recovery budget.
 var DefaultConfig = Config{
-	Interval:        60 * time.Second,
+	Interval:        10 * time.Second,
 	OrphanThreshold: 5 * time.Minute,
+	ReplayClaimTTL:  30 * time.Second,
 	StuckThreshold:  2 * time.Minute,
 }
 
@@ -116,7 +127,22 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 		reconcileDuration.Observe(time.Since(start).Seconds())
 	}()
 
-	// 1. Heal expired delivery leases.
+	// 1. Release replay claims left behind by interrupted replay flows.
+	// The replay handler's own TTL takeover is the primary path; this
+	// background sweep reaps stale claim fields even without a new request.
+	claimTTL := r.config.ReplayClaimTTL
+	if claimTTL <= 0 {
+		claimTTL = DefaultConfig.ReplayClaimTTL
+	}
+	releasedClaims, err := r.store.ReleaseStaleReplayClaims(ctx, time.Now().UTC(), claimTTL)
+	if err != nil {
+		r.logger.Error("failed to release stale replay claims", "error", err)
+	} else if releasedClaims > 0 {
+		r.logger.Info("released stale replay claims", "count", releasedClaims)
+		replayClaimsReleased.Add(float64(releasedClaims))
+	}
+
+	// 2. Heal expired delivery leases.
 	resetCount, err := r.store.ResetExpiredLeases(ctx, time.Now().UTC())
 	if err != nil {
 		r.logger.Error("failed to reset expired delivery leases", "error", err)
@@ -125,7 +151,7 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 		deliveriesReset.Add(float64(resetCount))
 	}
 
-	// 2. Heal incomplete fan-out.
+	// 3. Heal incomplete fan-out.
 	fanoutThreshold := time.Now().UTC().Add(-r.config.OrphanThreshold)
 	incompleteFanouts, err := r.store.FindIncompleteFanout(ctx, fanoutThreshold)
 	if err != nil {
@@ -141,7 +167,7 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 		}
 	}
 
-	// 3. Heal orphaned events.
+	// 4. Heal orphaned events.
 	orphanThreshold := time.Now().UTC().Add(-r.config.OrphanThreshold)
 	orphanedEvents, err := r.store.FindOrphanedEvents(ctx, orphanThreshold)
 	if err != nil {
@@ -157,7 +183,7 @@ func (r *Reconciler) reconcile(ctx context.Context) {
 		}
 	}
 
-	// 4. Repair stale parent states.
+	// 5. Repair stale parent states.
 	if r.aggregator != nil {
 		repaired, err := r.repairStaleParents(ctx, time.Now().UTC())
 		if err != nil {

@@ -272,6 +272,26 @@ func (w *Worker) claim(ctx context.Context) (claimResult, error) {
 		return claimResult{}, fmt.Errorf("worker: refusing claimed delivery: %w", err)
 	}
 
+	// Invariant guard: a delivery whose attempt budget is already
+	// exhausted must never be sent again. Recovery paths (the reconciler's
+	// lease reset or a replay-adjacent reclaim) can hand an exhausted
+	// document back through the pending branch; fail it terminally here
+	// using the lease token this claim just acquired, so the write is
+	// fenced against any concurrent owner. This keeps attempts <=
+	// max_attempts monotonic across reclaim/replay interleavings.
+	if delivery.MaxAttempts > 0 && delivery.Attempts >= delivery.MaxAttempts {
+		if terr := w.recordTerminalFailure(
+			ctx,
+			delivery,
+			"delivery attempt budget exhausted during claim",
+		); terr != nil {
+			w.logger.Error("failed to terminal-fail exhausted claimed delivery",
+				"delivery_id", delivery.ID.Hex(),
+				"error_type", fmt.Sprintf("%T", terr))
+		}
+		return claimResult{}, mongo.ErrNoDocuments
+	}
+
 	err = w.events.FindOne(
 		ctx,
 		bson.M{"_id": delivery.EventID, "tenant_id": delivery.TenantID},
