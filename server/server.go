@@ -3,13 +3,18 @@
 package server
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	manifestor "github.com/datvietvac-techhub/manifestor"
@@ -27,11 +32,31 @@ type Config struct {
 	FetchTimeout time.Duration
 }
 
+// filterCall holds the shared outcome of one in-flight upstream fetch.
+// Concurrent /filter requests for the same upstream URL and filter
+// parameters wait on done and then all write the same response, so
+// waiters can never observe an empty 200 or a partial manifest.
+type filterCall struct {
+	done        chan struct{}
+	status      int
+	contentType string
+	body        string
+}
+
 // Server is the HTTP proxy server.
 type Server struct {
-	cfg    Config
-	mux    *http.ServeMux
-	client *http.Client
+	cfg      Config
+	mux      *http.ServeMux
+	client   *http.Client
+	httpSrv  *http.Server
+	inflight map[string]*filterCall
+	mu       sync.Mutex
+
+	// shutdownCtx is cancelled by Shutdown; in-flight upstream fetches
+	// derive their context from it so they are aborted on shutdown.
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
+	shuttingDown   atomic.Bool
 }
 
 // New creates a new Server with the given configuration.
@@ -39,11 +64,16 @@ func New(cfg Config) *Server {
 	if cfg.FetchTimeout == 0 {
 		cfg.FetchTimeout = 10 * time.Second
 	}
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:    cfg,
-		mux:    http.NewServeMux(),
-		client: &http.Client{Timeout: cfg.FetchTimeout},
+		cfg:            cfg,
+		mux:            http.NewServeMux(),
+		client:         &http.Client{Timeout: cfg.FetchTimeout},
+		inflight:       make(map[string]*filterCall),
+		shutdownCtx:    shutdownCtx,
+		shutdownCancel: shutdownCancel,
 	}
+	s.httpSrv = &http.Server{Addr: cfg.Addr, Handler: s}
 	s.routes()
 	return s
 }
@@ -55,7 +85,16 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // ListenAndServe starts the HTTP server. It blocks until the server stops.
 func (s *Server) ListenAndServe() error {
-	return http.ListenAndServe(s.cfg.Addr, s)
+	return s.httpSrv.ListenAndServe()
+}
+
+// Shutdown gracefully stops the server: it stops accepting new requests,
+// cancels any in-flight upstream fetches (their waiters receive an explicit
+// 502 error), and waits for in-flight handlers to drain within ctx.
+func (s *Server) Shutdown(ctx context.Context) error {
+	s.shuttingDown.Store(true)
+	s.shutdownCancel()
+	return s.httpSrv.Shutdown(ctx)
 }
 
 func (s *Server) routes() {
@@ -164,24 +203,120 @@ func (s *Server) handleFilter(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	result, err := manifest.FilterFromURL(upstreamURL, opts...)
-	if err != nil {
-		if errors.Is(err, manifest.ErrNoVariantsRemain) {
-			http.Error(w, "no variants remain after filtering", http.StatusUnprocessableEntity)
-			return
-		}
-		if errors.Is(err, manifest.ErrFetchFailed) {
-			http.Error(w, "failed to fetch upstream manifest", http.StatusBadGateway)
-			return
-		}
-		http.Error(w, err.Error(), http.StatusBadGateway)
+	if s.shuttingDown.Load() {
+		http.Error(w, "server is shutting down", http.StatusServiceUnavailable)
 		return
 	}
 
-	contentType := detectContentType(result)
-	w.Header().Set("Content-Type", contentType)
+	// Coalesce concurrent identical requests: only the leader performs
+	// the upstream fetch; followers wait for the shared result. The key
+	// covers the upstream URL and every filter parameter
+	// (url.Values.Encode sorts keys), so different upstreams or
+	// different filter params never share results. The entry is removed
+	// when the fetch completes, so nothing is cached across requests:
+	// failures never stick and a recovered upstream is re-fetched by
+	// the next request.
+	key := q.Encode()
+
+	s.mu.Lock()
+	if c, ok := s.inflight[key]; ok {
+		s.mu.Unlock()
+		select {
+		case <-c.done:
+			writeFilterResult(w, c)
+		case <-r.Context().Done():
+			// This client went away; the Leader still completes
+			// for the remaining waiters.
+		}
+		return
+	}
+	c := &filterCall{done: make(chan struct{})}
+	s.inflight[key] = c
+	s.mu.Unlock()
+
+	s.runFilterFetch(key, c, upstreamURL, opts)
+	writeFilterResult(w, c)
+}
+
+// runFilterFetch performs the single real upstream fetch for key,
+// records the shared outcome in c, removes the in-flight entry, and
+// wakes all waiters. It runs in the Leader's handler goroutine; the
+// fetch context derives from the server's shutdown context (not the
+// request context), so a disconnecting Leader client does not strand
+// the followers.
+func (s *Server) runFilterFetch(key string, c *filterCall, upstreamURL string, opts []manifest.Option) {
+	defer func() {
+		s.mu.Lock()
+		delete(s.inflight, key)
+		s.mu.Unlock()
+		close(c.done)
+	}()
+
+	ctx, cancel := context.WithTimeout(s.shutdownCtx, s.cfg.FetchTimeout)
+	defer cancel()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, upstreamURL, nil)
+	if err != nil {
+		c.status = http.StatusBadGateway
+		c.body = fmt.Sprintf("%v: %v", manifest.ErrFetchFailed, err)
+		return
+	}
+	resp, err := s.client.Do(req)
+	if err != nil {
+		c.status = http.StatusBadGateway
+		if s.shuttingDown.Load() {
+			c.body = "failed to fetch upstream: server is shutting down"
+		} else {
+			c.body = fmt.Sprintf("%v: %v", manifest.ErrFetchFailed, err)
+		}
+		return
+	}
+	defer resp.Body.Close() //nolint:errcheck
+
+	if resp.StatusCode != http.StatusOK {
+		c.status = http.StatusBadGateway
+		c.body = fmt.Sprintf("%v: HTTP %d From %s", manifest.ErrFetchFailed, resp.StatusCode, upstreamURL)
+		return
+	}
+	b, err := io.ReadAll(resp.Body)
+	if err != nil {
+		c.status = http.StatusBadGateway
+		c.body = fmt.Sprintf("%v: reading body: %v", manifest.ErrFetchFailed, err)
+		return
+	}
+
+	result, err := manifest.Filter(string(b), opts...)
+	if err != nil {
+		switch {
+		case errors.Is(err, manifest.ErrNoVariantsRemain):
+			c.status = http.StatusUnprocessableEntity
+			c.body = "no variants remain after filtering"
+		default:
+			// Includes ErrInvalidFormat (unrecognizable content)
+			// and any filter/parse failure: same status a lone
+			// request would get.
+			c.status = http.StatusBadGateway
+			c.body = err.Error()
+		}
+		return
+	}
+
+	c.status = http.StatusOK
+	c.contentType = detectContentType(result)
+	c.body = result
+}
+
+// writeFilterResult writes the shared outcome of a filterCall. Every
+// waiter writes the same status and body the Leader computed, identical
+// to what a lone request would have produced.
+func writeFilterResult(w http.ResponseWriter, c *filterCall) {
+	if c.status != http.StatusOK {
+		http.Error(w, c.body, c.status)
+		return
+	}
+	w.Header().Set("Content-Type", c.contentType)
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(result))
+	_, _ = w.Write([]byte(c.body))
 }
 
 // handleBuild handles POST /build requests.

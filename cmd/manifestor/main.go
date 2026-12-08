@@ -9,13 +9,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
+	"time"
 
 	manifestor "github.com/datvietvac-techhub/manifestor"
 
@@ -262,9 +267,30 @@ func runServe(args []string) {
 		Addr:         fmt.Sprintf(":%d", *port),
 		FetchTimeout: *timeout,
 	})
-	if err := s.ListenAndServe(); err != nil {
-		fmt.Fprintf(os.Stderr, "server error: %v\n", err)
-		os.Exit(1)
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- s.ListenAndServe() }()
+
+	sigCh := make(chan os.Signal, 1)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+
+	select {
+	case err := <-errCh:
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			fmt.Fprintf(os.Stderr, "server error: %v\n", err)
+			os.Exit(1)
+		}
+	case sig := <-sigCh:
+		fmt.Fprintf(os.Stderr, "received %v, shutting down\n", sig)
+		// In-flight upstream fetches are cancelled immediately by
+		// Shutdown, so draining finishes well within this budget;
+		// the process exits inside 15s of the signal.
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if err := s.Shutdown(ctx); err != nil {
+			fmt.Fprintf(os.Stderr, "shutdown error: %v\n", err)
+			os.Exit(1)
+		}
 	}
 }
 

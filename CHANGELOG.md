@@ -9,7 +9,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-_No changes yet._
+### Added
+
+- **Single-flight coalescing on `GET /filter`** — concurrent requests for the same upstream URL and filter parameters now share one upstream fetch; all waiters receive the leader's exact status code and body (never an empty 200 or a partial manifest). The coalescing key covers the full query string, so different upstreams or different filter params never share results. Entries live only for the duration of the in-flight fetch: nothing is cached across requests, failures never stick, and a recovered upstream is re-fetched by the next request.
+- **Graceful shutdown** — new `Server.Shutdown(ctx)`: stops accepting new requests (503 for late arrivals), cancels in-flight upstream fetches (waiters get an explicit 502), and drains handlers within the caller's context. `manifestor serve` handles SIGINT/SIGTERM and exits within 15s of the signal.
+- **Missing build fixtures** — added `testdata/build/hls_simple.json` and `testdata/build/dash_simple.json` referenced by the CLI build tests.
+
+### Fixed
+
+- **`TestServeRespondsToFilter`** no longer hardcodes port 19876; it allocates a free port, so the test does not collide with other processes on the machine.
+
+### Changed
+
+- **Upstream fetch in `/filter`** now runs under a context derived from the server's shutdown context with the configured `FetchTimeout` (default 10s), instead of `manifest.FilterFromURL`'s bare `http.Get`. A timeout surfaces as 502 to every waiter.
 
 ---
 

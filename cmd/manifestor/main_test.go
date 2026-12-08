@@ -2,6 +2,8 @@ package main_test
 
 import (
 	"context"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -170,7 +172,12 @@ func TestServeRespondsToFilter(t *testing.T) {
 	defer upstream.Close()
 
 	// Start manifestor serve on a free port.
-	port := "19876"
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal("failed to find free port:", err)
+	}
+	port := fmt.Sprintf("%d", l.Addr().(*net.TCPAddr).Port)
+	_ = l.Close()
 	cmd := exec.Command(binaryPath, "serve", "--port", port)
 	cmd.Stderr = os.Stderr
 	if err := cmd.Start(); err != nil {
