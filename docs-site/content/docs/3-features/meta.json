@@ -12,6 +12,7 @@
     "storage-s3",
     "workers",
     "event-triggers",
+    "graceful-shutdown",
     "openapi-swagger"
   ]
 }

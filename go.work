@@ -2,7 +2,9 @@ go 1.26.3
 
 use (
 	.
+	./acceptance
 	./db/inmemory
+	./lifecycle
 	./telemetry
 	db/dynamodb
 	db/mongo

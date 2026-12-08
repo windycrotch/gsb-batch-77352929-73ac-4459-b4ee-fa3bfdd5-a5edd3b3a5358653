@@ -2,10 +2,12 @@ package ginboot
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime/debug"
 	"time"
 
+	"github.com/klass-lk/ginboot/lifecycle"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -42,27 +44,133 @@ type DispatchResult struct {
 // A record that panics is a failed record, not a failed invocation. Letting the
 // panic escape would fail the whole batch — including records already handled
 // successfully, which would then be redelivered and handled again.
+//
+// The whole batch is admitted through the lifecycle coordinator as one unit.
+// After shutdown begins, Dispatch does not start and every record is reported
+// failed so the source redelivers the whole batch; during an admitted batch, a
+// grace cancellation marks only the records not yet attempted. Per-record
+// outcomes are durably stored when a pending store is attached, which is what
+// lets a restart replay exactly what never succeeded.
 func (r *ConsumerRegistry) Dispatch(ctx context.Context, c Consumer, events []Event) DispatchResult {
 	result := DispatchResult{Errors: make(map[string]error)}
 
-	for _, ev := range events {
-		// A context that has been cancelled means the runtime is reclaiming this
-		// invocation. Everything not yet attempted is left unacknowledged so the
-		// source redelivers it, rather than being marked done by a handler that
-		// had no time to run.
-		if err := ctx.Err(); err != nil {
+	r.mu.RLock()
+	coord := r.coord
+	store := r.store
+	r.mu.RUnlock()
+
+	// A zero-value registry (no constructor) still has to dispatch. Fall back
+	// to a private coordinator rather than dereferencing nil; its gate simply
+	// never closes in that configuration, which is the pre-lifecycle behavior.
+	if coord == nil {
+		r.mu.Lock()
+		if r.coord == nil {
+			r.coord = lifecycle.New()
+		}
+		coord = r.coord
+		r.mu.Unlock()
+	}
+
+	id, runCtx, cancel, err := coord.Start(ctx, "batch", c.Name())
+	if err != nil {
+		// Gate closed. Nothing may be acknowledged: every record goes back to
+		// the source for redelivery, and the refusal is counted by the
+		// coordinator.
+		for _, ev := range events {
 			result.FailedIDs = append(result.FailedIDs, ev.ID)
 			result.Errors[ev.ID] = err
+		}
+		r.persistBatch(c, events, result, lifecycle.OutcomeRejected)
+		return result
+	}
+	defer cancel()
+
+	for _, ev := range events {
+		// A context that has been cancelled means the runtime is reclaiming this
+		// invocation or the grace window ended. Everything not yet attempted is
+		// left unacknowledged so the source redelivers it, rather than being
+		// marked done by a handler that had no time to run.
+		if ctxErr := runCtx.Err(); ctxErr != nil {
+			result.FailedIDs = append(result.FailedIDs, ev.ID)
+			result.Errors[ev.ID] = ctxErr
 			continue
 		}
 
-		if err := r.handleSafe(ctx, c, ev); err != nil {
+		if handleErr := r.handleSafe(runCtx, c, ev); handleErr != nil {
 			result.FailedIDs = append(result.FailedIDs, ev.ID)
-			result.Errors[ev.ID] = err
+			result.Errors[ev.ID] = handleErr
 		}
 	}
 
+	// The unit's terminal outcome. A clean batch is success; anything else is
+	// failure at unit level while the record-level results stay precise. When
+	// the grace ended first, Complete hands back the incomplete outcome it
+	// fixed, and this cannot overwrite it.
+	unitErr := error(nil)
+	if len(result.FailedIDs) > 0 {
+		unitErr = fmt.Errorf("batch for consumer %q left %d record(s) unfinished",
+			c.Name(), len(result.FailedIDs))
+	}
+	rec := coord.Complete(id, unitErr)
+	r.persistBatch(c, events, result, rec.Outcome)
+
 	return result
+}
+
+// persistBatch writes the per-record outcomes when durable storage is
+// configured. Success records are written with their outcome so an operator
+// can see the full picture, but only the redeliverable ones are replayed.
+func (r *ConsumerRegistry) persistBatch(c Consumer, events []Event, result DispatchResult, unitOutcome lifecycle.Outcome) {
+	r.mu.RLock()
+	store := r.store
+	r.mu.RUnlock()
+	if store == nil {
+		return
+	}
+
+	failed := make(map[string]bool, len(result.FailedIDs))
+	for _, id := range result.FailedIDs {
+		failed[id] = true
+	}
+
+	pending := make([]lifecycle.PendingEvent, 0, len(events))
+	for _, ev := range events {
+		out := lifecycle.OutcomeSuccess
+		if failed[ev.ID] {
+			// Refused and grace-cancelled records keep their precise state so
+			// replay statistics can distinguish them from ordinary failures.
+			switch {
+			case unitOutcome == lifecycle.OutcomeRejected:
+				out = lifecycle.OutcomeRejected
+			case result.Errors[ev.ID] != nil &&
+				(isContextError(result.Errors[ev.ID])):
+				out = lifecycle.OutcomeCancelled
+			default:
+				out = lifecycle.OutcomeFailed
+			}
+		}
+		pending = append(pending, lifecycle.PendingEvent{
+			ID:         ev.ID,
+			Outcome:    out,
+			Body:       ev.Body,
+			Attributes: ev.Attributes,
+		})
+	}
+
+	rec := lifecycle.BatchRecord{
+		UnitRecord: lifecycle.UnitRecord{
+			Kind:    "batch",
+			Name:    c.Name(),
+			Outcome: unitOutcome,
+		},
+		Consumer: c.Name(),
+		Events:   pending,
+	}
+	_ = store.SaveBatch(rec)
+}
+
+func isContextError(err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
 }
 
 // handleSafe runs one record, converting a panic into an error and recording a

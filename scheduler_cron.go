@@ -231,6 +231,11 @@ func outcomeOf(err error) string {
 		return OutcomeOK
 	case errors.Is(err, ErrIncomplete):
 		return OutcomeIncomplete
+	case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
+		// A context that ended under shutdown means unfinished work, not broken
+		// work: the worker cooperated with its grace. Recording it as failed
+		// would conflate "we stopped it" with "it could not do its job".
+		return OutcomeIncomplete
 	default:
 		return OutcomeFailed
 	}

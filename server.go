@@ -2,11 +2,15 @@ package ginboot
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"os"
+	"os/signal"
 	"path"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"log/slog"
@@ -14,6 +18,7 @@ import (
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 	"github.com/klass-lk/ginboot/config"
+	"github.com/klass-lk/ginboot/lifecycle"
 	"github.com/klass-lk/ginboot/service"
 )
 
@@ -32,6 +37,15 @@ type Server struct {
 	consumers     *ConsumerRegistry
 	config        *config.Config
 	serviceClient service.ServiceClient
+
+	// coord is the single gate shared by workers and consumers. It exists even
+	// when neither is registered so the shutdown sequence and the observability
+	// endpoint have one stable object to talk to.
+	coord *lifecycle.Coordinator
+	// pendingStore is non-nil when durable redelivery is configured.
+	pendingStore lifecycle.BatchStore
+
+	httpServer *http.Server
 
 	instrumentedMu    sync.Mutex
 	instrumented      bool
@@ -61,12 +75,33 @@ func New() *Server {
 	}
 
 	srv := &Server{
-		engine:        engine,
-		logger:        logger,
-		scheduler:     NewScheduler(logger),
-		consumers:     NewConsumerRegistry(logger),
-		config:        cfg,
+		engine:    engine,
+		logger:    logger,
+		scheduler: NewScheduler(logger),
+		consumers: NewConsumerRegistry(logger),
+		config:    cfg,
+		coord: lifecycle.New(
+			lifecycle.WithGrace(shutdownGraceFromEnv()),
+			lifecycle.WithEventObserver(srvLifecycleObserver(logger)),
+		),
 		serviceClient: svcClient,
+	}
+
+	// One gate for both kinds of work, so a stop signal closes them at the same
+	// instant and the rejection count is one number.
+	srv.scheduler.BindCoordinator(srv.coord)
+	srv.consumers.BindCoordinator(srv.coord)
+
+	// Durable redelivery is opt-in by directory: absent, outcomes stay in
+	// memory exactly as before; present, rejected and unfinished batches
+	// survive the process.
+	if dir := pendingDirFromEnv(); dir != "" {
+		if store, err := lifecycle.NewFilePendingStore(dir); err != nil {
+			logger.Error(fmt.Sprintf("[Shutdown] pending store unavailable, redelivery will be in-memory only: %v", err))
+		} else {
+			srv.pendingStore = store
+			srv.consumers.BindPendingStore(store)
+		}
 	}
 
 	// Before the caller registers a single route, because gin only applies
@@ -74,6 +109,31 @@ func New() *Server {
 	srv.instrumentFromConfig()
 
 	return srv
+}
+
+// sharedCoordinator returns the process-wide gate, falling back to the
+// scheduler's own when a server was assembled without New (tests).
+func (s *Server) sharedCoordinator() *lifecycle.Coordinator {
+	if s.coord != nil {
+		return s.coord
+	}
+	if s.scheduler != nil {
+		return s.scheduler.Coordinator()
+	}
+	return nil
+}
+
+// srvLifecycleObserver turns terminal lifecycle records into structured logs,
+// giving every run and batch an observable end state — including incomplete and
+// rejected ones, the states that used to look like success.
+func srvLifecycleObserver(logger Logger) func(lifecycle.UnitRecord) {
+	return func(rec lifecycle.UnitRecord) {
+		if rec.Outcome == lifecycle.OutcomeSuccess {
+			return
+		}
+		logger.Warn(fmt.Sprintf("[Lifecycle] %s %q attempt %d ended %s: %s",
+			rec.Kind, rec.Name, rec.Attempt, rec.Outcome, rec.Detail))
+	}
 }
 
 func (s *Server) Config() *config.Config {
@@ -195,6 +255,7 @@ func (s *Server) Start(port int) error {
 	s.registerWorkersEndpoint()
 	s.registerTriggersEndpoint()
 	s.registerTriggerDeliveryEndpoint()
+	s.registerLifecycleEndpoint()
 
 	exportPath := os.Getenv("GINBOOT_EXPORT_SWAGGER")
 	if exportPath != "" {
@@ -213,6 +274,16 @@ func (s *Server) Start(port int) error {
 		return s.runner(s.engine)
 	}
 
+	// Replay work the previous life never finished before taking new traffic.
+	// The gate is still open at this point.
+	if s.consumers != nil && s.pendingStore != nil {
+		report := s.consumers.ReplayPendingBatches(context.Background())
+		for name, cr := range report.ByConsumer {
+			s.logger.Info(fmt.Sprintf("[Shutdown] redelivery for %q: %d batch(es) replayed, %d resolved, %d record(s) still unresolved",
+				name, cr.AttemptedBatches, cr.ResolvedBatches, cr.UnresolvedRecords))
+		}
+	}
+
 	if s.scheduler != nil && len(s.scheduler.GetTasks()) > 0 {
 		ctx := context.Background()
 		s.scheduler.Start(ctx)
@@ -221,10 +292,101 @@ func (s *Server) Start(port int) error {
 	return s.startHTTP(port)
 }
 
+// startHTTP serves until the listener fails or a stop signal arrives. On a
+// signal it runs the full coordinated shutdown: the lifecycle gate closes
+// first (so no new worker firing or batch delivery starts and refusals are
+// counted), the HTTP server stops accepting connections concurrently, and
+// in-flight work drains within its grace before the call returns. The total
+// signal-to-return budget is bounded by lifecycle.ExitBudget (8s).
 func (s *Server) startHTTP(port int) error {
 	addr := fmt.Sprintf(":%d", port)
-	return s.engine.Run(addr)
+	s.httpServer = &http.Server{
+		Addr:    addr,
+		Handler: s.engine,
+	}
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(sigCh)
+
+	serveErr := make(chan error, 1)
+	go func() {
+		if err := s.httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveErr <- err
+			return
+		}
+		serveErr <- nil
+	}()
+
+	select {
+	case err := <-serveErr:
+		return err
+	case sig := <-sigCh:
+		s.logger.Info(fmt.Sprintf("[Shutdown] received %s; beginning coordinated shutdown", sig.String()))
+		go func() {
+			second := <-sigCh
+			s.logger.Error(fmt.Sprintf("[Shutdown] second signal %s; abandoning graceful drain", second.String()))
+			osExit(130)
+		}()
+		return s.gracefulStop()
+	}
 }
+
+// gracefulStop runs the coordinated drain and returns nil on a clean stop. A
+// drain that reaches its exit budget with work still active returns an error,
+// because exiting silently after failing the contract would hide the breach.
+func (s *Server) gracefulStop() error {
+	coord := s.sharedCoordinator()
+	logger := s.logger
+
+	var hooks []lifecycle.DrainHook
+	if s.httpServer != nil {
+		hooks = append(hooks, lifecycle.DrainHook{
+			Name: "http-server",
+			Run: func(ctx context.Context) error {
+				return s.httpServer.Shutdown(ctx)
+			},
+		})
+	}
+	if s.scheduler != nil {
+		hooks = append(hooks, lifecycle.DrainHook{
+			Name: "scheduler-loops",
+			Run: func(ctx context.Context) error {
+				s.scheduler.Stop(lifecycle.ExitBudget)
+				return nil
+			},
+		})
+	}
+
+	report := lifecycle.Shutdown(coord, lifecycleLoggerAdapter{logger}, hooks...)
+
+	// Flush telemetry and pending files inside whatever budget remains.
+	flushCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := s.Shutdown(flushCtx); err != nil {
+		logger.Error(fmt.Sprintf("[Shutdown] telemetry drain failed: %v", err))
+	}
+	if store, ok := s.pendingStore.(*lifecycle.FilePendingStore); ok && store != nil {
+		if err := store.Close(); err != nil {
+			logger.Error(fmt.Sprintf("[Shutdown] pending store close failed: %v", err))
+		}
+	}
+
+	if report.TimedOut {
+		return fmt.Errorf("shutdown reached its %s budget with %d unit(s) still active",
+			report.Duration.Round(time.Millisecond), report.Snapshot.Active)
+	}
+	logger.Info(fmt.Sprintf("[Shutdown] clean exit after %s; rejected=%d outcomes=%v",
+		report.Duration.Round(time.Millisecond), report.Snapshot.Rejected, report.Snapshot.ByOutcome))
+	return nil
+}
+
+// lifecycleLoggerAdapter bridges ginboot.Logger to lifecycle.Logger.
+type lifecycleLoggerAdapter struct{ l Logger }
+
+func (a lifecycleLoggerAdapter) Info(msg string, args ...any)  { a.l.Info(msg, args...) }
+func (a lifecycleLoggerAdapter) Warn(msg string, args ...any)  { a.l.Warn(msg, args...) }
+func (a lifecycleLoggerAdapter) Error(msg string, args ...any) { a.l.Error(msg, args...) }
 
 func (s *Server) SetRunner(runner Runner) {
 	s.runner = runner

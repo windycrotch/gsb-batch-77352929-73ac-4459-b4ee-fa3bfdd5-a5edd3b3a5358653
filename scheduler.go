@@ -9,8 +9,10 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/klass-lk/ginboot/lifecycle"
 	"github.com/robfig/cron/v3"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
@@ -122,6 +124,20 @@ type Scheduler struct {
 	wg         sync.WaitGroup
 	mu         sync.Mutex
 
+	// coord is the process-wide gate every run is admitted through. It is what
+	// makes "no new work after the stop signal" a property of the framework
+	// rather than a convention every worker has to remember. A scheduler built
+	// directly (tests) gets its own; a server-built scheduler shares the one the
+	// consumer registry uses, so a shutdown closes both gates at the same
+	// instant.
+	coord *lifecycle.Coordinator
+
+	// skippedOverlaps counts firings that arrived while the same worker was
+	// already running. The skip is deliberate — never a queue, never a silent
+	// drop — and is counted separately from every other outcome so an operator
+	// can tell a contended worker from a failing one.
+	skippedOverlaps atomic.Int64
+
 	// tick is how often this runtime is woken to look for due work. It bounds
 	// the resolution of every schedule, so registration validates against it.
 	tick time.Duration
@@ -139,11 +155,37 @@ func NewScheduler(logger Logger) *Scheduler {
 		tasks:  make(map[string]*ScheduledTask),
 		logger: logger,
 		tick:   tickFromEnv(),
+		coord:  lifecycle.New(lifecycle.WithGrace(shutdownGraceFromEnv())),
 	}
 	// Register default cloud event parsers
 	s.RegisterParser(&AWSEventBridgeParser{})
 	s.RegisterParser(&HTTPCronParser{})
 	return s
+}
+
+// BindCoordinator replaces the scheduler's own coordinator with a shared one.
+// The Server calls this so scheduler and consumers are gated by a single
+// shutdown. It must be called before Start.
+func (s *Scheduler) BindCoordinator(coord *lifecycle.Coordinator) {
+	if coord == nil {
+		return
+	}
+	s.mu.Lock()
+	s.coord = coord
+	s.mu.Unlock()
+}
+
+// Coordinator exposes the gate so the server's shutdown can drive it.
+func (s *Scheduler) Coordinator() *lifecycle.Coordinator {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.coord
+}
+
+// SkippedOverlaps is how many firings were skipped because their worker was
+// already executing. Each skip is also logged at warn with a distinct message.
+func (s *Scheduler) SkippedOverlaps() int64 {
+	return s.skippedOverlaps.Load()
 }
 
 // RegisterParser adds a cloud event parser for custom cloud providers.
@@ -277,8 +319,17 @@ func (s *Scheduler) Start(ctx context.Context) {
 func (s *Scheduler) runTaskLoop(ctx context.Context, t *ScheduledTask) {
 	defer s.wg.Done()
 
+	// Runs are detached from the loop's cancellation on purpose. Stop cancels
+	// this ctx the instant the signal arrives; if the worker inherited it, the
+	// grace window would be a fiction — every in-flight run would die at t=0
+	// instead of getting the configured five seconds. The coordinator derives a
+	// fresh grace context from the detached parent and is therefore the only
+	// thing allowed to cancel a running worker. Values (tracing spans) survive
+	// WithoutCancel; only the cancellation is dropped.
+	runCtx := context.WithoutCancel(ctx)
+
 	if t.options.RunOnStartup {
-		_ = s.executeTaskSafe(ctx, t)
+		_ = s.executeTaskSafe(runCtx, t)
 	}
 
 	// A cron task has no interval to build a ticker from, and time.NewTicker
@@ -288,7 +339,7 @@ func (s *Scheduler) runTaskLoop(ctx context.Context, t *ScheduledTask) {
 	// as it does deployed, where the tick does the waking. A schedule that only
 	// takes effect in production is a schedule nobody can test.
 	if t.schedule != nil {
-		s.runCronLoop(ctx, t)
+		s.runCronLoop(ctx, t, runCtx)
 		return
 	}
 
@@ -300,7 +351,7 @@ func (s *Scheduler) runTaskLoop(ctx context.Context, t *ScheduledTask) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			_ = s.executeTaskSafe(ctx, t)
+			_ = s.executeTaskSafe(runCtx, t)
 		}
 	}
 }
@@ -312,7 +363,11 @@ func (s *Scheduler) runTaskLoop(ctx context.Context, t *ScheduledTask) {
 // no such constraint: it can be told exactly when the next firing is and sleep
 // until then, which is both more accurate and cheaper than waking to discover
 // there is nothing to do.
-func (s *Scheduler) runCronLoop(ctx context.Context, t *ScheduledTask) {
+//
+// ctx drives the wait (and stops the loop on shutdown); runCtx is its
+// cancellation-detached form, handed to the actual worker so the grace window
+// rather than the loop controls when a run may be interrupted.
+func (s *Scheduler) runCronLoop(ctx, runCtx context.Context, t *ScheduledTask) {
 	for {
 		// UTC for the reason dueIn documents: a schedule must not mean a
 		// different instant here than it will once deployed.
@@ -329,16 +384,24 @@ func (s *Scheduler) runCronLoop(ctx context.Context, t *ScheduledTask) {
 			timer.Stop()
 			return
 		case <-timer.C:
-			_ = s.executeTaskSafe(ctx, t)
+			_ = s.executeTaskSafe(runCtx, t)
 		}
 	}
 }
 
-func (s *Scheduler) executeTaskSafe(ctx context.Context, t *ScheduledTask) (err error) {
+func (s *Scheduler) executeTaskSafe(ctx context.Context, t *ScheduledTask) error {
 	if t.options.SkipOverlaps {
 		t.mu.Lock()
 		if t.running {
-			s.logger.Warn(fmt.Sprintf("[Scheduler] Skipping overlapping execution for worker '%s'", t.options.Name))
+			// A firing while the previous one is still in flight is skipped, not
+			// queued: a queue would let a slow worker pile up a backlog of
+			// firings that all stampede when it finishes, and a silent drop
+			// would make the skip invisible. The distinct counter and log line
+			// are the "distinguishable record" the skip must leave.
+			s.skippedOverlaps.Add(1)
+			s.logger.Warn(fmt.Sprintf(
+				"[Scheduler] Skipping overlapping execution for worker '%s' (total skipped: %d)",
+				t.options.Name, s.skippedOverlaps.Load()))
 			t.mu.Unlock()
 			return nil
 		}
@@ -352,6 +415,51 @@ func (s *Scheduler) executeTaskSafe(ctx context.Context, t *ScheduledTask) (err 
 		}()
 	}
 
+	// Admission and the grace clock belong to the coordinator, so the rules are
+	// identical for a ticker firing, a cron firing, a manual call and a Lambda
+	// tick: after shutdown begins this returns a rejection without running the
+	// worker; before it, the worker runs under a context cancelled exactly when
+	// the grace ends, and an overdue run is fixed as incomplete.
+	coord := s.coord
+	if coord == nil {
+		// A zero-value Scheduler must still work once; its gate never closes,
+		// matching the behavior before the coordinator existed.
+		s.mu.Lock()
+		if s.coord == nil {
+			s.coord = lifecycle.New()
+		}
+		coord = s.coord
+		s.mu.Unlock()
+	}
+	var innerErr error
+	rec := lifecycle.Supervise(ctx, coord, "worker", t.options.Name,
+		func(runCtx context.Context) error {
+			innerErr = s.runWorkerOnce(runCtx, t)
+			return innerErr
+		})
+
+	switch rec.Outcome {
+	case lifecycle.OutcomeSuccess:
+		return nil
+	case lifecycle.OutcomeFailed:
+		// Keep the original typed error rather than the stringified detail the
+		// record holds, so callers using errors.Is keep working.
+		return innerErr
+	case lifecycle.OutcomeCancelled, lifecycle.OutcomeIncomplete:
+		return fmt.Errorf("%w: worker %q was %s during shutdown",
+			ErrIncomplete, t.options.Name, rec.Outcome)
+	case lifecycle.OutcomeRejected:
+		return fmt.Errorf("%w: worker %q was not started", lifecycle.ErrShuttingDown, t.options.Name)
+	default:
+		return innerErr
+	}
+}
+
+// runWorkerOnce is one actual execution: span, panic containment, logging. It
+// is invoked only for work the coordinator admitted, and receives the
+// coordinator's grace context so a cooperative worker stops when the grace
+// ends.
+func (s *Scheduler) runWorkerOnce(ctx context.Context, t *ScheduledTask) (err error) {
 	// The run span, and the record of what it did.
 	//
 	// Started here rather than around the whole tick so that one span describes
@@ -412,13 +520,24 @@ func (s *Scheduler) executeTaskSafe(ctx context.Context, t *ScheduledTask) (err 
 	return err
 }
 
-// Stop gracefully stops all running background workers, waiting up to timeout for completion.
+// Stop gracefully stops all running background workers, waiting up to timeout
+// for every admitted run to reach a terminal state.
+//
+// Closing the coordinator gate is what actually enforces the contract: after
+// this returns, no new firing can start, and any run still alive when its grace
+// window ends has been recorded as incomplete rather than success.
 func (s *Scheduler) Stop(timeout time.Duration) {
 	s.mu.Lock()
-	if s.cancelFunc != nil {
-		s.cancelFunc()
-	}
+	cancel := s.cancelFunc
+	coord := s.coord
 	s.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
+	}
+	if coord != nil {
+		coord.BeginShutdown()
+	}
 
 	done := make(chan struct{})
 	go func() {

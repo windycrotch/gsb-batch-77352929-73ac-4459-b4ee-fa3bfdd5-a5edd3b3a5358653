@@ -8,6 +8,8 @@ import (
 	"sort"
 	"strings"
 	"sync"
+
+	"github.com/klass-lk/ginboot/lifecycle"
 )
 
 // An application is woken by three things: a request, a clock, and an event.
@@ -238,13 +240,58 @@ type ConsumerRegistry struct {
 	mu        sync.RWMutex
 	consumers map[string]Consumer
 	logger    Logger
+
+	// coord gates batch delivery the same way it gates worker runs: once
+	// shutdown begins every new batch is refused and counted. Nil only in a
+	// registry constructed before the wiring existed; every production path
+	// supplies one.
+	coord *lifecycle.Coordinator
+	// store makes cancelled, rejected and failed batches redeliverable after a
+	// restart. Nil keeps outcomes in memory.
+	store lifecycle.BatchStore
 }
 
 func NewConsumerRegistry(logger Logger) *ConsumerRegistry {
 	return &ConsumerRegistry{
 		consumers: make(map[string]Consumer),
 		logger:    logger,
+		coord:     lifecycle.New(lifecycle.WithGrace(shutdownGraceFromEnv())),
 	}
+}
+
+// BindCoordinator shares the process-wide coordinator with the registry.
+// Called once by the Server so worker firings and batch deliveries are gated
+// by the same shutdown.
+func (r *ConsumerRegistry) BindCoordinator(coord *lifecycle.Coordinator) {
+	if coord == nil {
+		return
+	}
+	r.mu.Lock()
+	r.coord = coord
+	r.mu.Unlock()
+}
+
+// BindPendingStore attaches durable redelivery storage.
+func (r *ConsumerRegistry) BindPendingStore(store lifecycle.BatchStore) {
+	r.mu.Lock()
+	r.store = store
+	r.mu.Unlock()
+}
+
+// Coordinator exposes the gate, mainly for the server's shutdown sequence and
+// the observability endpoint.
+func (r *ConsumerRegistry) Coordinator() *lifecycle.Coordinator {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.coord
+}
+
+// PendingStore exposes the durable store so startup redelivery and tests can
+// read unresolved batches.
+func (r *ConsumerRegistry) PendingStore() lifecycle.BatchStore {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return r.store
 }
 
 // Register adds a consumer.

@@ -1,0 +1,142 @@
+---
+title: "Graceful Shutdown & Redelivery"
+description: "How Ginboot drains workers and event batches on a stop signal, records observable terminal states, and redelivers unfinished work after a restart."
+icon: Power
+---
+
+A rolling deploy or a scale-in event sends the process a stop signal while it
+still has work in flight. Without one authority deciding when work may start
+and what counts as success, that moment produces three familiar failures: a
+task that keeps writing in the background after the signal, a batch logged as
+successful though only some of its records were delivered, and — on the next
+start — the same events processed twice.
+
+Ginboot coordinates that moment through a single **lifecycle coordinator**.
+Workers and event consumers share one gate, so the rules below are enforced in
+one place rather than reimplemented by every job.
+
+## What happens when the signal arrives
+
+1. **The gate closes.** Every new scheduled firing and every new batch
+   delivery is refused and counted in the rejection counter. Nothing is
+   silently dropped.
+2. **In-flight work gets a grace window of five seconds.** A cooperative unit
+   finishes or observes its context being cancelled.
+3. **Anything still running when the grace ends is marked `incomplete` — never
+   success.** The outcome is fixed at the deadline, so a worker that ignores
+   cancellation and returns `nil` afterwards cannot turn itself into a success.
+4. **The process exits within eight seconds** of the signal: five seconds of
+   grace plus time to stop the HTTP listener, flush telemetry and close
+   durable state.
+
+The budgets are configurable but default to the contracted values:
+
+| Environment variable | Default | Meaning |
+| --- | --- | --- |
+| `GINBOOT_SHUTDOWN_GRACE` | `5s` | Window in-flight work gets after the signal |
+| `GINBOOT_PENDING_DIR` | _(unset)_ | Directory for durable redelivery state |
+
+## No parallel execution of one task
+
+A task name runs at most once at a time. When a firing arrives while the
+previous execution is still running, the later firing is **skipped** — never
+queued (which would pile up a stampede) and never lost silently. Each skip is
+counted and logged with a distinct message, and the running total is available
+on the lifecycle endpoint as `skippedOverlaps`.
+
+## Per-record batch outcomes
+
+The unit of success or failure inside a batch is the **record**, not the
+batch. Of ten records where the fourth fails, exactly the fourth is reported
+for redelivery; the other nine stay successful and are never reprocessed. A
+panicking handler is contained to the one record it was handling.
+
+A batch interrupted by shutdown records every record it never reached as
+`cancelled`, so those records are redelivered rather than acknowledged as
+done. An event ID is never treated as complete until its handler has actually
+returned success.
+
+## Durable redelivery after a restart
+
+Set `GINBOOT_PENDING_DIR` to a writable directory and every redeliverable
+outcome — failed, cancelled, incomplete or rejected — is appended to an
+append-only JSONL journal per consumer, including the event payloads. On the
+next start Ginboot replays the unfinished batches **before accepting new
+traffic**:
+
+- records that already succeeded are not replayed;
+- a batch whose remaining records now succeed gets a tombstone and never
+  resurfaces;
+- a batch that still fails stays in the journal for the next restart.
+
+Without the directory set, outcomes are still counted and observed in memory;
+only cross-restart durability is disabled.
+
+## Observing the terminal state
+
+The same access controls as the worker and trigger manifests protect a
+read-only lifecycle endpoint:
+
+```
+GET /_ginboot/lifecycle
+```
+
+```json
+{
+  "shuttingDown": false,
+  "grace": "5s",
+  "active": 0,
+  "accepted": 1240,
+  "rejected": 0,
+  "completed": 1240,
+  "byOutcome": {
+    "success": 1231,
+    "failed": 2,
+    "incomplete": 4,
+    "cancelled": 3
+  },
+  "skippedOverlaps": 17
+}
+```
+
+Every non-successful run and batch also emits a structured `[Lifecycle]` log
+line carrying its kind, name, attempt number and terminal outcome.
+
+## Handling the signal yourself
+
+`server.Start` installs the SIGINT/SIGTERM handler and runs the coordinated
+shutdown automatically, including draining the HTTP server with
+`http.Server.Shutdown`. A second signal exits immediately, so an operator who
+asks twice is never trapped behind the grace window.
+
+When you drive a scheduler or registry directly, the same primitives are
+available:
+
+```go
+coord := server.Scheduler().Coordinator() // shared with consumers
+coord.BeginShutdown()                     // close the gate, start the grace
+if !coord.WaitForTerminal(8 * time.Second) {
+	// something never reached a terminal state
+}
+fmt.Println(coord.Snapshot())             // the observable final counts
+```
+
+## Acceptance harness
+
+The repository ships a real-process acceptance harness under `acceptance/`
+(standard library plus the lifecycle module). It spawns and kills actual
+server processes and asserts the contracted numbers end to end:
+
+- admission P95 under 200 ms with 200 concurrent triggers and batches of ten;
+- signal-to-terminal P99 within five seconds;
+- signal-to-exit within eight seconds;
+- drain-period heap growth within 64 MiB of baseline;
+- overlap skips counted, post-signal work refused, partial failures precise,
+  and unfinished batches redelivered after a restart.
+
+Run it repeatedly to reproduce the numbers locally:
+
+```bash
+cd acceptance
+go run . orchestrate -workdir ./acceptance-work -cycles 3
+```
