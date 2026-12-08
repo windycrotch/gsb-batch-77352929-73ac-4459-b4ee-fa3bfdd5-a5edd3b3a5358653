@@ -1,28 +1,24 @@
 package adapter
 
-import (
-	"fmt"
-)
+import "fmt"
 
-// region "handleDisconnect" removes a user's email from the online users list when they disconnect.
-func (adapter *socketAdapter) handleDisconnect(email string) {
-	// Iterate through the list of online user emails.
-	for i, existingEmail := range adapter.onlineUserEmails {
-		// Check if the current email matches the disconnected user's email.
-		if existingEmail == email {
-			// Remove the email from the online users list.
-			adapter.onlineUserEmails = append(adapter.onlineUserEmails[:i], adapter.onlineUserEmails[i+1:]...)
-			fmt.Println(email, " is offline") // Log the user's disconnection.
-
-			// Emit the updated online users list to notify all clients.
-			adapter.Gateway.Emit("onlineUsers", adapter.onlineUserEmails)
-
-			break // Exit the loop after removing the email.
-		}
-	}
-
-	// Emit the updated online users list again (redundant here, can be removed).
-	adapter.Gateway.Emit("onlineUsers", adapter.onlineUserEmails)
+// region "handleDisconnect" removes one socket connection from the presence
+// registry. The email disappears from the roster only when its last live
+// connection closes (or immediately for a single-connection user), so a
+// graceful disconnect is reflected in the next roster broadcast well within
+// the 2s bound. Reconnecting with the same identity registers a fresh
+// connection and restores the email; the client re-emits joinRoom to restore
+// its room membership.
+//
+// Only the registry update and a coalescing wake-up happen here; the roster
+// broadcast is performed asynchronously by the single publisher goroutine. This
+// matters because the Socket.IO library can invoke disconnect handlers
+// re-entrantly from inside a failing broadcast write, and emitting inline under
+// a lock could self-deadlock.
+func (adapter *socketAdapter) handleDisconnect(email, connID string) {
+	snapshot := adapter.presence.Disconnect(email, connID)
+	fmt.Println(email, " connection ", connID, " offline; roster emails: ", len(snapshot))
+	adapter.notifyRosterChanged()
 }
 
 // endregion

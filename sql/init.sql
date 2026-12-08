@@ -63,6 +63,7 @@ CREATE TABLE IF NOT EXISTS public."USER_ROOM"
 CREATE TABLE IF NOT EXISTS public."MESSAGE"
 (
     message_id uuid NOT NULL DEFAULT gen_random_uuid(),
+    seq bigint NOT NULL GENERATED ALWAYS AS IDENTITY ( INCREMENT 1 START 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1 ),
     message_content text COLLATE pg_catalog."default" NOT NULL,
     sender_id character varying COLLATE pg_catalog."default" NOT NULL,
     room_id uuid NOT NULL,
@@ -82,6 +83,11 @@ CREATE TABLE IF NOT EXISTS public."MESSAGE"
     ON UPDATE NO ACTION
     ON DELETE NO ACTION
     );
+
+-- Hot-path indexes for room history ordering and the monotonic last-message
+-- pointer guard (seq comparison against the room's current pointer).
+CREATE INDEX IF NOT EXISTS idx_message_room_created ON public."MESSAGE" (room_id, "createdAt" ASC);
+CREATE INDEX IF NOT EXISTS idx_message_room_seq ON public."MESSAGE" (room_id, seq ASC);
 
 CREATE TABLE IF NOT EXISTS public."FRIEND"
 (
@@ -126,3 +132,15 @@ EXCEPTION
         ROLLBACK;
         RAISE;
 END $$;
+
+-- ---------------------------------------------------------------------------
+-- Incremental migration for databases created by the previous schema:
+-- add the monotonic per-message sequence used by the room last-message
+-- pointer guard, plus the hot-path indexes. Safe to re-run.
+-- ---------------------------------------------------------------------------
+ALTER TABLE public."MESSAGE"
+    ADD COLUMN IF NOT EXISTS seq bigint GENERATED ALWAYS AS IDENTITY
+    (INCREMENT 1 START 1 MINVALUE 1 MAXVALUE 9223372036854775807 CACHE 1);
+
+CREATE INDEX IF NOT EXISTS idx_message_room_created ON public."MESSAGE" (room_id, "createdAt" ASC);
+CREATE INDEX IF NOT EXISTS idx_message_room_seq ON public."MESSAGE" (room_id, seq ASC);

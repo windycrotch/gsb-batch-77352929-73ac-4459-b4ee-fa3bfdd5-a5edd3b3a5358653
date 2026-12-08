@@ -24,3 +24,10 @@ go.work
 
 /tmp
 /.idea
+
+# Local verification artifacts
+/bin/
+/test-results/
+/logs/
+/scripts/loadgen/node_modules/
+*.log

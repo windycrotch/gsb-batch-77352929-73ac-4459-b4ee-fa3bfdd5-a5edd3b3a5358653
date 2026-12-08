@@ -1,0 +1,14 @@
+{
+  "name": "swiftchat-loadgen",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Repeatable Socket.IO load/verification generator for the SwiftChat presence and broadcast fixes",
+  "scripts": {
+    "budget": "node loadgen.mjs budget",
+    "functional": "node loadgen.mjs functional"
+  },
+  "dependencies": {
+    "socket.io-client": "4.8.4"
+  }
+}

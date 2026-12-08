@@ -40,8 +40,14 @@ type Response struct {
 
 // endregion
 
-// region "SendResponse" sends a structured response back through the callback
+// region "SendResponse" sends a structured response back through the callback.
+// A nil callback means the client emitted the event without an acknowledgement;
+// the response is simply skipped so high-rate fire-and-forget producers cannot
+// panic the event dispatch goroutine.
 func SendResponse(callback func([]interface{}, error), status, message string) {
+	if callback == nil {
+		return
+	}
 	response := []interface{}{Response{Status: status, Message: message}} // Create a response object
 	callback(response, nil)                                               // Invoke the callback with the response
 }

@@ -10,6 +10,11 @@ import (
 
 type Message struct {
 	MessageID         uuid.UUID         `json:"message_id" gorm:"not null;type:uuid;primaryKey;default:gen_random_uuid()"`
+	// Seq is a database-assigned monotonically increasing per-table sequence
+	// used to order room last-message pointer updates under concurrent
+	// transactions so the pointer can never move backwards. It is read-only
+	// from GORM's perspective (the IDENTITY column owns generation).
+	Seq               int64             `json:"seq" gorm:"column:seq;->"`
 	MessageContent    string            `json:"message_content" gorm:"not null"`
 	SenderID          string            `json:"sender_id" gorm:"not null"`
 	RoomID            uuid.UUID         `json:"room_id" gorm:"not null;type:uuid"`

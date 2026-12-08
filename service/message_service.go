@@ -36,8 +36,20 @@ func (s *messageService) Create(tx *gorm.DB, message *models.Message) (*models.M
 
 // endregion
 
-// region "InsertAndUpdateRoom" creates a new message and updates the corresponding room
+// region "InsertAndUpdateRoom" creates a new message and updates the corresponding room.
+//
+// The submission is idempotent on MessageID: a retry carrying the same
+// message_id inserts nothing and returns the already-stored row. The room's
+// last-message pointer is advanced by a monotonic, conflict-safe SQL update so
+// concurrent or out-of-order transactions can never move it backwards.
 func (s *messageService) InsertAndUpdateRoom(message *models.Message) (*models.Message, error) {
+	// Assign the idempotency key up front when the caller did not supply one.
+	// This keeps the broadcast payload and the room pointer stable for the
+	// lifetime of the request.
+	if message.MessageID == uuid.Nil {
+		message.MessageID = uuid.New()
+	}
+
 	// Start a new database transaction.
 	tx := s.MessageRepository.GetDB().Begin()
 	if tx.Error != nil {
@@ -45,26 +57,31 @@ func (s *messageService) InsertAndUpdateRoom(message *models.Message) (*models.M
 		return nil, tx.Error
 	}
 
-	// Create a new message and check for errors.
-	addedMessage, err := s.Create(tx, message)
-	if err != nil {
+	// Idempotently create the new message.
+	created, createErr := s.MessageRepository.CreateIfNotExists(tx, message)
+	if createErr != nil {
 		// Rollback the transaction in case of an error.
 		tx.Rollback()
-		return nil, err
+		return nil, createErr
 	}
 
-	// Prepare the room data for updating.
-	whereRoom := &models.Room{
-		RoomID: message.RoomID, // Specify the room to update using the room ID from the message.
+	if !created {
+		// Same message_id was already committed by an earlier (possibly
+		// retried) submission. End the empty transaction and return the
+		// stored record; the adapter's broadcast dedup suppresses a repeat
+		// fan-out.
+		tx.Rollback()
+		existing, getErr := s.MessageRepository.GetByMessageID(message.MessageID)
+		if getErr != nil {
+			return nil, getErr
+		}
+		return existing, nil
 	}
 
-	updateRoom := &models.Room{
-		LastMessageID: message.MessageID, // Set the last message ID to the new message's ID.
-	}
-
-	// Update the room with the new last message details.
-	if updateErr := s.RoomService.Update(tx, whereRoom, updateRoom); updateErr != nil {
-		// Rollback the transaction if the update fails.
+	// Advance the room last-message pointer with a monotonic guard inside the
+	// same transaction as the insert.
+	if updateErr := s.MessageRepository.UpdateRoomLastMessageMonotonic(tx, message.RoomID, message.MessageID); updateErr != nil {
+		// Rollback the transaction if the pointer update fails.
 		tx.Rollback()
 		return nil, updateErr
 	}
@@ -75,7 +92,7 @@ func (s *messageService) InsertAndUpdateRoom(message *models.Message) (*models.M
 	}
 
 	// Return the added message.
-	return addedMessage, nil
+	return message, nil
 }
 
 // endregion

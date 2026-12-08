@@ -13,6 +13,16 @@ import (
 // secretKey is used for signing and verifying JWT tokens.
 var secretKey []byte
 
+// jwtSecretKey returns the cached signing key when present and otherwise reads
+// JWT_SECRET_KEY from the environment. This keeps token verification working
+// even when GenerateToken has not run earlier in the process (e.g. signup).
+func jwtSecretKey() []byte {
+	if len(secretKey) > 0 {
+		return secretKey
+	}
+	return []byte(os.Getenv("JWT_SECRET_KEY"))
+}
+
 // region "GenerateToken" creates a new JWT token with the given claims.
 func GenerateToken(jwtClaims jwt.MapClaims) (string, error) {
 	// Load the JWT secret key from environment variables.
@@ -40,7 +50,7 @@ func GenerateToken(jwtClaims jwt.MapClaims) (string, error) {
 func VerifyToken(tokenString string) error {
 	// Parse the token and use the secret key for verification.
 	token, err := jwt.Parse(tokenString, func(token *jwt.Token) (interface{}, error) {
-		return secretKey, nil // Return the secret key for signing method verification.
+		return jwtSecretKey(), nil // Return the secret key for signing method verification.
 	})
 
 	if err != nil {
@@ -69,7 +79,7 @@ func GetClaims(tokenString string) (map[string]interface{}, error) {
 	claims := jwt.MapClaims{} // Create a map to hold claims.
 	// Parse the token with claims.
 	_, parseErr := jwt.ParseWithClaims(tokenString, claims, func(token *jwt.Token) (interface{}, error) {
-		return secretKey, nil // Return the secret key for signature verification.
+		return jwtSecretKey(), nil // Return the secret key for signature verification.
 	})
 
 	if parseErr != nil {
