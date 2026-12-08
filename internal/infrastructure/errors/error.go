@@ -19,6 +19,17 @@ const (
 	// BudgetExceededErr is returned when a customer has reached their URL creation limit.
 	BudgetExceededErr = errorStr("budget exceeded")
 
+	// NotFoundErr is returned when a requested short link does not exist.
+	NotFoundErr = errorStr("url not found")
+
+	// ShuttingDownErr is returned when the service is draining shutdown and no
+	// longer accepts new create/refresh requests.
+	ShuttingDownErr = errorStr("service is shutting down")
+
+	// TokenDeletedErr is returned when a preview write targets a token whose
+	// deletion has already been committed (tombstone).
+	TokenDeletedErr = errorStr("token has been deleted")
+
 	// NotURLOwnerErr is returned when a customer tries to access a URL they do not own.
 	NotURLOwnerErr = errorStr("not url owner")
 )

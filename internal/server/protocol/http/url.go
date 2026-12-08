@@ -85,6 +85,12 @@ func (uh *URLHandler) addUrlHandle(resp http.ResponseWriter, req *http.Request) 
 			json.NewEncoder(resp).Encode(map[string]string{"message": "budget exceeded"})
 			return
 		}
+		if intErr.ShuttingDownErr.Is(err) {
+			resp.WriteHeader(http.StatusServiceUnavailable)
+			// nolint:errcheck
+			json.NewEncoder(resp).Encode(map[string]string{"message": "service is shutting down"})
+			return
+		}
 		log.WithError(err).Error("add URL request failed")
 		uh.internalServerError(err, resp)
 		return
@@ -123,6 +129,11 @@ func (uh *URLHandler) fetchUrlHandle(resp http.ResponseWriter, req *http.Request
 
 	urlData, err := uh.urlService.Fetch(req.Context(), token)
 	if err != nil {
+		if intErr.NotFoundErr.Is(err) {
+			log.Info("fetch URL: token not found")
+			uh.notFoundError(resp)
+			return
+		}
 		log.WithError(err).Error("fetch URL request failed")
 		uh.internalServerError(err, resp)
 		return
@@ -214,6 +225,11 @@ func (uh *URLHandler) redirectHandle(resp http.ResponseWriter, req *http.Request
 
 	urlData, err := uh.urlService.Fetch(req.Context(), token)
 	if err != nil {
+		if intErr.NotFoundErr.Is(err) {
+			log.Info("redirect: token not found")
+			uh.notFoundError(resp)
+			return
+		}
 		log.WithError(err).Error("redirect request failed")
 		uh.internalServerError(err, resp)
 		return
@@ -256,6 +272,12 @@ func (uh *URLHandler) refreshOgHandle(resp http.ResponseWriter, req *http.Reques
 
 	err := uh.urlService.RefreshOG(req.Context(), token)
 	if err != nil {
+		if intErr.ShuttingDownErr.Is(err) {
+			resp.WriteHeader(http.StatusServiceUnavailable)
+			// nolint:errcheck
+			json.NewEncoder(resp).Encode(map[string]string{"message": "service is shutting down"})
+			return
+		}
 		log.WithError(err).Error("OG refresh request failed")
 		uh.internalServerError(err, resp)
 		return
@@ -293,4 +315,12 @@ func (uh *URLHandler) internalServerError(err error, resp http.ResponseWriter) {
 	json.NewEncoder(resp).Encode(&InternalServerError{
 		Message: err.Error(),
 	})
+}
+
+// notFoundError writes the stable not-exist response used by query and
+// redirect paths for tokens that never existed or have been deleted.
+func (uh *URLHandler) notFoundError(resp http.ResponseWriter) {
+	resp.WriteHeader(http.StatusNotFound)
+	// nolint:errcheck
+	json.NewEncoder(resp).Encode(map[string]string{"message": "not found"})
 }

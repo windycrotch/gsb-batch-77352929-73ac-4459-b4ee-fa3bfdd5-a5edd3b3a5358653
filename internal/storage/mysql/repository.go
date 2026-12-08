@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"time"
 
 	"github.com/jmoiron/sqlx"
@@ -13,6 +14,7 @@ import (
 	otelmetric "go.opentelemetry.io/otel/metric"
 
 	"github.com/majidgolshadi/url-shortner/internal/domain"
+	intErr "github.com/majidgolshadi/url-shortner/internal/infrastructure/errors"
 	intLogger "github.com/majidgolshadi/url-shortner/internal/infrastructure/logger"
 	"github.com/majidgolshadi/url-shortner/internal/infrastructure/telemetry"
 	"github.com/majidgolshadi/url-shortner/internal/storage"
@@ -96,7 +98,10 @@ func (r *repository) Save(ctx context.Context, url *domain.URL) error {
 		))
 		span.RecordError(translatedErr)
 		span.SetStatus(codes.Error, "failed to save URL")
-		log.WithError(translatedErr).Error("failed to save URL to database")
+		// Log the raw driver error alongside the translated sentinel so the
+		// exact MySQL code/duplicate value is observable in operations.
+		log.WithError(translatedErr).WithField("db_error", err.Error()).
+			Error("failed to save URL to database")
 		return translatedErr
 	}
 
@@ -172,6 +177,11 @@ func (r *repository) Fetch(ctx context.Context, token string) (*domain.URL, erro
 	))
 
 	if err != nil {
+		// A missing token is a domain "not found" rather than a storage failure;
+		// callers map it to the stable not-exist semantics.
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, intErr.NotFoundErr
+		}
 		r.queryErrors.Add(ctx, 1, otelmetric.WithAttributes(
 			attribute.String("db.operation", "SELECT"),
 		))
