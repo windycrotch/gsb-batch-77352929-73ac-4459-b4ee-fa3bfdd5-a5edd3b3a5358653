@@ -24,6 +24,11 @@ type Client struct {
 	Logger      Logger
 	CacheConfig *CacheConfig
 
+	// flights coalesces concurrent cache refreshes (expiry misses and forced
+	// refreshes) for the same cache key into a single origin request. Its zero
+	// value is ready to use; Client is always used through a pointer.
+	flights flightGroup
+
 	// mu guards BaseURL against concurrent SetBaseURL calls.
 	mu sync.RWMutex
 	// proxyTransports caches one *http.Transport per proxy configuration so
@@ -746,11 +751,13 @@ func (c *Client) Request(options *RequestOptions) (result *Response, err error) 
 		c.Logger.LogRequest(req, options.LogLevel)
 	}
 
-	// Cache lookup happens only once the outgoing headers are final, so the key
-	// reflects credentials added by interceptors or custom headers.
-	var cacheKey string
-	shouldCache := shouldCacheRequest(c.CacheConfig, options)
-	if shouldCache {
+	// The cache key is computed only once the outgoing headers are final, so
+	// the key reflects credentials added by request interceptors, Auth and
+	// custom headers; the body hash separates payloads that differ only in
+	// the request body.
+	cacheEnabled := shouldCacheRequest(c.CacheConfig, options)
+	cacheKey := ""
+	if cacheEnabled {
 		var bodyHash string
 		if len(bodyBytes) > 0 {
 			sum := sha256.Sum256(bodyBytes)
@@ -759,28 +766,102 @@ func (c *Client) Request(options *RequestOptions) (result *Response, err error) 
 		cacheKey = generateCacheKey(c.CacheConfig, options, fullURL, flattenHeaders(req.Header), bodyHash)
 	}
 
-	if shouldCache && !shouldForceRefresh(options) {
+	// Fast path: serve a fresh cached entry. ForceRefresh bypasses the lookup
+	// so the request always goes back to the origin.
+	if cacheEnabled && !shouldForceRefresh(options) {
 		if entry := c.CacheConfig.Cache.Get(cacheKey); entry != nil {
-			cached := responseFromCache(entry, req)
-			if c.Logger != nil {
-				c.Logger.LogResponse(cached, entry.Body, time.Since(startTime), options.LogLevel)
-			}
-			if options.ValidateStatus != nil && !options.ValidateStatus(cached.StatusCode) {
-				return nil, fmt.Errorf("Request failed with status code: %v", cached.StatusCode)
-			}
-			for _, interceptor := range options.InterceptorOptions.ResponseInterceptors {
-				if err := interceptor(cached); err != nil {
-					return nil, fmt.Errorf("response interceptor failed: %w", err)
-				}
-			}
-			return &Response{
-				StatusCode: cached.StatusCode,
-				Headers:    cached.Header,
-				Body:       entry.Body,
-			}, nil
+			return c.serveCachedEntry(entry, req, options, startTime)
 		}
 	}
 
+	if cacheEnabled {
+		// Coalesce concurrent refreshes of the same key (an expired entry or
+		// a ForceRefresh burst): at most one goroutine reaches the origin;
+		// the others wait for the published entry and serve it themselves.
+		return c.refreshCached(cacheKey, req, options, startTime, shouldForceRefresh(options))
+	}
+
+	return c.executeOrigin(options, req, startTime, "", false)
+}
+
+// serveCachedEntry runs the cache-hit pipeline for one entry: request logging,
+// the caller's status validator and response interceptors. It is used for both
+// ordinary hits and the waiters of a coalesced refresh, so per-request
+// validation and interceptors always execute on cached data.
+func (c *Client) serveCachedEntry(entry *CacheEntry, req *http.Request, options *RequestOptions, startTime time.Time) (*Response, error) {
+	cached := responseFromCache(entry, req)
+	if c.Logger != nil {
+		c.Logger.LogResponse(cached, entry.Body, time.Since(startTime), options.LogLevel)
+	}
+	if options.ValidateStatus != nil && !options.ValidateStatus(cached.StatusCode) {
+		return nil, fmt.Errorf("Request failed with status code: %v", cached.StatusCode)
+	}
+	for _, interceptor := range options.InterceptorOptions.ResponseInterceptors {
+		if err := interceptor(cached); err != nil {
+			return nil, fmt.Errorf("response interceptor failed: %w", err)
+		}
+	}
+	return &Response{
+		StatusCode: cached.StatusCode,
+		Headers:    cached.Header,
+		Body:       entry.Body,
+	}, nil
+}
+
+// refreshCached joins or leads the single-flight refresh for cacheKey. The
+// leader runs the full origin pipeline (including its own validation and
+// interceptors and the cache write). A joining waiter re-reads the published
+// entry and runs its own cache-hit pipeline. If the leader published nothing
+// (origin/validation/interceptor failure, a non-cacheable response, or a
+// closed cache that rejects writes), the waiter reuses the leader's outcome
+// instead of issuing a duplicate origin call.
+//
+// The leader double-checks the cache before fetching on the non-forced path:
+// a caller can become leader after a just-settled flight whose refresh already
+// published a fresh entry; the double-check turns that late arrival into a
+// cache hit instead of a second origin call.
+func (c *Client) refreshCached(cacheKey string, req *http.Request, options *RequestOptions, startTime time.Time, force bool) (*Response, error) {
+	result, err, leader := c.flights.do(cacheKey, func() (*Response, error) {
+		if !force {
+			// Stats-free double-check: a just-settled coalesced refresh may
+			// have published a fresh entry before this leader acquired the
+			// flight slot (late arrival after the previous flight ended).
+			if entry := c.peekCacheEntry(cacheKey); entry != nil && !entry.IsExpired() {
+				return c.serveCachedEntry(entry, req, options, startTime)
+			}
+		}
+		return c.executeOrigin(options, req, startTime, cacheKey, true)
+	})
+	if leader {
+		return result, err
+	}
+	if entry := c.CacheConfig.Cache.Get(cacheKey); entry != nil {
+		return c.serveCachedEntry(entry, req, options, startTime)
+	}
+	return result, err
+}
+
+// cacheEntryPeeker is implemented by caches that support a stats-free lookup
+// for the coalescer's leader double-check. *MemoryCache implements it.
+type cacheEntryPeeker interface {
+	peek(key string) *CacheEntry
+}
+
+// peekCacheEntry returns a cache entry without recording a hit/miss when the
+// configured cache supports it; otherwise it falls back to the counting Get.
+func (c *Client) peekCacheEntry(key string) *CacheEntry {
+	if peeker, ok := c.CacheConfig.Cache.(cacheEntryPeeker); ok {
+		return peeker.peek(key)
+	}
+	return c.CacheConfig.Cache.Get(key)
+}
+
+// executeOrigin performs the real HTTP exchange for a request: client setup,
+// sending the request, reading the body, status validation, response
+// interceptors and (when cacheEnabled) writing a cacheable success to the
+// cache. It is the leader action of a coalesced cache refresh when caching is
+// enabled.
+func (c *Client) executeOrigin(options *RequestOptions, req *http.Request, startTime time.Time, cacheKey string, cacheEnabled bool) (result *Response, err error) {
 	baseHTTPClient := c.HTTPClient
 	if baseHTTPClient == nil {
 		baseHTTPClient = http.DefaultClient
@@ -870,7 +951,7 @@ func (c *Client) Request(options *RequestOptions) (result *Response, err error) 
 		}
 	}
 
-	if shouldCache && resp.StatusCode >= 200 && resp.StatusCode < 300 && !responseForbidsCaching(resp.Header) {
+	if cacheEnabled && resp.StatusCode >= 200 && resp.StatusCode < 300 && !responseForbidsCaching(resp.Header) {
 		if ttl := getCacheTTL(c.CacheConfig, options); ttl > 0 {
 			headers := resp.Header.Clone()
 			// Cookies are per-client state and must never be replayed to

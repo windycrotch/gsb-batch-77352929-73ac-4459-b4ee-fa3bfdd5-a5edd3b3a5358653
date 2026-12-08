@@ -134,7 +134,7 @@ func DefaultCacheKeyFunc(method, fullURL string, headers map[string]string) stri
 	return key + ":h=" + hex.EncodeToString(sum[:])
 }
 
-// MemoryCache is a thread-safe in-memory cache implementation
+// MemoryCache is a thread-safe in-memory cache implementation.
 type MemoryCache struct {
 	// hits and misses use atomic.Int64, which guarantees the 8-byte
 	// alignment that 32-bit platforms require for atomic access.
@@ -145,11 +145,20 @@ type MemoryCache struct {
 	maxSize         int
 	cleanupInterval time.Duration
 	stopChan        chan struct{}
-	stopped         bool
+	// closed is guarded by mu and marks the cache as shut down. Once closed,
+	// Set rejects new entries and the cleanup loop has been asked to stop.
+	closed bool
+	// cleanupWg tracks the background cleanup goroutine so Close can wait for
+	// it to exit before returning, guaranteeing no background activity remains.
+	cleanupWg sync.WaitGroup
+	// seq assigns a monotonically increasing order to every stored entry,
+	// used as a deterministic tie-breaker for oldest-entry eviction.
+	seq uint64
 }
 
 type memoryCacheEntry struct {
 	entry *CacheEntry
+	seq   uint64
 }
 
 // MemoryCacheOptions configures the MemoryCache
@@ -179,7 +188,8 @@ func NewMemoryCache(opts *MemoryCacheOptions) *MemoryCache {
 		stopChan:        make(chan struct{}),
 	}
 
-	// Start background cleanup goroutine
+	// Track the cleanup goroutine so Close can wait for its full exit.
+	mc.cleanupWg.Add(1)
 	go mc.cleanupLoop()
 
 	return mc
@@ -210,7 +220,8 @@ func (c *MemoryCache) Get(key string) *CacheEntry {
 	return entryCopy
 }
 
-// Set stores a response in the cache
+// Set stores a response in the cache. Writes after Close are silently ignored
+// so a shutting-down cache never grows new entries.
 func (c *MemoryCache) Set(key string, entry *CacheEntry, ttl time.Duration) {
 	if entry == nil || ttl <= 0 {
 		return
@@ -219,16 +230,24 @@ func (c *MemoryCache) Set(key string, entry *CacheEntry, ttl time.Duration) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	// Check max size and evict oldest if necessary
-	if c.maxSize > 0 && len(c.entries) >= c.maxSize {
-		// Simple eviction: remove first expired or oldest entry
-		c.evictOne()
+	if c.closed {
+		return
 	}
 
-	entry = cloneCacheEntry(entry)
-	entry.ExpiresAt = time.Now().Add(ttl)
+	// Evict only when this is a genuinely new key and the cap is reached.
+	// Overwriting an existing key must not push out unrelated entries and must
+	// keep the size within MaxSize.
+	_, exists := c.entries[key]
+	if !exists && c.maxSize > 0 && len(c.entries) >= c.maxSize {
+		c.evictOldestLocked()
+	}
+
+	stored := cloneCacheEntry(entry)
+	stored.ExpiresAt = time.Now().Add(ttl)
+	c.seq++
 	c.entries[key] = &memoryCacheEntry{
-		entry: entry,
+		entry: stored,
+		seq:   c.seq,
 	}
 }
 
@@ -252,6 +271,22 @@ func (c *MemoryCache) Delete(key string) {
 	delete(c.entries, key)
 }
 
+// peek returns a defensive copy of the entry for key without updating hit/miss
+// statistics and without deleting expired entries. It is used by the request
+// coalescer's leader double-check, where a second accounting Get would distort
+// CacheStats. Callers must check CacheEntry.IsExpired themselves.
+func (c *MemoryCache) peek(key string) *CacheEntry {
+	c.mu.RLock()
+	entry, exists := c.entries[key]
+	if !exists {
+		c.mu.RUnlock()
+		return nil
+	}
+	clone := cloneCacheEntry(entry.entry)
+	c.mu.RUnlock()
+	return clone
+}
+
 // Clear removes all entries from the cache
 func (c *MemoryCache) Clear() {
 	c.mu.Lock()
@@ -272,45 +307,57 @@ func (c *MemoryCache) Stats() CacheStats {
 	}
 }
 
-// Close stops the background cleanup goroutine
+// Close shuts down the cache. It stops the background cleanup goroutine and
+// rejects subsequent Set calls. Close is safe to call repeatedly and
+// concurrently: every call after the first is a no-op and never panics.
+// Close blocks until the cleanup goroutine has exited, so when it returns no
+// background activity of this cache remains (which also avoids shutdown races
+// with in-flight cleanup).
 func (c *MemoryCache) Close() {
 	c.mu.Lock()
-	if !c.stopped {
-		c.stopped = true
-		close(c.stopChan)
+	if c.closed {
+		c.mu.Unlock()
+		return
 	}
+	c.closed = true
+	close(c.stopChan)
 	c.mu.Unlock()
+
+	// Wait for cleanupLoop to observe stopChan (or finish an in-progress
+	// sweep). The loop signals the WaitGroup on exit.
+	c.cleanupWg.Wait()
 }
 
-// evictOne removes one entry to make room (called with lock held)
-func (c *MemoryCache) evictOne() {
+// evictOldestLocked removes the oldest entry to make room for a new one.
+// Age is the entry's CreatedAt; the monotonic insertion sequence breaks ties
+// deterministically (e.g. entries sharing a timestamp). The caller must hold
+// c.mu.
+func (c *MemoryCache) evictOldestLocked() {
 	var oldestKey string
-	var oldestTime time.Time
-	first := true
+	var oldest *memoryCacheEntry
 
-	for key, entry := range c.entries {
-		// First, try to evict expired entries
-		if entry.entry.IsExpired() {
-			delete(c.entries, key)
-			return
+	for key, candidate := range c.entries {
+		if oldest == nil {
+			oldestKey, oldest = key, candidate
+			continue
 		}
-
-		// Track oldest entry
-		if first || entry.entry.CreatedAt.Before(oldestTime) {
-			oldestKey = key
-			oldestTime = entry.entry.CreatedAt
-			first = false
+		switch {
+		case candidate.entry.CreatedAt.Before(oldest.entry.CreatedAt):
+			oldestKey, oldest = key, candidate
+		case candidate.entry.CreatedAt.Equal(oldest.entry.CreatedAt) && candidate.seq < oldest.seq:
+			oldestKey, oldest = key, candidate
 		}
 	}
 
-	// Evict oldest if no expired entries found
 	if oldestKey != "" {
 		delete(c.entries, oldestKey)
 	}
 }
 
-// cleanupLoop runs periodically to remove expired entries
+// cleanupLoop runs periodically to remove expired entries.
 func (c *MemoryCache) cleanupLoop() {
+	defer c.cleanupWg.Done()
+
 	ticker := time.NewTicker(c.cleanupInterval)
 	defer ticker.Stop()
 

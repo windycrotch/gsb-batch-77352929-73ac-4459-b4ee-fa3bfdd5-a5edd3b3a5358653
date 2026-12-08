@@ -296,6 +296,38 @@ type Cache interface {
 }
 ```
 
+#### Concurrency, Eviction and Shutdown
+
+The cache is designed to be shared safely across services and tenants:
+
+- **Request coalescing (single-flight).** When many goroutines request the same
+  cache key at the same time — after the entry expires or during a
+  `ForceRefresh` burst — only one goroutine performs the real origin request.
+  The others wait for the result and then serve the published entry through the
+  normal cache-hit pipeline, so each request still runs its own
+  `ValidateStatus` and response interceptors. A late arrival after a refresh
+  has settled is served from the freshly published entry instead of refetching.
+  Coalescing is keyed by the full cache key, so different tenants, credentials,
+  headers or request bodies never share a flight.
+- **Multi-tenant isolation.** The default key covers the method, full URL
+  (including query parameters), a digest of every final outgoing header
+  (after request interceptors and `Auth` are applied) and a hash of the request
+  body. Credential and tenant header values never appear in the key. A custom
+  `KeyFunc` receives the final headers and is responsible for including every
+  header that selects a different representation.
+- **Bounded size with oldest eviction.** `MemoryCacheOptions.MaxSize` caps the
+  number of entries (`0` = unlimited). When a new key would exceed the cap, the
+  oldest entry (by `CreatedAt`, with insertion order as a tie-breaker) is
+  evicted under the cache lock, so `Stats().Size` never exceeds `MaxSize`, even
+  under concurrent writes. Updating an existing key does not trigger eviction.
+- **Clean shutdown.** `(*MemoryCache).Close` stops the background cleanup
+  goroutine and waits for it to exit, so no cleanup activity remains afterwards.
+  It is safe to call repeatedly and concurrently (later calls are no-ops), and
+  `Set` calls after `Close` are ignored, so a closed cache never grows new
+  entries. Existing entries remain readable until the cache is garbage
+  collected or `Clear` is called. Always `defer cache.Close()` when the cache
+  owns its lifecycle.
+
 ## Configuration Options
 
 `axios4go` supports various configuration options through the `RequestOptions` struct:
