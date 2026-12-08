@@ -1,6 +1,7 @@
 mod auth;
 mod config;
 mod proxy;
+mod tasks;
 mod templates;
 
 use hyper_util::client::legacy::Client;
@@ -11,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use crate::auth::LoginGuard;
 use crate::state::AppState;
+use crate::tasks::TaskTracker;
 use crate::templates::{BUILTIN_ERROR_TEMPLATE, BUILTIN_TEMPLATE};
 
 fn test_secret() -> Vec<u8> {
@@ -41,6 +43,7 @@ fn test_state(secure_cookie: bool) -> AppState {
         preserve_host: false,
         cookie_domain: None,
         login_guard: Arc::new(Mutex::new(LoginGuard::new(Instant::now()))),
+        tasks: TaskTracker::new(),
         client: Client::builder(TokioExecutor::new()).build(HttpConnector::new()),
     }
 }

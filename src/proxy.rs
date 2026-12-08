@@ -169,7 +169,9 @@ async fn proxy_request(
     if websocket && status == http::StatusCode::SWITCHING_PROTOCOLS {
         if let Some(downstream_upgrade) = downstream_upgrade {
             let upstream_upgrade = hyper::upgrade::on(&mut response);
-            tokio::spawn(tunnel_websocket(downstream_upgrade, upstream_upgrade));
+            state
+                .tasks
+                .spawn(tunnel_websocket(downstream_upgrade, upstream_upgrade));
         }
     }
     match build_downstream_response(response, websocket) {
@@ -277,13 +279,17 @@ pub(crate) fn append_forwarded_headers(
     client_ip: IpAddr,
     forwarded_proto: ForwardedProto,
 ) {
-    let forwarded_for = match headers
-        .get(HeaderName::from_static(X_FORWARDED_FOR_HEADER))
-        .and_then(|value| value.to_str().ok())
-    {
-        Some(existing) if !existing.trim().is_empty() => format!("{existing}, {client_ip}"),
-        _ => client_ip.to_string(),
-    };
+    let existing: Vec<&str> = headers
+        .get_all(HeaderName::from_static(X_FORWARDED_FOR_HEADER))
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .filter(|value| !value.trim().is_empty())
+        .collect();
+    let mut forwarded_for = existing.join(", ");
+    if !forwarded_for.is_empty() {
+        forwarded_for.push_str(", ");
+    }
+    forwarded_for.push_str(&client_ip.to_string());
 
     if let Ok(value) = HeaderValue::from_str(&forwarded_for) {
         headers.insert(HeaderName::from_static(X_FORWARDED_FOR_HEADER), value);

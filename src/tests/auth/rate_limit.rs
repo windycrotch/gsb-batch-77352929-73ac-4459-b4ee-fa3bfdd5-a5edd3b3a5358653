@@ -24,11 +24,21 @@ fn check_login_attempt_permits_first_attempts() {
 }
 
 #[test]
-fn check_login_attempt_blocks_after_limit_with_retry_after() {
+fn check_login_attempt_ignores_successful_only_history() {
+    let state = test_state(false);
+    let ip: IpAddr = "10.0.0.9".parse().unwrap();
+    for _ in 0..(RATE_LIMIT_ATTEMPTS * 4) {
+        assert!(check_login_attempt(&state, ip).is_none());
+        record_login_success(&state, ip);
+    }
+}
+
+#[test]
+fn check_login_attempt_blocks_after_failure_limit_with_retry_after() {
     let state = test_state(false);
     let ip: IpAddr = "10.0.0.2".parse().unwrap();
     for _ in 0..RATE_LIMIT_ATTEMPTS {
-        check_login_attempt(&state, ip);
+        record_login_failure(&state, ip);
     }
     let retry_after = check_login_attempt(&state, ip).expect("should be rate limited");
     assert!(retry_after <= RATE_LIMIT_WINDOW);
@@ -41,7 +51,7 @@ fn check_login_attempt_isolates_ips() {
     let ip1: IpAddr = "10.0.0.3".parse().unwrap();
     let ip2: IpAddr = "10.0.0.4".parse().unwrap();
     for _ in 0..RATE_LIMIT_ATTEMPTS {
-        check_login_attempt(&state, ip1);
+        record_login_failure(&state, ip1);
     }
     assert!(check_login_attempt(&state, ip1).is_some());
     assert!(check_login_attempt(&state, ip2).is_none());
@@ -92,9 +102,6 @@ fn record_login_failure_escalates_lockouts() {
 fn record_login_success_clears_record() {
     let state = test_state(false);
     let ip: IpAddr = "10.0.0.7".parse().unwrap();
-    for _ in 0..RATE_LIMIT_ATTEMPTS {
-        check_login_attempt(&state, ip);
-    }
     for _ in 0..LOCKOUT_THRESHOLD {
         record_login_failure(&state, ip);
     }
@@ -168,6 +175,38 @@ fn resolve_client_ip_uses_rightmost_forwarded_entry() {
     headers.insert(
         HeaderName::from_static(X_FORWARDED_FOR_HEADER),
         HeaderValue::from_static("198.51.100.9, 203.0.113.7"),
+    );
+    let peer: IpAddr = "10.0.0.1".parse().unwrap();
+    let expected: IpAddr = "203.0.113.7".parse().unwrap();
+    assert_eq!(resolve_client_ip(&headers, peer, true, &[]), expected);
+}
+
+#[test]
+fn resolve_client_ip_uses_rightmost_entry_across_header_lines() {
+    let mut headers = HeaderMap::new();
+    headers.append(
+        HeaderName::from_static(X_FORWARDED_FOR_HEADER),
+        HeaderValue::from_static("198.51.100.9"),
+    );
+    headers.append(
+        HeaderName::from_static(X_FORWARDED_FOR_HEADER),
+        HeaderValue::from_static("203.0.113.7"),
+    );
+    let peer: IpAddr = "10.0.0.1".parse().unwrap();
+    let expected: IpAddr = "203.0.113.7".parse().unwrap();
+    assert_eq!(resolve_client_ip(&headers, peer, true, &[]), expected);
+}
+
+#[test]
+fn resolve_client_ip_ignores_forged_lines_before_the_trusted_entry() {
+    let mut headers = HeaderMap::new();
+    headers.append(
+        HeaderName::from_static(X_FORWARDED_FOR_HEADER),
+        HeaderValue::from_static("1.2.3.4"),
+    );
+    headers.append(
+        HeaderName::from_static(X_FORWARDED_FOR_HEADER),
+        HeaderValue::from_static("5.6.7.8, 203.0.113.7"),
     );
     let peer: IpAddr = "10.0.0.1".parse().unwrap();
     let expected: IpAddr = "203.0.113.7".parse().unwrap();

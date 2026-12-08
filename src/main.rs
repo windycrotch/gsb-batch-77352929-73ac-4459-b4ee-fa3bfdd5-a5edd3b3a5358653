@@ -2,19 +2,24 @@ mod auth;
 mod config;
 mod proxy;
 mod state;
+mod tasks;
 mod templates;
 
 use axum::Router;
 use axum::routing::get;
 use std::net::SocketAddr;
-use tokio::signal::unix::{SignalKind, signal};
-use tracing::info;
+use std::time::Duration;
+use tracing::{info, warn};
 use tracing_subscriber::EnvFilter;
 
 use auth::{health, login_get, login_post, logout};
 use config::{load_config, parse_listen_addr};
 use proxy::proxy_or_login;
 use state::build_app_state;
+
+// In-flight logins and proxied requests get this long to finish after the
+// termination signal before the process exits anyway.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 
 fn app(state: state::AppState) -> Router {
     Router::new()
@@ -55,18 +60,46 @@ async fn main() {
         "starting hodor"
     );
 
+    let tasks = state.tasks.clone();
     let app = app(state);
 
     let listener = tokio::net::TcpListener::bind(listen_addr)
         .await
         .expect("failed to bind listen address");
-    axum::serve(
+
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal())
-    .await
-    .expect("server error");
+    .with_graceful_shutdown(async move {
+        shutdown_signal().await;
+        let _ = shutdown_tx.send(());
+    });
+    let mut server = tokio::spawn(async move { server.await });
+
+    tokio::select! {
+        _ = shutdown_rx => {}
+        _ = &mut server => {}
+    }
+
+    tasks.initiate_shutdown();
+
+    let drained = async {
+        match (&mut server).await {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => warn!(%error, "server error"),
+            Err(error) => warn!(%error, "server task failed"),
+        }
+        tasks.wait_idle().await;
+    };
+    if tokio::time::timeout(SHUTDOWN_GRACE, drained).await.is_err() {
+        warn!(
+            grace_secs = SHUTDOWN_GRACE.as_secs(),
+            "shutdown grace exceeded; forcing exit"
+        );
+    }
+    info!("shutdown complete");
 }
 
 fn init_tracing(format: &str) {
@@ -85,7 +118,10 @@ fn init_tracing(format: &str) {
     }
 }
 
+#[cfg(unix)]
 async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+
     let ctrl_c = async {
         tokio::signal::ctrl_c()
             .await
@@ -102,6 +138,47 @@ async fn shutdown_signal() {
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+    }
+
+    info!("shutdown signal received");
+}
+
+#[cfg(windows)]
+async fn shutdown_signal() {
+    use tokio::signal::windows;
+
+    let ctrl_c = async {
+        tokio::signal::ctrl_c()
+            .await
+            .expect("failed to listen for ctrl-c");
+    };
+
+    let ctrl_break = async {
+        windows::ctrl_break()
+            .expect("failed to listen for ctrl-break")
+            .recv()
+            .await;
+    };
+
+    let ctrl_close = async {
+        windows::ctrl_close()
+            .expect("failed to listen for ctrl-close")
+            .recv()
+            .await;
+    };
+
+    let ctrl_shutdown = async {
+        windows::ctrl_shutdown()
+            .expect("failed to listen for ctrl-shutdown")
+            .recv()
+            .await;
+    };
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = ctrl_break => {},
+        _ = ctrl_close => {},
+        _ = ctrl_shutdown => {},
     }
 
     info!("shutdown signal received");

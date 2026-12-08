@@ -171,6 +171,30 @@ fn append_forwarded_headers_appends_to_existing() {
 }
 
 #[test]
+fn append_forwarded_headers_preserves_all_existing_lines() {
+    let mut headers = HeaderMap::new();
+    headers.append(
+        HeaderName::from_static(X_FORWARDED_FOR_HEADER),
+        HeaderValue::from_static("10.0.0.1"),
+    );
+    headers.append(
+        HeaderName::from_static(X_FORWARDED_FOR_HEADER),
+        HeaderValue::from_static("10.0.0.2, 10.0.0.3"),
+    );
+    let ip: IpAddr = "192.168.1.1".parse().unwrap();
+    append_forwarded_headers(&mut headers, ip, ForwardedProto::Http);
+    assert_eq!(
+        headers
+            .get(X_FORWARDED_FOR_HEADER)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "10.0.0.1, 10.0.0.2, 10.0.0.3, 192.168.1.1"
+    );
+    assert_eq!(headers.get_all(X_FORWARDED_FOR_HEADER).iter().count(), 1);
+}
+
+#[test]
 fn append_forwarded_headers_preserves_proto_from_trusted_proxy() {
     let mut headers = HeaderMap::new();
     headers.insert(

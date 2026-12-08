@@ -12,7 +12,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
 
 use super::super::test_state;
-use crate::auth::{MAX_LOGIN_BODY_SIZE, RATE_LIMIT_ATTEMPTS, check_login_attempt};
+use crate::auth::{MAX_LOGIN_BODY_SIZE, RATE_LIMIT_ATTEMPTS, record_login_failure};
 use crate::state::AppState;
 
 struct TestResponse {
@@ -171,7 +171,7 @@ async fn route_enforces_the_login_rate_limit() {
     let state = test_state(false);
     let client_ip = "127.0.0.1".parse().unwrap();
     for _ in 0..RATE_LIMIT_ATTEMPTS {
-        assert!(check_login_attempt(&state, client_ip).is_none());
+        record_login_failure(&state, client_ip);
     }
     let (addr, server) = spawn_gate(state).await;
     let response = request(addr, Method::POST, "/_gate/login", "password=hunter2", None).await;

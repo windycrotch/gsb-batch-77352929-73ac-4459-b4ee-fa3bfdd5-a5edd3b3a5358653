@@ -10,6 +10,7 @@ use std::time::{Duration, Instant};
 
 use crate::auth::{BypassPath, LoginGuard, load_secret};
 use crate::config::{Config, parse_upstream_header};
+use crate::tasks::TaskTracker;
 use crate::templates::{
     load_error_template, load_template, validate_error_template, validate_template,
 };
@@ -38,6 +39,7 @@ pub(crate) struct AppState {
     pub(crate) preserve_host: bool,
     pub(crate) cookie_domain: Option<String>,
     pub(crate) login_guard: Arc<Mutex<LoginGuard>>,
+    pub(crate) tasks: TaskTracker,
     pub(crate) client: Client<HttpConnector, Body>,
 }
 
@@ -103,6 +105,7 @@ pub(crate) fn build_app_state(config: Config) -> AppState {
         preserve_host: config.preserve_host,
         cookie_domain: config.cookie_domain,
         login_guard: Arc::new(Mutex::new(LoginGuard::new(Instant::now()))),
+        tasks: TaskTracker::new(),
         client,
     }
 }

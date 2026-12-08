@@ -28,12 +28,12 @@
 - Streaming reverse proxy (handles large proxied uploads/downloads without buffering; login forms are capped at 16 KiB)
 - WebSocket proxying
 - Constant-time password comparison
-- Brute-force protection: per-IP rate limiting (5 attempts / 60s), escalating lockouts after repeated failures, and delayed responses to failed logins
+- Brute-force protection: per-client-IP rate limiting (5 failed attempts / 60s), escalating lockouts after repeated failures, and delayed responses to failed logins
 - Public paths that skip the gate entirely, for health checks, webhooks, and OAuth endpoints
 - Tells the upstream how each request was authenticated via `X-Hodor-Auth`
 - Structured tracing output (compact or JSON)
 - Health check endpoint for container orchestrators
-- Graceful shutdown on SIGTERM
+- Graceful shutdown on SIGTERM: stops accepting connections, drains in-flight requests within a 5s budget, then exits
 - Layered config: defaults → `hodor.toml` → environment variables
 - Built with Rust, runs from a `scratch` image (~5MB)
 
@@ -160,7 +160,7 @@ Request → hodor
 
 Login attempts are guarded per client IP, entirely in memory:
 
-- **Rate limiting** — at most 5 attempts per 60 seconds per IP.
+- **Rate limiting** — at most 5 failed attempts per 60 seconds per client IP; successful logins are not throttled.
 - **Escalating lockouts** — after 10 consecutive failed attempts, the IP is locked out for 60 seconds; each further failure doubles the lockout, up to 1 hour.
 - **Failure delay** — every failed attempt is answered after a 500ms delay to slow down online guessing.
 - **Body deadline** — login form bodies must arrive within 10 seconds, or the request is answered with `408`.

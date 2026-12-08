@@ -49,7 +49,7 @@ fn lock_login_guard(login_guard: &Mutex<LoginGuard>) -> MutexGuard<'_, LoginGuar
 
 #[derive(Debug, Clone)]
 pub(crate) struct LoginRecord {
-    attempts: Vec<Instant>,
+    failures: Vec<Instant>,
     consecutive_failures: u32,
     pub(crate) locked_until: Option<Instant>,
     last_seen: Instant,
@@ -58,7 +58,7 @@ pub(crate) struct LoginRecord {
 impl LoginRecord {
     pub(crate) fn new(now: Instant) -> Self {
         Self {
-            attempts: Vec::new(),
+            failures: Vec::new(),
             consecutive_failures: 0,
             locked_until: None,
             last_seen: now,
@@ -67,7 +67,9 @@ impl LoginRecord {
 }
 
 // Only the rightmost X-Forwarded-For entry was written by the directly trusted
-// proxy; entries to its left remain client-controlled.
+// proxy; entries to its left remain client-controlled. A client can smuggle
+// extra X-Forwarded-For header lines, so every line is scanned, not just the
+// first.
 pub(crate) fn resolve_client_ip(
     headers: &HeaderMap,
     peer: IpAddr,
@@ -77,12 +79,19 @@ pub(crate) fn resolve_client_ip(
     if !is_trusted_proxy(peer, trust_proxy, trusted_proxy_cidrs) {
         return peer;
     }
-    headers
-        .get(HeaderName::from_static(X_FORWARDED_FOR_HEADER))
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.rsplit(',').next())
-        .and_then(|value| value.trim().parse().ok())
+    rightmost_forwarded_for(headers)
+        .and_then(|token| token.parse().ok())
         .unwrap_or(peer)
+}
+
+fn rightmost_forwarded_for(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all(HeaderName::from_static(X_FORWARDED_FOR_HEADER))
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .map(str::trim)
+        .rfind(|token| !token.is_empty())
 }
 
 pub(crate) fn is_trusted_proxy(
@@ -129,14 +138,13 @@ pub(crate) fn check_login_attempt(state: &AppState, ip: IpAddr) -> Option<Durati
     }
 
     let cutoff = now.checked_sub(RATE_LIMIT_WINDOW).unwrap_or(now);
-    record.attempts.retain(|attempt| *attempt >= cutoff);
-    if record.attempts.len() >= RATE_LIMIT_ATTEMPTS {
-        let oldest = record.attempts.iter().min().copied().unwrap_or(now);
+    record.failures.retain(|failure| *failure >= cutoff);
+    if record.failures.len() >= RATE_LIMIT_ATTEMPTS {
+        let oldest = record.failures.iter().min().copied().unwrap_or(now);
         let retry_after = (oldest + RATE_LIMIT_WINDOW).saturating_duration_since(now);
         return Some(retry_after.max(Duration::from_secs(1)));
     }
 
-    record.attempts.push(now);
     None
 }
 
@@ -149,6 +157,10 @@ pub(crate) fn record_login_failure(state: &AppState, ip: IpAddr) -> Option<Durat
         .entry(ip)
         .or_insert_with(|| LoginRecord::new(now));
     record.last_seen = now;
+
+    let cutoff = now.checked_sub(RATE_LIMIT_WINDOW).unwrap_or(now);
+    record.failures.retain(|failure| *failure >= cutoff);
+    record.failures.push(now);
     record.consecutive_failures = record.consecutive_failures.saturating_add(1);
 
     if record.consecutive_failures < LOCKOUT_THRESHOLD {
