@@ -1,0 +1,46 @@
+// SPDX-License-Identifier: MIT
+
+package tools
+
+import (
+	_ "embed"
+	"fmt"
+	"os"
+)
+
+//go:embed scripts/yt-download.sh
+var ytDownloadScript []byte
+
+// ScriptName is the download helper's filename. A copy next to the binary
+// takes precedence over the built-in one, so the recipe can be adjusted
+// without rebuilding.
+const ScriptName = "yt-download.sh"
+
+// YouTubeScript returns a path to the download helper, writing out the
+// built-in copy when none is installed alongside the binary. The returned
+// cleanup removes anything it created.
+func YouTubeScript() (path string, cleanup func(), err error) {
+	if installed, ok := Find(ScriptName); ok {
+		return installed, func() {}, nil
+	}
+
+	file, err := os.CreateTemp("", "heapleach-yt-*.sh")
+	if err != nil {
+		return "", nil, fmt.Errorf("stage download script: %w", err)
+	}
+	name := file.Name()
+	remove := func() { _ = os.Remove(name) }
+
+	_, err = file.Write(ytDownloadScript)
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err == nil {
+		err = os.Chmod(name, 0o700)
+	}
+	if err != nil {
+		remove()
+		return "", nil, fmt.Errorf("stage download script: %w", err)
+	}
+	return name, remove, nil
+}
