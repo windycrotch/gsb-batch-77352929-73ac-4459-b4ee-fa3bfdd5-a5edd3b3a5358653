@@ -1,0 +1,31 @@
+# Drafts
+DRAFT_*.md
+*-draft.md
+
+# Go build outputs
+/agentsync
+/dist/
+*.test
+coverage.out
+
+# Documentation scan artifacts
+.doc-init-*.json
+.codebase-memory/
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+.claude/scheduled_tasks.lock
+
+# Python check caches
+__pycache__/
+*.pyc
+
+# WebUI build artifacts
+node_modules/
+web/node_modules/
+web/playwright-report/
+web/test-results/
+internal/webui/dist/*
+!internal/webui/dist/.gitkeep
