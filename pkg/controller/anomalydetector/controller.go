@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 
@@ -49,6 +50,11 @@ const (
 	controllerName = "AnomalyDetectorController"
 	// Spark related parameters
 	sparkAppFile = "local:///opt/spark/work-dir/anomaly_detection.py"
+	// The ClickHouse tables holding the Throughput Anomaly Detection results.
+	// Mutations must be issued against the local table (mutations on the
+	// Distributed table are not supported by ClickHouse).
+	tadResultLocalTable     = "tadetector_local"
+	tadSparkApplicationName = "tad-"
 )
 
 var (
@@ -62,6 +68,13 @@ var (
 	sparkAppLabelMap            = map[string]string{"app": "theia-tad"}
 	sparkAppLabel               = "app=theia-tad"
 )
+
+// isTerminalState returns true for the states from which a Throughput
+// Anomaly Detector must not transition back to a non-terminal state.
+func isTerminalState(state string) bool {
+	return state == crdv1alpha1.ThroughputAnomalyDetectorStateCompleted ||
+		state == crdv1alpha1.ThroughputAnomalyDetectorStateFailed
+}
 
 type AnomalyDetectorController struct {
 	crdClient  versioned.Interface
@@ -82,6 +95,11 @@ type AnomalyDetectorController struct {
 type NamespacedId struct {
 	Namespace string
 	Id        string
+	// DeleteResult is true when the Spark job was actually started, i.e. the
+	// request may have result rows in ClickHouse. It is false for a request
+	// which never started so that its deletion does not depend on (or wait
+	// for) a ClickHouse connection.
+	DeleteResult bool
 }
 
 func NewAnomalyDetectorController(
@@ -161,11 +179,22 @@ func (c *AnomalyDetectorController) deleteTADetector(old interface{}) {
 		Namespace: newTAD.Namespace,
 		Name:      newTAD.Name,
 	})
-	// Add SparkApplication and Namespace information to deletionQueue for cleanup
-	if newTAD.Status.SparkApplication != "" {
+	// Add SparkApplication and Namespace information to deletionQueue for cleanup.
+	//
+	// The Spark Application id is derived from the request name when the status
+	// has not recorded it yet (e.g. a delete that races the start of the job, or
+	// a controller crash right after creating the Spark Application). This
+	// ensures the Spark Application is released even in those windows; cleanup
+	// is a no-op when nothing was created.
+	sparkApplicationId := newTAD.Status.SparkApplication
+	if sparkApplicationId == "" {
+		sparkApplicationId = strings.TrimPrefix(newTAD.Name, tadSparkApplicationName)
+	}
+	if sparkApplicationId != "" {
 		namespacedId := NamespacedId{
-			Namespace: newTAD.Namespace,
-			Id:        newTAD.Status.SparkApplication,
+			Namespace:    newTAD.Namespace,
+			Id:           sparkApplicationId,
+			DeleteResult: newTAD.Status.SparkApplication != "",
 		}
 		c.deletionQueue.Add(namespacedId)
 	}
@@ -239,7 +268,18 @@ func (c *AnomalyDetectorController) handleStaleResources(key controllerutil.GcKe
 			errorList = append(errorList, fmt.Errorf("failed to list ThroughputAnomalyDetection: %v", err))
 		} else {
 			for _, tad := range tadList {
-				if tad.Status.State == crdv1alpha1.ThroughputAnomalyDetectorStateScheduled || tad.Status.State == crdv1alpha1.ThroughputAnomalyDetectorStateRunning {
+				switch tad.Status.State {
+				case "", crdv1alpha1.ThroughputAnomalyDetectorStateNew:
+					// A request that was never started before the restart must
+					// be picked up again so that it is not stranded. Enqueueing
+					// it is safe: it goes through the same idempotent startup
+					// path and will adopt an existing Spark Application if one
+					// was created before the previous process stopped.
+					c.queue.Add(apimachinerytypes.NamespacedName{
+						Namespace: tad.Namespace,
+						Name:      tad.Name,
+					})
+				case crdv1alpha1.ThroughputAnomalyDetectorStateScheduled, crdv1alpha1.ThroughputAnomalyDetectorStateRunning:
 					c.addPeriodicSync(apimachinerytypes.NamespacedName{
 						Namespace: tad.Namespace,
 						Name:      tad.Name,
@@ -298,7 +338,7 @@ func (c *AnomalyDetectorController) processNextDeletionWorkItem() bool {
 		c.queue.Forget(obj)
 		klog.ErrorS(nil, "Expected Spark Application namespaced id in work queue", "got", obj)
 		return true
-	} else if err := c.cleanupTADetector(key.Namespace, key.Id); err == nil {
+	} else if err := c.cleanupTADetector(key.Namespace, key.Id, key.DeleteResult); err == nil {
 		// If no error occurs we forget this item so it does not get queued again until
 		// another change happens.
 		c.deletionQueue.Forget(key)
@@ -367,25 +407,71 @@ func (c *AnomalyDetectorController) syncTADetector(key apimachinerytypes.Namespa
 	}
 	klog.V(4).Infof("Syncing Throughput Anomaly Detector", "newTAD", newTAD)
 
+	// A terminal state is irreversible. Once a Throughput Anomaly Detector
+	// reaches COMPLETED or FAILED, later synchronizations must never move it
+	// back to a transient state (e.g. because a stale Spark Application
+	// status is observed), which would make the status API flap between
+	// terminal and running.
+	if isTerminalState(newTAD.Status.State) {
+		// No more periodic tracking is needed for a terminal request.
+		c.stopPeriodicSync(key)
+		if newTAD.Status.State == crdv1alpha1.ThroughputAnomalyDetectorStateCompleted {
+			if newTAD.Status.EndTime.IsZero() {
+				// The job reached COMPLETED in an earlier reconciliation; make
+				// sure the completion bookkeeping (EndTime) is finished exactly
+				// once. finishJob also releases the Spark Application (idempotent).
+				return c.finishJob(newTAD)
+			}
+			// Reclaim the Spark Application in case an earlier attempt failed.
+			// This is idempotent: deleting an already deleted / never created
+			// Spark Application is a no-op.
+			if newTAD.Status.SparkApplication != "" {
+				DeleteSparkApplication(c.kubeClient, tadSparkApplicationName+newTAD.Status.SparkApplication, newTAD.Namespace)
+			}
+		}
+		return err
+	}
+
 	switch newTAD.Status.State {
 	case "", crdv1alpha1.ThroughputAnomalyDetectorStateNew:
+		handled, ensureErr := c.ensureSparkApplication(newTAD)
+		if ensureErr != nil {
+			return ensureErr
+		}
+		// If a Spark Application was adopted (or the request was moved to a
+		// terminal state), it must not be created again.
+		if handled {
+			return nil
+		}
 		err = c.startJob(newTAD)
 	case crdv1alpha1.ThroughputAnomalyDetectorStateScheduled:
 		_, err = c.checkSparkApplicationStatus(newTAD)
 	case crdv1alpha1.ThroughputAnomalyDetectorStateRunning:
 		err = c.updateProgress(newTAD)
-	case crdv1alpha1.ThroughputAnomalyDetectorStateCompleted:
-		if newTAD.Status.EndTime.IsZero() {
-			err = c.finishJob(newTAD)
-		}
 	}
 	return err
 }
 
-func (c *AnomalyDetectorController) cleanupTADetector(namespace string, sparkApplicationId string) error {
-	// Delete the Spark Application if exists
-	DeleteSparkApplication(c.kubeClient, "tad-"+sparkApplicationId, namespace)
-	// Delete the result from the ClickHouse
+func (c *AnomalyDetectorController) cleanupTADetector(namespace string, sparkApplicationId string, deleteResult bool) error {
+	// Delete the Spark Application if exists. DeleteSparkApplication is
+	// best-effort and tolerates an already deleted / never created Spark
+	// Application, so repeated deletion is safe.
+	DeleteSparkApplication(c.kubeClient, tadSparkApplicationName+sparkApplicationId, namespace)
+	// A request that never started has no result rows and nothing to clean in
+	// ClickHouse; skipping the connection avoids blocking its deletion on an
+	// unavailable database.
+	if !deleteResult {
+		return nil
+	}
+	// Delete the result from the ClickHouse.
+	//
+	// A request whose Spark Application was never successfully recorded has
+	// nothing to clean in ClickHouse. Cleaning it anyway would either fail
+	// (invalid/empty UUID literal) or, worse, delete unrelated rows, so only
+	// issue the mutation when there is a valid job id.
+	if !isValidTAJobID(sparkApplicationId) {
+		return nil
+	}
 	if c.clickhouseConnect == nil {
 		var err error
 		c.clickhouseConnect, err = clickhouse.SetupConnection(c.kubeClient)
@@ -393,8 +479,11 @@ func (c *AnomalyDetectorController) cleanupTADetector(namespace string, sparkApp
 			return err
 		}
 	}
-	query := "ALTER TABLE tadetector ON CLUSTER '{cluster}' DELETE WHERE id = (" + sparkApplicationId + ");"
-	return controllerutil.RunClickHouseQuery(c.clickhouseConnect, query, sparkApplicationId)
+	// Mutations are not supported on the Distributed table: they must be
+	// sent to the local table, otherwise the deletion is either rejected or
+	// silently not propagated to the underlying data.
+	query := "ALTER TABLE " + tadResultLocalTable + " ON CLUSTER '{cluster}' DELETE WHERE id = (?);"
+	return controllerutil.RunClickHouseQuery(c.clickhouseConnect, query, sparkApplicationId, sparkApplicationId)
 }
 
 func (c *AnomalyDetectorController) finishJob(newTAD *crdv1alpha1.ThroughputAnomalyDetector) error {
@@ -414,11 +503,14 @@ func (c *AnomalyDetectorController) finishJob(newTAD *crdv1alpha1.ThroughputAnom
 		)
 	}
 	// Delete related SparkApplication CR
-	DeleteSparkApplication(c.kubeClient, "tad-"+newTAD.Status.SparkApplication, newTAD.Namespace)
+	DeleteSparkApplication(c.kubeClient, tadSparkApplicationName+newTAD.Status.SparkApplication, newTAD.Namespace)
+	// Re-assert the current state (COMPLETED) with the completion bookkeeping.
+	// updateTADetectorStatus refuses to change a terminal state, but allows the
+	// same terminal state to be re-written with its EndTime.
 	return c.updateTADetectorStatus(
 		newTAD,
 		crdv1alpha1.ThroughputAnomalyDetectorStatus{
-			State:   crdv1alpha1.ThroughputAnomalyDetectorStateCompleted,
+			State:   newTAD.Status.State,
 			EndTime: metav1.NewTime(time.Now()),
 		})
 }
@@ -442,6 +534,11 @@ func (c *AnomalyDetectorController) updateProgress(newTAD *crdv1alpha1.Throughpu
 		return nil
 	}
 	klog.V(4).InfoS("Got Spark Application progress", "completedStages", completedStages, "totalStages", totalStages, "ThroughputAnomalyDetector", newTAD.Name)
+	// Report the progress monotonically: retried stages or a freshly restarted
+	// Spark Monitoring Service may report fewer completed stages than what has
+	// already been observed and persisted; that must not make progress go
+	// backwards. The merge with the persisted status happens atomically in
+	// updateTADetectorStatus.
 	return c.updateTADetectorStatus(
 		newTAD,
 		crdv1alpha1.ThroughputAnomalyDetectorStatus{
@@ -465,27 +562,56 @@ func (c *AnomalyDetectorController) checkSparkApplicationStatus(newTAD *crdv1alp
 
 	state, errorMessage, err := getTADetectorStatus(c.kubeClient, newTAD.Status.SparkApplication, newTAD.Namespace)
 	if err != nil {
+		if apimachineryerrors.IsNotFound(err) {
+			// The Spark Application disappeared before it reported a
+			// terminal state, e.g. it was deleted out-of-band by an
+			// administrator. There is no way for the job to complete
+			// anymore, so converge to a terminal state instead of staying
+			// in RUNNING/SCHEDULED forever.
+			return crdv1alpha1.ThroughputAnomalyDetectorStateFailed, c.updateTADetectorStatus(
+				newTAD,
+				crdv1alpha1.ThroughputAnomalyDetectorStatus{
+					State:    crdv1alpha1.ThroughputAnomalyDetectorStateFailed,
+					ErrorMsg: "Spark Application was deleted before reaching a terminal state",
+				},
+			)
+		}
 		return state, err
 	}
 	klog.V(4).InfoS("Got Spark Application state", "state", state, "ThroughputAnomalyDetector", newTAD.Name)
-	if state == "RUNNING" {
-		return state, c.updateTADetectorStatus(
+	switch state {
+	case "RUNNING", "SUCCEEDING":
+		return crdv1alpha1.ThroughputAnomalyDetectorStateRunning, c.updateTADetectorStatus(
 			newTAD,
 			crdv1alpha1.ThroughputAnomalyDetectorStatus{
 				State:    crdv1alpha1.ThroughputAnomalyDetectorStateRunning,
 				ErrorMsg: errorMessage,
 			},
 		)
-	} else if state == "COMPLETED" {
-		return state, c.updateTADetectorStatus(
+	case "COMPLETED":
+		// Persist the terminal state together with EndTime in a single write
+		// (so the status API immediately reflects a completed job), then
+		// release the Spark Application. The Spark Application release is
+		// idempotent and is retried by the terminal-state branch on later
+		// reconciliations if it fails here.
+		updateErr := c.updateTADetectorStatus(
 			newTAD,
 			crdv1alpha1.ThroughputAnomalyDetectorStatus{
 				State:    crdv1alpha1.ThroughputAnomalyDetectorStateCompleted,
 				ErrorMsg: errorMessage,
+				EndTime:  metav1.NewTime(time.Now()),
 			},
 		)
-	} else if state == "FAILED" || state == "SUBMISSION_FAILED" || state == "FAILING" || state == "INVALIDATING" {
-		return state, c.updateTADetectorStatus(
+		if updateErr != nil {
+			return crdv1alpha1.ThroughputAnomalyDetectorStateCompleted, updateErr
+		}
+		c.stopPeriodicSync(apimachinerytypes.NamespacedName{Namespace: newTAD.Namespace, Name: newTAD.Name})
+		if newTAD.Status.SparkApplication != "" {
+			DeleteSparkApplication(c.kubeClient, tadSparkApplicationName+newTAD.Status.SparkApplication, newTAD.Namespace)
+		}
+		return crdv1alpha1.ThroughputAnomalyDetectorStateCompleted, nil
+	case "FAILED", "SUBMISSION_FAILED", "FAILING", "INVALIDATING", "UNKNOWN":
+		return crdv1alpha1.ThroughputAnomalyDetectorStateFailed, c.updateTADetectorStatus(
 			newTAD,
 			crdv1alpha1.ThroughputAnomalyDetectorStatus{
 				State:    crdv1alpha1.ThroughputAnomalyDetectorStateFailed,
@@ -520,6 +646,68 @@ func (c *AnomalyDetectorController) startJob(newTAD *crdv1alpha1.ThroughputAnoma
 		})
 	}
 	return err
+}
+
+// ensureSparkApplication makes Spark Application creation idempotent across
+// controller restarts. A request that is still marked as NEW after a restart
+// may already have a Spark Application (created by the previous controller
+// process right before it stopped, or created out-of-band). In that case the
+// existing Spark Application is adopted instead of creating a second one,
+// which would double-execute the job and corrupt its result.
+//
+// It returns handled=true when the request must not create a new Spark
+// Application in this reconciliation (either because an existing one was
+// adopted, or because the request was moved to a terminal state).
+func (c *AnomalyDetectorController) ensureSparkApplication(newTAD *crdv1alpha1.ThroughputAnomalyDetector) (handled bool, err error) {
+	jobID := newTAD.Status.SparkApplication
+	if jobID == "" {
+		// The controller may have crashed after creating the Spark
+		// Application but before persisting it in the status. Adopt it
+		// instead of creating a duplicate.
+		if !strings.HasPrefix(newTAD.Name, tadSparkApplicationName) {
+			return false, nil
+		}
+		jobID = strings.TrimPrefix(newTAD.Name, tadSparkApplicationName)
+	}
+	_, err = GetSparkApplication(c.kubeClient, tadSparkApplicationName+jobID, newTAD.Namespace)
+	if err == nil {
+		klog.V(2).InfoS("Adopting existing SparkApplication on recovery", "id", jobID, "ThroughputAnomalyDetector", newTAD.Name)
+		// Make sure periodic tracking is resumed and the status reflects
+		// SCHEDULED (the Spark Application already exists, so do not
+		// recreate it).
+		updateErr := c.updateTADetectorStatus(
+			newTAD,
+			crdv1alpha1.ThroughputAnomalyDetectorStatus{
+				State:            crdv1alpha1.ThroughputAnomalyDetectorStateScheduled,
+				SparkApplication: jobID,
+			},
+		)
+		if updateErr != nil {
+			return true, updateErr
+		}
+		c.addPeriodicSync(apimachinerytypes.NamespacedName{
+			Name:      newTAD.Name,
+			Namespace: newTAD.Namespace,
+		})
+		return true, nil
+	}
+	if apimachineryerrors.IsNotFound(err) {
+		if newTAD.Status.SparkApplication != "" {
+			// Spark Application recorded in the status no longer exists. The
+			// request is still NEW, so it has not started running yet; converge
+			// to FAILED instead of retrying forever against a deleted record.
+			return true, c.updateTADetectorStatus(
+				newTAD,
+				crdv1alpha1.ThroughputAnomalyDetectorStatus{
+					State:    crdv1alpha1.ThroughputAnomalyDetectorStateFailed,
+					ErrorMsg: "Spark Application was deleted before reaching a terminal state",
+				},
+			)
+		}
+		// Nothing was ever created; proceed with creation.
+		return false, nil
+	}
+	return true, err
 }
 
 func (c *AnomalyDetectorController) startSparkApplication(newTAD *crdv1alpha1.ThroughputAnomalyDetector) error {
@@ -697,29 +885,72 @@ func (c *AnomalyDetectorController) startSparkApplication(newTAD *crdv1alpha1.Th
 	)
 }
 
+// updateTADetectorStatus persists a status transition. It is the single
+// funnel for every status write and enforces the lifecycle invariants:
+//
+//   - Terminal states (COMPLETED / FAILED) are irreversible: once a request
+//     has reached one, no later update may move it back to a transient state.
+//   - Progress is monotonic: CompletedStages never decreases and TotalStages
+//     only grows (so a stale / restarted Spark Monitoring Service cannot make
+//     progress go backwards).
+//   - The read-modify-write is retried on conflict, so that concurrent
+//     reconciliations (e.g. a periodic resync racing an informer-driven
+//     update) do not clobber each other.
 func (c *AnomalyDetectorController) updateTADetectorStatus(newTAD *crdv1alpha1.ThroughputAnomalyDetector, status crdv1alpha1.ThroughputAnomalyDetectorStatus) error {
-	update := newTAD.DeepCopy()
-	update.Status.State = status.State
-	if status.SparkApplication != "" {
-		update.Status.SparkApplication = status.SparkApplication
-	}
-	if status.CompletedStages != 0 {
-		update.Status.CompletedStages = status.CompletedStages
-	}
-	if status.TotalStages != 0 {
-		update.Status.TotalStages = status.TotalStages
-	}
-	if status.ErrorMsg != "" {
-		update.Status.ErrorMsg = status.ErrorMsg
-	}
-	if !status.StartTime.IsZero() {
-		update.Status.StartTime = status.StartTime
-	}
-	if !status.EndTime.IsZero() {
-		update.Status.EndTime = status.EndTime
-	}
-	_, err := c.crdClient.CrdV1alpha1().ThroughputAnomalyDetectors(newTAD.Namespace).UpdateStatus(context.TODO(), update, metav1.UpdateOptions{})
-	return err
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		// Read the latest version from the API server (not the informer
+		// cache) so that the read-modify-write observes concurrent status
+		// updates and the conflict retry below is effective.
+		current, err := c.crdClient.CrdV1alpha1().ThroughputAnomalyDetectors(newTAD.Namespace).Get(context.TODO(), newTAD.Name, metav1.GetOptions{})
+		if err != nil {
+			if apimachineryerrors.IsNotFound(err) {
+				// The request was deleted concurrently; there is nothing to
+				// update and no error to report.
+				return nil
+			}
+			return err
+		}
+		update := current.DeepCopy()
+
+		// A terminal state must never be overwritten by a different state.
+		if isTerminalState(current.Status.State) && status.State != current.Status.State {
+			return nil
+		}
+
+		update.Status.State = status.State
+		if status.SparkApplication != "" {
+			update.Status.SparkApplication = status.SparkApplication
+		}
+		if status.CompletedStages != 0 {
+			if current.Status.CompletedStages > status.CompletedStages {
+				update.Status.CompletedStages = current.Status.CompletedStages
+			} else {
+				update.Status.CompletedStages = status.CompletedStages
+			}
+		}
+		if status.TotalStages != 0 {
+			if current.Status.TotalStages > status.TotalStages {
+				update.Status.TotalStages = current.Status.TotalStages
+			} else {
+				update.Status.TotalStages = status.TotalStages
+			}
+		}
+		if status.ErrorMsg != "" {
+			update.Status.ErrorMsg = status.ErrorMsg
+		} else if status.State != current.Status.State {
+			// A transition to a different state without an explicit message
+			// clears the stale error from an earlier attempt.
+			update.Status.ErrorMsg = ""
+		}
+		if !status.StartTime.IsZero() {
+			update.Status.StartTime = status.StartTime
+		}
+		if !status.EndTime.IsZero() {
+			update.Status.EndTime = status.EndTime
+		}
+		_, err = c.crdClient.CrdV1alpha1().ThroughputAnomalyDetectors(newTAD.Namespace).UpdateStatus(context.TODO(), update, metav1.UpdateOptions{})
+		return err
+	})
 }
 
 func (c *AnomalyDetectorController) addPeriodicSync(key apimachinerytypes.NamespacedName) {
@@ -751,7 +982,7 @@ func (c *AnomalyDetectorController) CreateThroughputAnomalyDetector(namespace st
 }
 
 func getTADetectorStatus(client kubernetes.Interface, id string, namespace string) (state string, errorMessage string, err error) {
-	sparkApplication, err := GetSparkApplication(client, "tad-"+id, namespace)
+	sparkApplication, err := GetSparkApplication(client, tadSparkApplicationName+id, namespace)
 	if err != nil {
 		return state, errorMessage, err
 	}
@@ -760,6 +991,16 @@ func getTADetectorStatus(client kubernetes.Interface, id string, namespace strin
 
 	return state, errorMessage, nil
 }
+
+// isValidTAJobID reports whether id is a syntactically valid Throughput
+// Anomaly Detection job id (the UUID part of tad-<uuid>). It is used to
+// avoid issuing ClickHouse mutations with an invalid or empty id literal,
+// which would fail or risk matching unrelated rows.
+func isValidTAJobID(id string) bool {
+	return uuidRegexp.MatchString(id)
+}
+
+var uuidRegexp = regexp.MustCompile(`^[a-fA-F0-9]{8}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{4}-[a-fA-F0-9]{12}$`)
 
 type illeagelArguementError struct {
 	error

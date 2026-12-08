@@ -11,6 +11,8 @@
   - [Retrieve the result of a throughput anomaly detection job](#retrieve-the-result-of-a-throughput-anomaly-detection-job)
   - [List all throughput anomaly detection jobs](#list-all-throughput-anomaly-detection-jobs)
   - [Delete a throughput anomaly detection job](#delete-a-throughput-anomaly-detection-job)
+- [Job lifecycle guarantees](#job-lifecycle-guarantees)
+- [Local verification](#local-verification)
 <!-- /toc -->
 
 ## Introduction
@@ -183,4 +185,67 @@ anomaly detection job created above, run:
 ```bash
 $ theia throughput-anomaly-detection delete tad-1234abcd-1234-abcd-12ab-12345678abcd
 Successfully deleted anomaly detection job with name: tad-1234abcd-1234-abcd-12ab-12345678abcd
+```
+
+## Job lifecycle guarantees
+
+A Throughput Anomaly Detection request moves through the states `NEW` /
+`SCHEDULED` -> `RUNNING` -> `COMPLETED` or `FAILED`, and the controller enforces
+the following guarantees for its lifetime:
+
+- **Convergence to a terminal state.** The controller checks the Spark
+  Application status every 10 seconds. If the Spark job reports `FAILED`,
+  `SUBMISSION_FAILED`, `FAILING`, `INVALIDATING` or `UNKNOWN`, or if the Spark
+  Application is deleted out-of-band before reaching a terminal state, the
+  request is moved to `FAILED` on the next check (well within 30 seconds). A
+  job reported as `COMPLETED` is moved to `COMPLETED` and its completion time is
+  recorded.
+- **Terminal states are final.** Once a request reaches `COMPLETED` or
+  `FAILED`, later status checks never move it back to `RUNNING`. This removes
+  the possibility of the status API oscillating between a terminal and a
+  running state.
+- **Progress only moves forward.** A progress update never reduces the number
+  of completed stages (or the total number of stages) already reported, even if
+  a restarted Spark Monitoring Service reports stale progress.
+- **Deletion is complete and idempotent.** Deleting a request releases its Spark
+  Application and removes its result rows from the `tadetector` ClickHouse
+  table. Deleting a request that never started, or deleting one that was
+  already deleted, succeeds without error and never removes another request's
+  data.
+- **Restart recovery.** After the Theia Manager restarts, requests left in
+  `SCHEDULED` or `RUNNING` are tracked again automatically and requests left in
+  `NEW` are re-queued, without any user action. Recovery adopts the existing
+  Spark Application instead of creating a second one, so a request never
+  double-executes.
+
+## Local verification
+
+The lifecycle can be verified locally, without a Kubernetes cluster, Spark, or
+ClickHouse, using in-memory fakes. Run:
+
+```bash
+./hack/verify-tad-lifecycle.sh
+# or, to repeat each scenario several times:
+./hack/verify-tad-lifecycle.sh -count=3
+```
+
+The script runs the controller lifecycle tests, the status API concurrency test,
+and the race detector, and prints the observable outcome asserted for each
+scenario:
+
+| Scenario | Observable outcome |
+| --- | --- |
+| Normal completion | `SCHEDULED` -> `RUNNING` -> `COMPLETED`, `EndTime` recorded, Spark Application released |
+| Failure | Spark `FAILED`, or the Spark Application deleted externally, moves the request to `FAILED` |
+| Terminal guard | Repeated reconciliation never moves `COMPLETED` / `FAILED` back to `RUNNING` |
+| Progress | `CompletedStages` never regresses across updates |
+| Delete cleanup | Spark Application and this request's `tadetector` rows are removed; repeated or never-started deletes are no-ops |
+| Restart recovery | `SCHEDULED` / `RUNNING` re-tracked and `NEW` re-queued; existing Spark Application adopted with no duplicate create |
+| Status API | 50 concurrent requests with 20 polls each, P95 latency <= 200 ms, no state flapping |
+
+The individual Go tests can also be run directly, for example:
+
+```bash
+go test ./pkg/controller/anomalydetector/... -run 'TestLifecycle' -v
+go test ./pkg/apiserver/registry/intelligence/throughputanomalydetector/... -run 'TestStatusAPI' -v
 ```

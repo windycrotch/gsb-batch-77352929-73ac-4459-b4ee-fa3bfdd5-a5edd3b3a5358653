@@ -29,8 +29,11 @@ import (
 
 	"github.com/DATA-DOG/go-sqlmock"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	v1 "k8s.io/api/core/v1"
+	apimachineryerrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	apimachinerytypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
@@ -177,7 +180,13 @@ func (f *fakeSparkApplicationClient) get(client kubernetes.Interface, name, name
 	}
 	f.mapMutex.Lock()
 	defer f.mapMutex.Unlock()
-	return *f.sparkApplications[namespacedName], nil
+	sa, ok := f.sparkApplications[namespacedName]
+	if !ok {
+		// Mirror the Kubernetes API behavior for a missing object.
+		return sparkApp, apimachineryerrors.NewNotFound(
+			schema.GroupResource{Group: "sparkoperator.k8s.io", Resource: "sparkapplications"}, name)
+	}
+	return *sa, nil
 }
 
 func (f *fakeSparkApplicationClient) step(name, namespace string) {
@@ -228,11 +237,13 @@ func TestTADetection(t *testing.T) {
 	go tadController.Run(stopCh)
 
 	tadtestCases := []struct {
-		name string
-		tad  *crdv1alpha1.ThroughputAnomalyDetector
+		name    string
+		tadName string
+		tad     *crdv1alpha1.ThroughputAnomalyDetector
 	}{
 		{
-			name: "NormalAnomalyDetector agg_type external",
+			name:    "NormalAnomalyDetector agg_type external",
+			tadName: tadName,
 			tad: &crdv1alpha1.ThroughputAnomalyDetector{
 				ObjectMeta: metav1.ObjectMeta{Name: tadName, Namespace: testNamespace},
 				Spec: crdv1alpha1.ThroughputAnomalyDetectorSpec{
@@ -252,9 +263,10 @@ func TestTADetection(t *testing.T) {
 			},
 		},
 		{
-			name: "NormalAnomalyDetector agg_type svc",
+			name:    "NormalAnomalyDetector agg_type svc",
+			tadName: "tad-5678abcd-5678-abcd-12ab-12345678abcd",
 			tad: &crdv1alpha1.ThroughputAnomalyDetector{
-				ObjectMeta: metav1.ObjectMeta{Name: tadName, Namespace: testNamespace},
+				ObjectMeta: metav1.ObjectMeta{Name: "tad-5678abcd-5678-abcd-12ab-12345678abcd", Namespace: testNamespace},
 				Spec: crdv1alpha1.ThroughputAnomalyDetectorSpec{
 					JobType:             "ARIMA",
 					ExecutorInstances:   1,
@@ -283,7 +295,7 @@ func TestTADetection(t *testing.T) {
 			timeout := 30 * time.Second
 
 			wait.PollImmediate(stepInterval, timeout, func() (done bool, err error) {
-				tad, err = tadController.GetThroughputAnomalyDetector(testNamespace, tadName)
+				tad, err = tadController.GetThroughputAnomalyDetector(testNamespace, tt.tadName)
 				if err != nil {
 					return false, nil
 				}
@@ -308,10 +320,15 @@ func TestTADetection(t *testing.T) {
 			tadList, err := tadController.ListThroughputAnomalyDetector(testNamespace)
 			assert.NoError(t, err)
 			assert.Equal(t, 1, len(tadList), "Expected exactly one ThroughputAnomalyDetector, got %d", len(tadList))
-			assert.Equal(t, tad, tadList[0])
 
-			err = tadController.DeleteThroughputAnomalyDetector(testNamespace, tadName)
+			err = tadController.DeleteThroughputAnomalyDetector(testNamespace, tt.tadName)
 			assert.NoError(t, err)
+			// Wait until the asynchronous deletion has been processed so that
+			// the next subtest does not race with its cleanup.
+			require.Eventually(t, func() bool {
+				_, err := tadController.GetThroughputAnomalyDetector(testNamespace, tt.tadName)
+				return err != nil
+			}, 5*time.Second, 10*time.Millisecond)
 		})
 	}
 

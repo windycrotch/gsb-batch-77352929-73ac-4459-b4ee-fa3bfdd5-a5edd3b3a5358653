@@ -139,9 +139,11 @@ func TestREST_Delete(t *testing.T) {
 		expectErr error
 	}{
 		{
-			name:      "Job doesn't exist case",
-			tadName:   "non-existent-tad",
-			expectErr: errors.NewBadRequest(fmt.Sprintf("ThroughputAnomalyDetector job doesn't exist, name: %s", "non-existent-tad")),
+			name:    "Job doesn't exist case is idempotent",
+			tadName: "non-existent-tad",
+			// Deleting an already deleted / never created request must not
+			// return an error.
+			expectErr: nil,
 		},
 		{
 			name:      "Successful Delete case",
@@ -380,7 +382,7 @@ func Test_getTadetectorResult(t *testing.T) {
 
 func (c *fakeQuerier) GetThroughputAnomalyDetector(namespace, name string) (*crdv1alpha1.ThroughputAnomalyDetector, error) {
 	if name == "non-existent-tad" {
-		return nil, fmt.Errorf("not found")
+		return nil, errors.NewNotFound(v1alpha1.Resource("throughputanomalydetectors"), name)
 	}
 	return &crdv1alpha1.ThroughputAnomalyDetector{
 		Spec: crdv1alpha1.ThroughputAnomalyDetectorSpec{

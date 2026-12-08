@@ -158,8 +158,8 @@ func GetSparkAppProgress(baseUrl string) (completedStages int, totalStages int, 
 	return completedStages, totalStages, nil
 }
 
-func RunClickHouseQuery(connect *sql.DB, query string, id string) (err error) {
-	_, err = connect.Exec(query)
+func RunClickHouseQuery(connect *sql.DB, query string, id string, args ...interface{}) (err error) {
+	_, err = connect.Exec(query, args...)
 	if err != nil {
 		return fmt.Errorf("query failed for Spark Application id %s, error: %v", id, err)
 	}
@@ -167,8 +167,8 @@ func RunClickHouseQuery(connect *sql.DB, query string, id string) (err error) {
 }
 
 func GetSparkJobIds(connect *sql.DB, tableName string) ([]string, error) {
-	query := `SELECT DISTINCT id FROM %s;`
-	rows, err := connect.Query(query, tableName)
+	query := fmt.Sprintf("SELECT DISTINCT id FROM %s;", tableName)
+	rows, err := connect.Query(query)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read from ClickHouse: %v", err)
 	}
@@ -253,8 +253,8 @@ func HandleStaleDbEntries(clickhouseConnect *sql.DB, client kubernetes.Interface
 		err := ifResourceExists(env.GetTheiaNamespace(), idPrefix+id)
 		if err != nil {
 			if apimachineryerrors.IsNotFound(err) {
-				query := "ALTER TABLE " + tableName + " ON CLUSTER '{cluster}' DELETE WHERE id = (" + id + ");"
-				err = RunClickHouseQuery(clickhouseConnect, query, id)
+				query := "ALTER TABLE " + tableName + " ON CLUSTER '{cluster}' DELETE WHERE id = (?);"
+				err = RunClickHouseQuery(clickhouseConnect, query, id, id)
 				if err != nil {
 					errorList = append(errorList, err)
 				}

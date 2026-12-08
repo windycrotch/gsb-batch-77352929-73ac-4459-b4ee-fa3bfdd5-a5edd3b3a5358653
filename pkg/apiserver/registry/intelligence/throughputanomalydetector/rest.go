@@ -18,6 +18,7 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"sync"
 
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/internalversion"
@@ -44,6 +45,7 @@ const (
 type REST struct {
 	ThroughputAnomalyDetectorQuerier querier.ThroughputAnomalyDetectorQuerier
 	clickhouseConnect                *sql.DB
+	clickhouseConnectMutex           sync.Mutex
 }
 
 var (
@@ -246,6 +248,23 @@ func (r *REST) Create(ctx context.Context, obj runtime.Object, createValidation 
 	return &metav1.Status{Status: metav1.StatusSuccess}, nil
 }
 
+// getClickHouseConnection lazily initializes the shared ClickHouse connection.
+// It is called by concurrent Get requests, so the initialization must be
+// guarded: an unsynchronized lazy init is a data race and can leak duplicate
+// connections under load.
+func (r *REST) getClickHouseConnection() (*sql.DB, error) {
+	r.clickhouseConnectMutex.Lock()
+	defer r.clickhouseConnectMutex.Unlock()
+	if r.clickhouseConnect == nil {
+		var err error
+		r.clickhouseConnect, err = setupClickHouseConnection(nil)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return r.clickhouseConnect, nil
+}
+
 func (r *REST) getTADetectorResult(id string, tad *v1alpha1.ThroughputAnomalyDetector) error {
 	var err error
 	query := tadQuery
@@ -261,13 +280,11 @@ func (r *REST) getTADetectorResult(id string, tad *v1alpha1.ThroughputAnomalyDet
 	case "svc":
 		query = aggTadSvcQuery
 	}
-	if r.clickhouseConnect == nil {
-		r.clickhouseConnect, err = setupClickHouseConnection(nil)
-		if err != nil {
-			return err
-		}
+	connect, err := r.getClickHouseConnection()
+	if err != nil {
+		return err
 	}
-	rows, err := r.clickhouseConnect.Query(queryMap[query], id)
+	rows, err := connect.Query(queryMap[query], id)
 	if err != nil {
 		return fmt.Errorf("failed to get Throughput Anomaly Detector results with id %s: %v", id, err)
 	}
@@ -314,13 +331,23 @@ func (r *REST) getTADetectorResult(id string, tad *v1alpha1.ThroughputAnomalyDet
 	return nil
 }
 
+// Delete removes a Throughput Anomaly Detector request. It is idempotent:
+// deleting an already deleted (or never created) request is not an error, so
+// repeated deletion and cleanup of a request that never started both succeed.
+// The querier (backed by the controller) is responsible for releasing the
+// associated Spark Application and ClickHouse result data.
 func (r *REST) Delete(ctx context.Context, name string, deleteValidation rest.ValidateObjectFunc, options *metav1.DeleteOptions) (runtime.Object, bool, error) {
 	_, err := r.ThroughputAnomalyDetectorQuerier.GetThroughputAnomalyDetector(defaultNameSpace, name)
 	if err != nil {
-		return nil, false, errors.NewBadRequest(fmt.Sprintf("ThroughputAnomalyDetector job doesn't exist, name: %s", name))
+		if errors.IsNotFound(err) {
+			// Already gone: treat as success so that repeated deletes and
+			// deletes of never-started requests are not errors.
+			return &metav1.Status{Status: metav1.StatusSuccess}, false, nil
+		}
+		return nil, false, err
 	}
 	err = r.ThroughputAnomalyDetectorQuerier.DeleteThroughputAnomalyDetector(defaultNameSpace, name)
-	if err != nil {
+	if err != nil && !errors.IsNotFound(err) {
 		return nil, false, err
 	}
 	return &metav1.Status{Status: metav1.StatusSuccess}, false, nil
