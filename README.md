@@ -36,6 +36,25 @@ go run ./ornekler/01-merhaba-dunya
 
 ---
 
+## Deterministik Demo Servisi
+
+Eşzamanlı örneklerin (kareler toplamı, tüm görevleri bekleme, döngü değişkeni
+yakalama) her çalıştırmada aynı sıralı sonucu veren HTTP servisi.
+Ayrıntılar: [`demolar/README.md`](demolar/README.md).
+
+```bash
+# Servisi başlat (http://127.0.0.1:8080)
+go run ./demolar
+# Örnekleri listele
+curl http://127.0.0.1:8080/demolar
+# Bir örneği çalıştır; sonuç listesi tekrarlar arasında bayt bayt aynıdır
+curl http://127.0.0.1:8080/demo/kareler-toplami
+```
+
+Doğrulama: `go test ./demolar -race -count=1` ve `go run ./demolar/dogrulama`
+
+---
+
 ## Sık Yapılan 10 Hata
 
 ### İçindekiler
