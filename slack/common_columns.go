@@ -2,6 +2,7 @@ package slack
 
 import (
 	"context"
+	"errors"
 
 	"github.com/slack-go/slack"
 	"github.com/turbot/steampipe-plugin-sdk/v6/grpc/proto"
@@ -94,16 +95,30 @@ func getTeamInfoUncached(ctx context.Context, d *plugin.QueryData, _ *plugin.Hyd
 
 	api, err := connect(ctx, d)
 	if err != nil {
-		plugin.Logger(ctx).Error("getTeamInfo", "connection_error", err)
+		loggerFromContext(ctx).Error("getTeamInfo", "connection_error", err)
 		return nil, err
 	}
 
-	data, err := api.GetTeamInfo()
+	var data *slack.TeamInfo
+	// Retry on rate limiting instead of failing the query. If the context is
+	// cancelled while backing off, stop without touching the cache.
+	err = callWithRetry(ctx, "getTeamInfo", func(callCtx context.Context) error {
+		var apiErr error
+		data, apiErr = api.GetTeamInfoContext(callCtx)
+		return apiErr
+	})
 	if err != nil {
-		plugin.Logger(ctx).Error("getTeamInfo", "api_error", err)
+		// Make sure no partial entry can ever be observed by later queries.
+		d.ConnectionCache.Delete(ctx, cacheKey)
+		loggerFromContext(ctx).Error("getTeamInfo", "api_error", err)
 		return nil, err
 	}
 
+	// Only a fully fetched, non-nil result is ever written, so the connection
+	// cache either holds complete workspace information or nothing at all.
+	if data == nil {
+		return nil, errors.New("getTeamInfo returned no workspace information")
+	}
 	_ = d.ConnectionCache.Set(ctx, cacheKey, data)
 
 	return data, nil

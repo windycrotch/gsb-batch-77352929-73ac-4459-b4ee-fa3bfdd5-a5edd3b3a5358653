@@ -42,12 +42,17 @@ func tableSlackGroup() *plugin.Table {
 func listGroups(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) (interface{}, error) {
 	api, err := connect(ctx, d)
 	if err != nil {
-		plugin.Logger(ctx).Error("slack_group.listGroups", "connection_error", err)
+		loggerFromContext(ctx).Error("slack_group.listGroups", "connection_error", err)
 		return nil, err
 	}
-	groups, err := api.GetUserGroupsContext(ctx, slack.GetUserGroupsOptionIncludeCount(true), slack.GetUserGroupsOptionIncludeDisabled(true), slack.GetUserGroupsOptionIncludeUsers(true))
+	var groups []slack.UserGroup
+	err = callWithRetry(ctx, "slack_group.listGroups", func(callCtx context.Context) error {
+		var apiErr error
+		groups, apiErr = api.GetUserGroupsContext(callCtx, slack.GetUserGroupsOptionIncludeCount(true), slack.GetUserGroupsOptionIncludeDisabled(true), slack.GetUserGroupsOptionIncludeUsers(true))
+		return apiErr
+	})
 	if err != nil {
-		plugin.Logger(ctx).Error("slack_group.listGroups", "query_error", err)
+		loggerFromContext(ctx).Error("slack_group.listGroups", "query_error", err)
 		return nil, err
 	}
 	for _, group := range groups {

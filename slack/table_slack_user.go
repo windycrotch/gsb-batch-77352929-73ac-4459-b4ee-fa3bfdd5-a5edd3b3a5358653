@@ -85,47 +85,57 @@ func tableSlackUser() *plugin.Table {
 func listUsers(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) (interface{}, error) {
 	api, err := connect(ctx, d)
 	if err != nil {
-		plugin.Logger(ctx).Error("slack_user.listUsers", "connection_error", err)
+		loggerFromContext(ctx).Error("slack_user.listUsers", "connection_error", err)
 		return nil, err
 	}
+	return nil, listUsersPages(ctx, api, d.QueryContext.Limit, d, d.StreamListItem)
+}
 
+// listUsersPages contains the pagination logic, decoupled from the SDK's
+// QueryData so it can be exercised directly against a mock server.
+func listUsersPages(ctx context.Context, api *slack.Client, queryLimit *int64, streamer rowStreamer, streamItem streamFunc) error {
 	// Use 200 as default API limit, as recommended in the docs
 	pageLimit := 200
-	if d.QueryContext.Limit != nil {
-		limit := int(*d.QueryContext.Limit)
-		if limit < pageLimit {
+	if queryLimit != nil {
+		if limit := int(*queryLimit); limit < pageLimit {
 			pageLimit = limit
 		}
 	}
 
-	// Handle pagination manually instead of using api.GetUsersContext to respect the query's limit
+	// Handle pagination manually instead of using api.GetUsersContext so that:
+	//   * rate-limit responses are retried after backing off rather than
+	//     aborting the whole query
+	//   * cancellation (or hitting the row limit) stops before any further
+	//     external request is issued
 	p := api.GetUsersPaginated(slack.GetUsersOptionLimit(pageLimit))
-	for {
-		p, err = p.Next(ctx)
-		if p.Done(err) {
-			break
-		}
-		if err != nil {
-			plugin.Logger(ctx).Warn("slack_user.listUsers", "query_error", err)
-			return nil, err
-		}
-		for _, user := range p.Users {
-			d.StreamListItem(ctx, user)
-
-			// Context may get cancelled due to manual cancellation or if the limit has been reached
-			if d.RowsRemaining(ctx) == 0 {
-				return nil, nil
+	// fetchPage is invoked once per page. After every successful page we assume
+	// another page may exist: when the last cursor is empty, p.Next on the
+	// following iteration returns errPaginationComplete *without* performing
+	// an external request, which is how paginate learns that listing is done.
+	fetchPage := func(callCtx context.Context) ([]slack.User, bool, error) {
+		next, nextErr := p.Next(callCtx)
+		if nextErr != nil {
+			if next.Done(nextErr) {
+				// Pagination completed: not a failure.
+				return nil, false, nil
 			}
+			return nil, false, nextErr
 		}
+		p = next
+		return p.Users, true, nil
 	}
 
-	return nil, nil
+	if err := paginate(ctx, "slack_user.listUsers", streamer, streamItem, fetchPage); err != nil {
+		loggerFromContext(ctx).Warn("slack_user.listUsers", "query_error", err)
+		return err
+	}
+	return nil
 }
 
 func getUser(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
 	api, err := connect(ctx, d)
 	if err != nil {
-		plugin.Logger(ctx).Error("slack_user.getUser", "connection_error", err)
+		loggerFromContext(ctx).Error("slack_user.getUser", "connection_error", err)
 		return nil, err
 	}
 
@@ -136,20 +146,28 @@ func getUser(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (i
 	var info *slack.User
 
 	if len(id) > 0 {
-		info, err = api.GetUserInfoContext(ctx, id)
+		err = callWithRetry(ctx, "slack_user.getUser", func(callCtx context.Context) error {
+			var apiErr error
+			info, apiErr = api.GetUserInfoContext(callCtx, id)
+			return apiErr
+		})
 	} else if len(email) > 0 {
-		info, err = api.GetUserByEmailContext(ctx, email)
+		err = callWithRetry(ctx, "slack_user.getUser", func(callCtx context.Context) error {
+			var apiErr error
+			info, apiErr = api.GetUserByEmailContext(callCtx, email)
+			return apiErr
+		})
 	} else {
-		plugin.Logger(ctx).Error("slack_user.getUser", "invalid_quals", "id and email both empty", "quals", quals)
+		loggerFromContext(ctx).Error("slack_user.getUser", "invalid_quals", "id and email both empty", "quals", quals)
 		return nil, nil
 	}
 
 	if err != nil {
 		if err.Error() == "user_not_found" || err.Error() == "users_not_found" {
-			plugin.Logger(ctx).Error("slack_user.getUser", "not_found_error", err, "quals", quals)
+			loggerFromContext(ctx).Error("slack_user.getUser", "not_found_error", err, "quals", quals)
 			return nil, nil
 		}
-		plugin.Logger(ctx).Error("slack_user.getUser", "query_error", err, "quals", quals)
+		loggerFromContext(ctx).Error("slack_user.getUser", "query_error", err, "quals", quals)
 		return nil, err
 	}
 	return info, nil

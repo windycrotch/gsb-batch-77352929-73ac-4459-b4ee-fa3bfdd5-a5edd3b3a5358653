@@ -29,13 +29,18 @@ type slackEmoji struct {
 func listEmojis(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) (interface{}, error) {
 	api, err := connect(ctx, d)
 	if err != nil {
-		plugin.Logger(ctx).Error("slack_emoji.listEmojis", "connection_error", err)
+		loggerFromContext(ctx).Error("slack_emoji.listEmojis", "connection_error", err)
 		return nil, err
 	}
+	var emojis map[string]string
 	// NOTE: This API does automatic paging
-	emojis, err := api.GetEmojiContext(ctx)
+	err = callWithRetry(ctx, "slack_emoji.listEmojis", func(callCtx context.Context) error {
+		var apiErr error
+		emojis, apiErr = api.GetEmojiContext(callCtx)
+		return apiErr
+	})
 	if err != nil {
-		plugin.Logger(ctx).Error("slack_emoji.listEmojis", "query_error", err)
+		loggerFromContext(ctx).Error("slack_emoji.listEmojis", "query_error", err)
 		return nil, err
 	}
 	for name, url := range emojis {

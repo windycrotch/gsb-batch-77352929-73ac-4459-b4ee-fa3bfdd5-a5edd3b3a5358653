@@ -38,50 +38,45 @@ func tableSlackSearch() *plugin.Table {
 func listSearches(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) (interface{}, error) {
 	api, err := connect(ctx, d)
 	if err != nil {
-		plugin.Logger(ctx).Error("slack_search.listSearches", "connection_error", err)
+		loggerFromContext(ctx).Error("slack_search.listSearches", "connection_error", err)
 		return nil, err
 	}
 	quals := d.EqualsQuals
 	q := quals["query"].GetStringValue()
+	return nil, listSearchPages(ctx, api, q, d.QueryContext.Limit, d, d.StreamListItem)
+}
+
+// listSearchPages contains the pagination logic, decoupled from the SDK's
+// QueryData so it can be exercised directly against a mock server.
+func listSearchPages(ctx context.Context, api *slack.Client, q string, queryLimit *int64, streamer rowStreamer, streamItem streamFunc) error {
 	params := slack.NewSearchParameters()
 	params.Count = 1000
-	pagesLeft := true
 
 	// Reduce the basic request limit down if the user has only requested a small number of rows
-	if d.QueryContext.Limit != nil {
-		limit := d.QueryContext.Limit
-		if *limit < int64(params.Count) {
-			params.Count = int(*limit)
-		}
+	if queryLimit != nil && *queryLimit < int64(params.Count) {
+		params.Count = int(*queryLimit)
 	}
 
-	for pagesLeft {
-
-		msgs, _, err := api.SearchContext(ctx, q, params)
-		if err != nil {
-			plugin.Logger(ctx).Error("slack_search.listSearches", "query_error", err)
-			return nil, err
+	err := paginate(ctx, "slack_search.listSearches", streamer, streamItem, func(callCtx context.Context) ([]slack.SearchMessage, bool, error) {
+		msgs, _, fetchErr := api.SearchContext(callCtx, q, params)
+		if fetchErr != nil {
+			return nil, false, fetchErr
 		}
 
-		for _, msg := range msgs.Matches {
-			d.StreamListItem(ctx, msg)
-
-			// Context may get cancelled due to manual cancellation or if the limit has been reached
-			if d.RowsRemaining(ctx) == 0 {
-				return nil, nil
-			}
-		}
-
-		// If no results are returned, msgs.Pages is 0
-		if msgs.Pages > 0 && msgs.Pages != params.Page {
-			pagesLeft = true
+		// Advance to the next page only after the current page was fetched
+		// successfully, so retries repeat the same page.
+		hasMore := msgs.Pages > 0 && msgs.Pages != params.Page
+		if hasMore {
 			params.Page = params.Page + 1
-		} else {
-			pagesLeft = false
 		}
+		return msgs.Matches, hasMore, nil
+	})
+	if err != nil {
+		loggerFromContext(ctx).Error("slack_search.listSearches", "query_error", err)
+		return err
 	}
 
-	return nil, nil
+	return nil
 }
 
 func queryString(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) (interface{}, error) {

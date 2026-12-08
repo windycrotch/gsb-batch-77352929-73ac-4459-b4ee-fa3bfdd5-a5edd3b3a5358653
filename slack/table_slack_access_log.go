@@ -40,37 +40,40 @@ func listAccessLogs(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateD
 	if err != nil {
 		return nil, err
 	}
+	return nil, listAccessLogPages(ctx, api, d.QueryContext.Limit, d, d.StreamListItem)
+}
+
+// listAccessLogPages contains the pagination logic, decoupled from the SDK's
+// QueryData so it can be exercised directly against a mock server.
+func listAccessLogPages(ctx context.Context, api *slack.Client, queryLimit *int64, streamer rowStreamer, streamItem streamFunc) error {
 	// Access logs can return up to 100 pages of up to 1000 records. That's a bit
 	// crazy, so we limit it here to 10,000 records total.
 	params := slack.AccessLogParameters{Count: 1000}
 	maxPages := 5
 
 	// Reduce the basic request limit down if the user has only requested a small number of rows
-	if d.QueryContext.Limit != nil {
-		limit := d.QueryContext.Limit
-		if *limit < int64(params.Count) {
-			params.Count = int(*limit)
-		}
+	if queryLimit != nil && *queryLimit < int64(params.Count) {
+		params.Count = int(*queryLimit)
 	}
 
-	for params.Page <= maxPages {
-		accessLogs, paging, err := api.GetAccessLogsContext(ctx, params)
-		if err != nil {
-			plugin.Logger(ctx).Error("slack_access_log.listAccessLogs", "query_error", err)
-			return nil, err
+	err := paginate(ctx, "slack_access_log.listAccessLogs", streamer, streamItem, func(callCtx context.Context) ([]slack.Login, bool, error) {
+		accessLogs, paging, fetchErr := api.GetAccessLogsContext(callCtx, params)
+		if fetchErr != nil {
+			return nil, false, fetchErr
 		}
-		for _, accessLog := range accessLogs {
-			d.StreamListItem(ctx, accessLog)
 
-			// Context may get cancelled due to manual cancellation or if the limit has been reached
-			if d.RowsRemaining(ctx) == 0 {
-				return nil, nil
-			}
+		hasMore := false
+		// Stay within the hard 5-page cap and honour the paging metadata
+		// returned by Slack. Advance the page only on success.
+		if params.Page < maxPages && paging.Page < paging.Pages {
+			params.Page = paging.Page + 1
+			hasMore = true
 		}
-		if paging.Page >= paging.Pages {
-			break
-		}
-		params.Page = paging.Page + 1
+		return accessLogs, hasMore, nil
+	})
+	if err != nil {
+		loggerFromContext(ctx).Error("slack_access_log.listAccessLogs", "query_error", err)
+		return err
 	}
-	return nil, nil
+	return nil
 }

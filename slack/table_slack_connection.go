@@ -3,6 +3,7 @@ package slack
 import (
 	"context"
 
+	"github.com/slack-go/slack"
 	"github.com/turbot/steampipe-plugin-sdk/v6/grpc/proto"
 	"github.com/turbot/steampipe-plugin-sdk/v6/plugin"
 )
@@ -32,7 +33,12 @@ func listConnections(ctx context.Context, d *plugin.QueryData, _ *plugin.Hydrate
 	if err != nil {
 		return nil, err
 	}
-	conn, err := api.AuthTestContext(ctx)
+	var conn *slack.AuthTestResponse
+	err = callWithRetry(ctx, "slack_connection.listConnections", func(callCtx context.Context) error {
+		var apiErr error
+		conn, apiErr = api.AuthTestContext(callCtx)
+		return apiErr
+	})
 	if err != nil {
 		return nil, err
 	}

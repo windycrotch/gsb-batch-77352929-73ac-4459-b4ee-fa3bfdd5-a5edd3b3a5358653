@@ -68,40 +68,38 @@ func tableSlackConversation() *plugin.Table {
 func listConversations(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData) (interface{}, error) {
 	api, err := connect(ctx, d)
 	if err != nil {
-		plugin.Logger(ctx).Error("slack_conversation.listConversations", "connection_error", err)
+		loggerFromContext(ctx).Error("slack_conversation.listConversations", "connection_error", err)
 		return nil, err
 	}
+	return nil, listConversationsPages(ctx, api, d.QueryContext.Limit, d, d.StreamListItem)
+}
+
+// listConversationsPages contains the pagination logic, decoupled from the
+// SDK's QueryData so it can be exercised directly against a mock server.
+func listConversationsPages(ctx context.Context, api *slack.Client, queryLimit *int64, streamer rowStreamer, streamItem streamFunc) error {
 	opts := &slack.GetConversationsParameters{Limit: 1000, Types: []string{"public_channel", "private_channel", "im", "mpim"}}
 
 	// Reduce the basic request limit down if the user has only requested a small number of rows
-	if d.QueryContext.Limit != nil {
-		limit := d.QueryContext.Limit
-		if *limit < int64(opts.Limit) {
-			opts.Limit = int(*limit)
-		}
+	if queryLimit != nil && *queryLimit < int64(opts.Limit) {
+		opts.Limit = int(*queryLimit)
 	}
 
-	for {
-		conversations, cursor, err := api.GetConversations(opts)
-		if err != nil {
-			plugin.Logger(ctx).Error("slack_user.listConversations", "query_error", err)
-			return nil, err
+	err := paginate(ctx, "slack_conversation.listConversations", streamer, streamItem, func(callCtx context.Context) ([]slack.Channel, bool, error) {
+		conversations, cursor, fetchErr := api.GetConversationsContext(callCtx, opts)
+		if fetchErr != nil {
+			return nil, false, fetchErr
 		}
-		for _, conversation := range conversations {
-			d.StreamListItem(ctx, conversation)
-
-			// Context may get cancelled due to manual cancellation or if the limit has been reached
-			if d.RowsRemaining(ctx) == 0 {
-				return nil, nil
-			}
-		}
-		if cursor == "" {
-			break
-		}
+		// Advance the cursor only after a successful page so that a retried
+		// rate-limited request repeats the exact same page.
 		opts.Cursor = cursor
+		return conversations, cursor != "", nil
+	})
+	if err != nil {
+		loggerFromContext(ctx).Error("slack_conversation.listConversations", "query_error", err)
+		return err
 	}
 
-	return nil, nil
+	return nil
 }
 
 func getConversation(ctx context.Context, d *plugin.QueryData, h *plugin.HydrateData) (interface{}, error) {
@@ -109,16 +107,21 @@ func getConversation(ctx context.Context, d *plugin.QueryData, h *plugin.Hydrate
 	id := quals["id"].GetStringValue()
 	api, err := connect(ctx, d)
 	if err != nil {
-		plugin.Logger(ctx).Error("slack_conversation.getConversation", "connection_error", err)
+		loggerFromContext(ctx).Error("slack_conversation.getConversation", "connection_error", err)
 		return nil, err
 	}
-	convo, err := api.GetConversationInfo(id, false)
+	var convo *slack.Channel
+	err = callWithRetry(ctx, "slack_conversation.getConversation", func(callCtx context.Context) error {
+		var apiErr error
+		convo, apiErr = api.GetConversationInfoContext(callCtx, id, false)
+		return apiErr
+	})
 	if err != nil {
 		if err.Error() == "conversation_not_found" || err.Error() == "channel_not_found" {
-			plugin.Logger(ctx).Warn("slack_user.getConversation", "not_found_error", err, "quals", quals)
+			loggerFromContext(ctx).Warn("slack_conversation.getConversation", "not_found_error", err, "quals", quals)
 			return nil, nil
 		}
-		plugin.Logger(ctx).Error("slack_user.getUser", "query_error", err, "quals", quals)
+		loggerFromContext(ctx).Error("slack_conversation.getConversation", "query_error", err, "quals", quals)
 		return nil, err
 	}
 	return convo, nil
