@@ -133,7 +133,13 @@ type SyncRepo interface {
 	GetStatus(ctx context.Context, apiKey string) (*SyncStatus, error)
 
 	InsertSyncLog(ctx context.Context, apiKey string, entry SyncLogEntry) error
+	AmendSyncLog(ctx context.Context, apiKey string, entry SyncLogEntry) error
 	ListSyncLog(ctx context.Context, apiKey string, query SyncLogQuery) (*SyncLogPage, error)
+
+	// InterruptRunning closes out every device and key whose last sync was still
+	// running when a previous process stopped, so a restart never shows them
+	// as syncing.
+	InterruptRunning(ctx context.Context) error
 }
 
 type RenderCache struct {

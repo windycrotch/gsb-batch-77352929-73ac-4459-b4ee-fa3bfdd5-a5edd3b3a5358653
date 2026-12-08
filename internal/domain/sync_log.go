@@ -12,11 +12,12 @@ const (
 type SyncLogStatus string
 
 const (
-	SyncLogStatusSuccess    SyncLogStatus = "success"
-	SyncLogStatusFailed     SyncLogStatus = "failed"
-	SyncLogStatusError      SyncLogStatus = "error"
-	SyncLogStatusCancelled  SyncLogStatus = "cancelled"
-	SyncLogStatusUnreported SyncLogStatus = "unreported"
+	SyncLogStatusSuccess     SyncLogStatus = "success"
+	SyncLogStatusFailed      SyncLogStatus = "failed"
+	SyncLogStatusError       SyncLogStatus = "error"
+	SyncLogStatusCancelled   SyncLogStatus = "cancelled"
+	SyncLogStatusInterrupted SyncLogStatus = "interrupted"
+	SyncLogStatusUnreported  SyncLogStatus = "unreported"
 )
 
 const (
@@ -70,6 +71,7 @@ func (c SyncChanges) Plus(o SyncChanges) SyncChanges {
 
 type SyncLogEntry struct {
 	ID            int64         `json:"id"`
+	SessionID     string        `json:"session_id,omitempty"`
 	DeviceID      string        `json:"device_id"`
 	DeviceName    string        `json:"device_name"`
 	Protocol      string        `json:"protocol"`
@@ -97,6 +99,7 @@ type SyncLogPage struct {
 }
 
 type OpenSync struct {
+	SessionID     string
 	DeviceID      string
 	DeviceName    string
 	Protocol      string

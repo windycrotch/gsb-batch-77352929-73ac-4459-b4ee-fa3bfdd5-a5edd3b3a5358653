@@ -360,6 +360,10 @@ func (s *service) RecordContentAccess(ctx context.Context, apiKey string, dev do
 	})
 }
 
+// ReportSyncEvent records a terminal status, then sends the notification only
+// when the event actually ended the device's current session. A repeat of an
+// already recorded ending is still a no-op, but it also must not fire another
+// notification.
 func (s *service) ReportSyncEvent(ctx context.Context, apiKey string, event string, dev domain.DeviceInfo, detailMessage string) error {
 	ev, err := parseSyncEvent(event)
 	if err != nil {
@@ -368,6 +372,7 @@ func (s *service) ReportSyncEvent(ctx context.Context, apiKey string, event stri
 
 	now := time.Now().UTC()
 	status := statusFromEvent(ev)
+
 	s.bookkeep(ctx, func(ctx context.Context) {
 		protocolHint := ""
 		if st, err := s.repo.GetStatus(ctx, apiKey); err == nil && st != nil && st.LastProtocol == ProtocolV1 {
@@ -387,7 +392,7 @@ func (s *service) ReportSyncEvent(ctx context.Context, apiKey string, event stri
 		}
 	})
 
-	finished := s.observeSyncEvent(apiKey, ev, dev, detailMessage)
+	finished, _ := s.observeSyncEvent(apiKey, ev, dev, detailMessage)
 
 	payload := s.syncNotification(ctx, apiKey, ev, dev, detailMessage, now)
 	payload.Sync = finished

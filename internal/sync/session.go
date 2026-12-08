@@ -3,6 +3,7 @@ package sync
 import (
 	"cmp"
 	"slices"
+	"strconv"
 	"strings"
 	gosync "sync"
 	"time"
@@ -17,6 +18,12 @@ const (
 	maxOpenSessionsPerKey = 50
 
 	maxSessionDeviceKeyBytes = 128
+
+	// failedRequestGrace is how long a session stays listed after its last
+	// request failed and no terminal event arrived, the window in which a
+	// client may retry. It settles as interrupted inside the five seconds the
+	// progress page allows, instead of lingering as syncing.
+	failedRequestGrace = 2 * time.Second
 )
 
 func sessionDeviceKey(dev domain.DeviceInfo) string {
@@ -44,14 +51,18 @@ type closedSync struct {
 }
 
 type syncSession struct {
+	id            string
 	deviceID      string
 	deviceName    string
 	startedAt     time.Time
 	lastActiveAt  time.Time
 	startReported bool
+	replaced      bool
 	sawRequest    bool
 	hasMerged     bool
 	inFlight      int
+	failureSeen   bool
+	failedAt      time.Time
 	full          bool
 	uploadedItems int
 	sentItems     int
@@ -85,11 +96,24 @@ func (s *syncSession) isIdle(now time.Time) bool {
 	return s.inFlight == 0 && now.Sub(s.lastActiveAt) >= s.idleLimit()
 }
 
-func (s *syncSession) abandon(apiKey string) []closedSync {
-	if !s.hasMerged && !s.startReported {
+// failedRequest is true once the session's last in-flight request ended badly
+// and the client has had its grace window to retry.
+func (s *syncSession) failedRequest(now time.Time) bool {
+	return s.failureSeen && s.inFlight == 0 && now.Sub(s.failedAt) >= failedRequestGrace
+}
+
+// settled reports whether the session is worth a history row: it merged
+// something, reported a start, still has a request in flight, or a request
+// failed. A bare capabilities probe that already ended leaves nothing.
+func (s *syncSession) settled() bool {
+	return s.hasMerged || s.startReported || s.inFlight > 0 || s.failureSeen
+}
+
+func (s *syncSession) abandon(apiKey string, status domain.SyncLogStatus) []closedSync {
+	if !s.settled() {
 		return nil
 	}
-	return []closedSync{s.close(apiKey, domain.SyncLogStatusUnreported, "", s.lastActiveAt)}
+	return []closedSync{s.close(apiKey, status, "", s.lastActiveAt)}
 }
 
 func (s *syncSession) close(apiKey string, status domain.SyncLogStatus, message string, finishedAt time.Time) closedSync {
@@ -98,6 +122,7 @@ func (s *syncSession) close(apiKey string, status domain.SyncLogStatus, message 
 		sawRequest: s.sawRequest,
 		hasMerged:  s.hasMerged,
 		entry: domain.SyncLogEntry{
+			SessionID:     s.id,
 			DeviceID:      s.deviceID,
 			DeviceName:    s.deviceName,
 			Protocol:      s.protocol(),
@@ -116,14 +141,20 @@ func (s *syncSession) close(apiKey string, status domain.SyncLogStatus, message 
 }
 
 type sessionTracker struct {
-	mu       gosync.Mutex
-	now      func() time.Time
-	onClosed func(closedSync)
-	open     map[string]map[string]*syncSession
+	mu            gosync.Mutex
+	now           func() time.Time
+	onClosed      func(closedSync)
+	open          map[string]map[string]*syncSession
+	nextSessionID int64
 }
 
 func newSessionTracker(now func() time.Time, onClosed func(closedSync)) *sessionTracker {
 	return &sessionTracker{now: now, onClosed: onClosed, open: map[string]map[string]*syncSession{}}
+}
+
+func (t *sessionTracker) newIDLocked() string {
+	t.nextSessionID++
+	return strconv.FormatInt(t.nextSessionID, 36)
 }
 
 func (t *sessionTracker) emit(closed []closedSync) {
@@ -143,7 +174,7 @@ func (t *sessionTracker) touchLocked(apiKey string, dev domain.DeviceInfo, now t
 	var evicted []closedSync
 	if session == nil {
 		evicted = t.makeRoomLocked(apiKey)
-		session = &syncSession{deviceID: device, startedAt: now}
+		session = &syncSession{id: t.newIDLocked(), deviceID: device, startedAt: now}
 		sessions[device] = session
 	}
 	session.lastActiveAt = now
@@ -163,7 +194,7 @@ func (t *sessionTracker) makeRoomLocked(apiKey string) []closedSync {
 				victim = key
 			}
 		}
-		evicted = append(evicted, sessions[victim].abandon(apiKey)...)
+		evicted = append(evicted, sessions[victim].abandon(apiKey, domain.SyncLogStatusUnreported)...)
 		delete(sessions, victim)
 	}
 	return evicted
@@ -195,40 +226,96 @@ func (t *sessionTracker) observe(apiKey string, dev domain.DeviceInfo, update fu
 }
 
 func (t *sessionTracker) request(apiKey string, dev domain.DeviceInfo) (finished func()) {
-	_, finished = t.openRequest(apiKey, dev)
-	return finished
+	session := t.openRequest(apiKey, dev)
+	if session == nil {
+		return func() {}
+	}
+	var once gosync.Once
+	return func() {
+		once.Do(func() { t.endRequest(session, false) })
+	}
 }
 
-func (t *sessionTracker) openRequest(apiKey string, dev domain.DeviceInfo) (session *syncSession, finished func()) {
+func (t *sessionTracker) openRequest(apiKey string, dev domain.DeviceInfo) *syncSession {
+	var session *syncSession
 	t.observe(apiKey, dev, func(s *syncSession) {
 		s.sawRequest = true
+		s.replaced = false
+		s.failureSeen = false
 		s.inFlight++
 		session = s
 	})
+	return session
+}
+
+func (t *sessionTracker) endRequest(session *syncSession, failed bool) {
 	if session == nil {
-		return nil, func() {}
+		return
 	}
-	var once gosync.Once
-	return session, func() {
-		once.Do(func() {
-			t.mu.Lock()
-			defer t.mu.Unlock()
-			session.inFlight--
-			session.lastActiveAt = t.now()
-		})
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if session.inFlight > 0 {
+		session.inFlight--
+	}
+	session.lastActiveAt = t.now()
+	if failed {
+		session.failureSeen = true
+		session.failedAt = session.lastActiveAt
 	}
 }
 
+// failRequest marks the session of a request that the server could not
+// complete (a broken body, a store error, a client that left mid-upload) as
+// failed, so it is settled as interrupted shortly after instead of lingering
+// until the two-minute idle limit.
+func (t *sessionTracker) failRequest(apiKey string, dev domain.DeviceInfo, sessionID string) {
+	if !isTrackable(apiKey, dev) {
+		return
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := t.open[apiKey][sessionDeviceKey(dev)]
+	if s == nil || (sessionID != "" && s.id != sessionID) {
+		return
+	}
+	s.lastActiveAt = t.now()
+	s.failureSeen = true
+	s.failedAt = s.lastActiveAt
+}
+
+// currentSessionID is the identity of the session a request joined, so an
+// observation that arrives after the device started another sync cannot be
+// counted into the new one.
+func (t *sessionTracker) currentSessionID(apiKey string, dev domain.DeviceInfo) string {
+	if !isTrackable(apiKey, dev) {
+		return ""
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if s := t.open[apiKey][sessionDeviceKey(dev)]; s != nil {
+		return s.id
+	}
+	return ""
+}
+
 func (t *sessionTracker) merged(apiKey string, dev domain.DeviceInfo, o mergeObservation) {
+	t.mergedFor(apiKey, dev, "", o)
+}
+
+func (t *sessionTracker) mergedFor(apiKey string, dev domain.DeviceInfo, sessionID string, o mergeObservation) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	s := t.open[apiKey][sessionDeviceKey(dev)]
 	if s == nil {
 		return
 	}
+	if sessionID != "" && s.id != sessionID {
+		return
+	}
 	s.lastActiveAt = t.now()
 	s.sawRequest = true
 	s.hasMerged = true
+	s.replaced = false
 	s.full = s.full || o.full
 	s.uploadedItems += o.uploadedItems
 	s.sentItems += o.sentItems
@@ -236,7 +323,9 @@ func (t *sessionTracker) merged(apiKey string, dev domain.DeviceInfo, o mergeObs
 	s.changes = s.changes.Plus(o.changes)
 }
 
-// started treats a second start report as a new sync, because a client that crashed never reports the end of the first.
+// started treats a second start report as a new sync, because a client that
+// crashed never reports the end of the first. The replaced session's late
+// reports are kept off the new one by the session identity.
 func (t *sessionTracker) started(apiKey string, dev domain.DeviceInfo) {
 	if !isTrackable(apiKey, dev) {
 		return
@@ -246,16 +335,22 @@ func (t *sessionTracker) started(apiKey string, dev domain.DeviceInfo) {
 	var closed []closedSync
 	device := sessionDeviceKey(dev)
 	if previous := t.open[apiKey][device]; previous != nil && previous.startReported && previous.sawRequest {
-		closed = previous.abandon(apiKey)
+		closed = previous.abandon(apiKey, domain.SyncLogStatusUnreported)
 		delete(t.open[apiKey], device)
 	}
 	session, evicted := t.touchLocked(apiKey, dev, now)
 	session.startReported = true
+	session.replaced = len(closed) > 0
 	t.mu.Unlock()
 	t.emit(append(closed, evicted...))
 }
 
-func (t *sessionTracker) finish(apiKey string, dev domain.DeviceInfo, status domain.SyncLogStatus, message string) (closed closedSync, wasOpen bool) {
+// finish closes the device's session on a terminal event. It reports whether
+// the event was taken as the end of the current session. A terminal event for
+// a session that no longer exists — a repeat of an already recorded ending, or
+// a late report from a session a new start replaced — is ignored, so it can
+// never rewrite the new session's state.
+func (t *sessionTracker) finish(apiKey string, dev domain.DeviceInfo, status domain.SyncLogStatus, message string) (closed closedSync, accepted bool) {
 	if !isTrackable(apiKey, dev) {
 		return closedSync{}, false
 	}
@@ -263,9 +358,15 @@ func (t *sessionTracker) finish(apiKey string, dev domain.DeviceInfo, status dom
 	now := t.now()
 	device := sessionDeviceKey(dev)
 	session := t.open[apiKey][device]
-	wasOpen = session != nil
-	if !wasOpen {
-		session = &syncSession{deviceID: device, startedAt: now}
+	if session == nil {
+		t.mu.Unlock()
+		return closedSync{}, false
+	}
+	// A session a start just replaced has not proven itself yet: the first
+	// terminal event after it belongs to the sync that just ended, not to it.
+	if session.replaced && !session.sawRequest && !session.hasMerged {
+		t.mu.Unlock()
+		return closedSync{}, false
 	}
 	if name := domain.CleanDeviceLabel(dev.Name); name != "" {
 		session.deviceName = name
@@ -274,7 +375,7 @@ func (t *sessionTracker) finish(apiKey string, dev domain.DeviceInfo, status dom
 	closed = session.close(apiKey, status, failureMessage(status, message), now)
 	t.mu.Unlock()
 	t.onClosed(closed)
-	return closed, wasOpen
+	return closed, true
 }
 
 func (t *sessionTracker) removeLocked(apiKey, device string) {
@@ -295,27 +396,46 @@ func failureMessage(status domain.SyncLogStatus, message string) string {
 	return message
 }
 
+// removed: isSyncing/partsOutstanding live in progress.go
 func (t *sessionTracker) expireIdle() {
-	t.closeWhere(func(s *syncSession, now time.Time) bool { return s.isIdle(now) })
-}
-
-func (t *sessionTracker) closeAll() {
-	t.closeWhere(func(*syncSession, time.Time) bool { return true })
-}
-
-func (t *sessionTracker) closeWhere(due func(s *syncSession, now time.Time) bool) {
 	t.mu.Lock()
 	now := t.now()
 	var closed []closedSync
 	for apiKey, sessions := range t.open {
 		for device, s := range sessions {
-			if due(s, now) {
-				closed = append(closed, s.abandon(apiKey)...)
-				t.removeLocked(apiKey, device)
+			var status domain.SyncLogStatus
+			switch {
+			case s.failedRequest(now):
+				status = domain.SyncLogStatusInterrupted
+			case s.isIdle(now):
+				status = domain.SyncLogStatusUnreported
+			default:
+				continue
 			}
+			closed = append(closed, s.abandon(apiKey, status)...)
+			t.removeLocked(apiKey, device)
 		}
 	}
 	t.mu.Unlock()
+	t.emitSorted(closed)
+}
+
+// closeAll settles every open session on shutdown. Nothing may keep saying it
+// is syncing after the process stops.
+func (t *sessionTracker) closeAll() {
+	t.mu.Lock()
+	var closed []closedSync
+	for apiKey, sessions := range t.open {
+		for device, s := range sessions {
+			closed = append(closed, s.abandon(apiKey, domain.SyncLogStatusInterrupted)...)
+			t.removeLocked(apiKey, device)
+		}
+	}
+	t.mu.Unlock()
+	t.emitSorted(closed)
+}
+
+func (t *sessionTracker) emitSorted(closed []closedSync) {
 	slices.SortFunc(closed, func(a, b closedSync) int { return a.entry.StartedAt.Compare(b.entry.StartedAt) })
 	t.emit(closed)
 }
@@ -326,6 +446,7 @@ func (t *sessionTracker) openSyncs(apiKey string) []domain.OpenSync {
 	out := make([]domain.OpenSync, 0, len(t.open[apiKey]))
 	for _, s := range t.open[apiKey] {
 		out = append(out, domain.OpenSync{
+			SessionID:     s.id,
 			DeviceID:      s.deviceID,
 			DeviceName:    s.deviceName,
 			Protocol:      s.protocol(),

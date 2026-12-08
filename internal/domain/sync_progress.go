@@ -22,6 +22,7 @@ type SyncProgressUpload struct {
 }
 
 type SyncProgress struct {
+	SessionID     string             `json:"session_id"`
 	DeviceID      string             `json:"device_id"`
 	DeviceName    string             `json:"device_name"`
 	Kind          SyncLogKind        `json:"kind"`

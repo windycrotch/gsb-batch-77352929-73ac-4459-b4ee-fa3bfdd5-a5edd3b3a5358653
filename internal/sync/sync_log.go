@@ -11,7 +11,7 @@ import (
 	"github.com/SyncYomi/SyncYomi/internal/merge"
 )
 
-const sessionSweepInterval = 15 * time.Second
+const sessionSweepInterval = time.Second
 
 type syncLogWriter interface {
 	InsertSyncLog(ctx context.Context, apiKey string, entry domain.SyncLogEntry) error
@@ -46,12 +46,12 @@ func (s *service) ListSyncLog(ctx context.Context, apiKey string, query domain.S
 	return s.repo.ListSyncLog(ctx, apiKey, query)
 }
 
-func (s *service) observeSyncEvent(apiKey string, ev domain.NotificationEvent, dev domain.DeviceInfo, message string) *domain.NotificationSync {
+func (s *service) observeSyncEvent(apiKey string, ev domain.NotificationEvent, dev domain.DeviceInfo, message string) (*domain.NotificationSync, bool) {
 	var status domain.SyncLogStatus
 	switch ev {
 	case domain.NotificationEventSyncStarted:
 		s.sessions.started(apiKey, dev)
-		return nil
+		return nil, true
 	case domain.NotificationEventSyncSuccess:
 		status = domain.SyncLogStatusSuccess
 	case domain.NotificationEventSyncFailed:
@@ -61,14 +61,14 @@ func (s *service) observeSyncEvent(apiKey string, ev domain.NotificationEvent, d
 	case domain.NotificationEventSyncCancelled:
 		status = domain.SyncLogStatusCancelled
 	default:
-		return nil
+		return nil, false
 	}
 
-	closed, wasOpen := s.sessions.finish(apiKey, dev, status, message)
-	if !wasOpen {
-		return nil
+	closed, accepted := s.sessions.finish(apiKey, dev, status, message)
+	if !accepted {
+		return nil, false
 	}
-	return notifiedSync(closed)
+	return notifiedSync(closed), true
 }
 
 func (s *service) recordClosedSync(closed closedSync) {

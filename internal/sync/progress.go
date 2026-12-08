@@ -15,7 +15,14 @@ import (
 	"github.com/rs/zerolog"
 )
 
-const progressQuietLimit = idleLimitWithoutStart
+const (
+	progressQuietLimit = idleLimitWithoutStart
+
+	// settleLimit bounds how long a request-less session stays on the progress
+	// page. A session whose terminal event never arrived is dropped within this
+	// window, so a device that disconnects mid-sync stops reading as syncing.
+	settleLimit = 5 * time.Second
+)
 
 type UploadInfo struct {
 	Full          bool
@@ -38,15 +45,18 @@ type sessionSnapshot struct {
 }
 
 type RequestProgress struct {
-	tracker  *sessionTracker
-	log      zerolog.Logger
-	session  *syncSession
-	finished func()
-	end      gosync.Once
-	ended    bool
-	upload   UploadInfo
-	received atomic.Int64
-	stage    domain.SyncStage
+	tracker   *sessionTracker
+	log       zerolog.Logger
+	session   *syncSession
+	apiKey    string
+	deviceKey string
+	sessionID string
+	finished  func()
+	end       gosync.Once
+	ended     bool
+	upload    UploadInfo
+	received  atomic.Int64
+	stage     domain.SyncStage
 }
 
 func UntrackedRequest(finished func()) *RequestProgress {
@@ -66,9 +76,20 @@ func stageRank(stage domain.SyncStage) int {
 	}
 }
 
+// SessionID identifies the session this request belongs to, so an observation
+// made when the request finishes is not counted into a session the device may
+// have started since.
+func (p *RequestProgress) SessionID() string {
+	if p == nil {
+		return ""
+	}
+	return p.sessionID
+}
+
 func (s *syncSession) snapshot() sessionSnapshot {
 	sp := &s.progress
 	out := domain.SyncProgress{
+		SessionID:     s.id,
 		DeviceID:      s.deviceID,
 		DeviceName:    cmp.Or(sp.displayName, s.deviceName),
 		Kind:          domain.SyncLogKindDelta,
@@ -99,16 +120,30 @@ func (s *syncSession) snapshot() sessionSnapshot {
 	return sessionSnapshot{SyncProgress: out, nameResolved: sp.nameResolved}
 }
 
+// isSyncing decides what the progress page and the syncing count show. A
+// session with a request in flight is syncing. Once its last request ends it
+// stays listed while that ending is fresh — long enough to pair with the
+// terminal event the client sends right after — and no longer: a session
+// whose ending never arrived is dropped inside settleLimit instead of lingering
+// at a mid-progress value.
 func (s *syncSession) isSyncing(now time.Time) bool {
-	return s.sawRequest && (s.inFlight > 0 || now.Sub(s.lastActiveAt) < progressQuietLimit)
+	return s.sawRequest && (s.inFlight > 0 || now.Sub(s.lastActiveAt) < settleLimit)
 }
 
 func (t *sessionTracker) beginRequest(log zerolog.Logger, apiKey string, dev domain.DeviceInfo) *RequestProgress {
-	session, finished := t.openRequest(apiKey, dev)
+	session := t.openRequest(apiKey, dev)
 	if session == nil {
-		return UntrackedRequest(finished)
+		return UntrackedRequest(func() {})
 	}
-	return &RequestProgress{tracker: t, log: log, session: session, finished: finished, stage: domain.SyncStageWaiting}
+	var once gosync.Once
+	finished := func() {
+		once.Do(func() { t.endRequest(session, false) })
+	}
+	return &RequestProgress{
+		tracker: t, log: log, session: session,
+		apiKey: apiKey, deviceKey: sessionDeviceKey(dev), sessionID: session.id,
+		finished: finished, stage: domain.SyncStageWaiting,
+	}
 }
 
 func (p *RequestProgress) recoverHook() {
@@ -126,6 +161,13 @@ func (p *RequestProgress) update(change func(sp *sessionProgress, attached bool)
 	p.tracker.mu.Lock()
 	defer p.tracker.mu.Unlock()
 	if p.ended {
+		return
+	}
+	// The device may have started a new session since this request began. Its
+	// hooks then belong to the old session and must not touch what the page
+	// shows for the new one.
+	if current := p.tracker.open[p.apiKey][p.deviceKey]; current != nil && current != p.session {
+		p.ended = true
 		return
 	}
 	sp := &p.session.progress
@@ -182,6 +224,16 @@ func (p *RequestProgress) Answered() {
 	})
 }
 
+// Fail marks this session as one whose last request could not complete: a body
+// the server rejected, a store error, or a client that left mid-upload. It is
+// settled as interrupted instead of lingering as syncing.
+func (p *RequestProgress) Fail() {
+	if p == nil || p.session == nil {
+		return
+	}
+	p.tracker.failRequest(p.apiKey, p.deviceKey, p.sessionID)
+}
+
 func (p *RequestProgress) End() {
 	if p == nil {
 		return
@@ -190,10 +242,11 @@ func (p *RequestProgress) End() {
 		if p.finished != nil {
 			defer p.finished()
 		}
-		p.update(func(sp *sessionProgress, _ bool) {
-			delete(sp.active, p)
+		if p.session != nil {
+			p.tracker.mu.Lock()
 			p.ended = true
-		})
+			p.tracker.mu.Unlock()
+		}
 	})
 }
 
