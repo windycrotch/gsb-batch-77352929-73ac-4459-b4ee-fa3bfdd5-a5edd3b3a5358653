@@ -7,6 +7,9 @@ import java.util.UUID;
 @Entity
 @Table(name = "booking")
 class Booking {
+    static final String STATUS_CONFIRMED = "CONFIRMED";
+    static final String STATUS_CANCELLED = "CANCELLED";
+
     @Id
     @GeneratedValue(strategy = GenerationType.UUID)
     private UUID id;
@@ -29,6 +32,9 @@ class Booking {
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
+    @Column(name = "cancelled_at")
+    private Instant cancelledAt;
+
     protected Booking() {}
 
     Booking(UUID flightId, String passengerName, String passengerEmail, String seatNumber) {
@@ -36,8 +42,17 @@ class Booking {
         this.passengerName = passengerName;
         this.passengerEmail = passengerEmail;
         this.seatNumber = seatNumber;
-        this.status = "CONFIRMED";
+        this.status = STATUS_CONFIRMED;
         this.createdAt = Instant.now();
+    }
+
+    boolean isCancelled() {
+        return STATUS_CANCELLED.equals(status);
+    }
+
+    void cancel() {
+        this.status = STATUS_CANCELLED;
+        this.cancelledAt = Instant.now();
     }
 
     UUID id() { return id; }
@@ -47,4 +62,5 @@ class Booking {
     String seatNumber() { return seatNumber; }
     String status() { return status; }
     Instant createdAt() { return createdAt; }
+    Instant cancelledAt() { return cancelledAt; }
 }

@@ -20,21 +20,21 @@ class FlightApiTests {
 
     @Test
     void listsAllSeededFlights() throws Exception {
-        mvc.perform(get("/api/flights"))
+        mvc.perform(get("/api/v1/flights"))
            .andExpect(status().isOk())
-           .andExpect(jsonPath("$.length()").value(4));
+           .andExpect(jsonPath("$.length()").value(897));
     }
 
     @Test
     void filtersByOrigin() throws Exception {
-        mvc.perform(get("/api/flights").param("origin", "BBI"))
+        mvc.perform(get("/api/v1/flights").param("origin", "BBI"))
            .andExpect(status().isOk())
            .andExpect(jsonPath("$.length()").value(3));
     }
 
     @Test
     void unknownFlightReturnsProblemJson404() throws Exception {
-        mvc.perform(get("/api/flights/00000000-0000-0000-0000-000000000000"))
+        mvc.perform(get("/api/v1/flights/00000000-0000-0000-0000-000000000000"))
            .andExpect(status().isNotFound())
            .andExpect(content().contentTypeCompatibleWith(MediaType.APPLICATION_PROBLEM_JSON))
            .andExpect(jsonPath("$.title").value("Flight not found"));

@@ -24,4 +24,9 @@ class BookingController {
     BookingResponse get(@PathVariable UUID id) {
         return service.get(id);
     }
+
+    @DeleteMapping("/{id}")
+    BookingResponse cancel(@PathVariable UUID id) {
+        return service.cancel(id);
+    }
 }

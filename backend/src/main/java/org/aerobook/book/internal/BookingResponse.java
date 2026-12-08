@@ -10,7 +10,8 @@ record BookingResponse(
     String passengerEmail,
     String seatNumber,
     String status,
-    Instant createdAt
+    Instant createdAt,
+    Instant cancelledAt
 ) {
     static BookingResponse from(Booking b) {
         return new BookingResponse(
@@ -20,7 +21,8 @@ record BookingResponse(
             b.passengerEmail(),
             b.seatNumber(),
             b.status(),
-            b.createdAt()
+            b.createdAt(),
+            b.cancelledAt()
         );
     }
 }

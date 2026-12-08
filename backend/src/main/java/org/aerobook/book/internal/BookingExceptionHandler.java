@@ -16,13 +16,20 @@ class BookingExceptionHandler {
         return pd;
     }
 
+    @ExceptionHandler(BookingNotFoundException.class)
+    ProblemDetail handleBookingNotFound(BookingNotFoundException e) {
+        ProblemDetail pd = ProblemDetail.forStatusAndDetail(HttpStatus.NOT_FOUND, e.getMessage());
+        pd.setTitle("Booking Not Found");
+        return pd;
+    }
+
     @ExceptionHandler(DataIntegrityViolationException.class)
     ProblemDetail handleDataIntegrity(DataIntegrityViolationException e) {
         ProblemDetail pd = ProblemDetail.forStatusAndDetail(
             HttpStatus.BAD_REQUEST,
-            "Invalid booking request: either the flight does not exist or the seat is already taken."
+            "Invalid request: either the flight does not exist or the seat is already taken."
         );
-        pd.setTitle("Booking Integrity Violation");
+        pd.setTitle("Booking Violation");
         return pd;
     }
 }
