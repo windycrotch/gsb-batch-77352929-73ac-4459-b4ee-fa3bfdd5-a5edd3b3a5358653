@@ -1,0 +1,65 @@
+2026-12-09 04:49:39 [WARN] ai-mcp 只读模式拒绝 SQL: INSERT INTO ro_test (id, name) VALUES (1, 'a'), 原因: 只读模式仅允许查询类语句，拒绝以 INSERT 开头的语句
+2026-12-09 04:49:39 [WARN] ai-mcp 只读模式拒绝 SQL: -- 注释
+INSERT INTO ro_test (id, name) VALUES (2, 'b'), 原因: 只读模式仅允许查询类语句，拒绝以 INSERT 开头的语句
+2026-12-09 04:49:39 [WARN] ai-mcp 只读模式拒绝 SQL: /* 注释 */ DELETE FROM ro_test, 原因: 只读模式仅允许查询类语句，拒绝以 DELETE 开头的语句
+2026-12-09 04:49:39 [WARN] ai-mcp 只读模式拒绝 SQL: # 注释
+UPDATE ro_test SET name = 'x', 原因: 只读模式仅允许查询类语句，拒绝以 UPDATE 开头的语句
+2026-12-09 04:49:39 [WARN] ai-mcp 只读模式拒绝 SQL: SELECT * FROM ro_test; DROP TABLE ro_test, 原因: 第 2 条语句：只读模式仅允许查询类语句，拒绝以 DROP 开头的语句
+2026-12-09 04:49:39 [WARN] ai-mcp 只读模式拒绝 SQL: 
+
+	DELETE FROM ro_test, 原因: 只读模式仅允许查询类语句，拒绝以 DELETE 开头的语句
+2026-12-09 04:49:39 [ERRO] ai-mcp SQL 执行失败: SELECT * FROM no_such_table: SQL logic error: no such table: no_such_table (1) 
+Stack:
+1.  ai-mcp/internal/mcp.(*sMcpTool).ExecSql
+    D:/userfeedback/workspace/12-08/68438/A/attempt-1/repo/internal/mcp/mcp_tool_db.go:57
+2.  ai-mcp/internal/mcp.TestExecSqlReadonlyEnforcement
+    D:/userfeedback/workspace/12-08/68438/A/attempt-1/repo/internal/mcp/db_guard_test.go:63
+
+2026-12-09 04:49:39 [ERRO] ai-mcp 数据库不可用: SELECT 1: dial tcp 127.0.0.1:1: connectex: No connection could be made because the target machine actively refused it. 
+Stack:
+1.  ai-mcp/internal/mcp.(*sMcpTool).ExecSql
+    D:/userfeedback/workspace/12-08/68438/A/attempt-1/repo/internal/mcp/mcp_tool_db.go:54
+2.  ai-mcp/internal/mcp.TestExecSqlBackendDown
+    D:/userfeedback/workspace/12-08/68438/A/attempt-1/repo/internal/mcp/db_guard_test.go:86
+
+2026-12-09 04:49:39 ai-mcp 使用工具 boom 请求内容 map[]
+2026-12-09 04:49:39 ai-mcp 工具 boom Panic: boom
+2026-12-09 04:49:39 ai-mcp 使用工具 ok 请求内容 map[text:x]
+2026-12-09 04:49:39 ai-mcp 使用工具 nilfn 请求内容 map[]
+2026-12-09 04:49:39 [WARN] ai-mcp 只读模式拒绝 Redis 命令: SET
+2026-12-09 04:49:39 [WARN] ai-mcp 只读模式拒绝 Redis 命令: DEL
+2026-12-09 04:49:39 [ERRO] ai-mcp Redis 命令执行失败: Redis Client Do failed with arguments "[BOGUSCMD]": ERR unknown command 'BOGUSCMD' 
+Stack:
+1.  ai-mcp/internal/mcp.(*sMcpTool).ExecRedisCommand
+    D:/userfeedback/workspace/12-08/68438/A/attempt-1/repo/internal/mcp/mcp_tool_redis.go:74
+2.  ai-mcp/internal/mcp.TestRedisErrorClassification
+    D:/userfeedback/workspace/12-08/68438/A/attempt-1/repo/internal/mcp/redis_fake_test.go:91
+
+2026-12-09 04:49:39 [ERRO] ai-mcp Redis 后端不可用: Redis Client Do failed with arguments "[GET k1]": read tcp 127.0.0.1:63052->127.0.0.1:63047: wsarecv: An established connection was aborted by the software in your host machine. 
+Stack:
+1.  ai-mcp/internal/mcp.(*sMcpTool).ExecRedisCommand
+    D:/userfeedback/workspace/12-08/68438/A/attempt-1/repo/internal/mcp/mcp_tool_redis.go:71
+2.  ai-mcp/internal/mcp.TestRedisErrorClassification
+    D:/userfeedback/workspace/12-08/68438/A/attempt-1/repo/internal/mcp/redis_fake_test.go:101
+
+2026-12-09 04:49:42 ai-mcp 使用工具 Md5Encode 请求内容 map[text:hello]
+2026-12-09 04:49:42 ai-mcp 使用工具 SQL_Actuator 请求内容 map[sql:-- 注释
+INSERT INTO t VALUES (1)]
+2026-12-09 04:49:42 [WARN] ai-mcp 只读模式拒绝 SQL: -- 注释
+INSERT INTO t VALUES (1), 原因: 只读模式仅允许查询类语句，拒绝以 INSERT 开头的语句
+2026-12-09 04:49:42 ai-mcp 使用工具 SQL_Actuator 请求内容 map[sql:SELECT * FROM no_such_table]
+2026-12-09 04:49:42 [ERRO] ai-mcp SQL 执行失败: SELECT * FROM no_such_table: SQL logic error: no such table: no_such_table (1) 
+Stack:
+1.  ai-mcp/internal/mcp.(*sMcpTool).ExecSql
+    D:/userfeedback/workspace/12-08/68438/A/attempt-1/repo/internal/mcp/mcp_tool_db.go:57
+2.  ai-mcp/internal/mcp.(*sMcpHandler).GetMcpFn.func1
+    D:/userfeedback/workspace/12-08/68438/A/attempt-1/repo/internal/mcp/handler.go:190
+3.  github.com/mark3labs/mcp-go/server.(*MCPServer).handleToolCall
+    D:/userfeedback/workspace/12-08/68438/A/attempt-1/config-home/go/pkg/mod/github.com/mark3labs/mcp-go@v0.39.1/server/server.go:1150
+4.  github.com/mark3labs/mcp-go/server.(*MCPServer).HandleMessage
+    D:/userfeedback/workspace/12-08/68438/A/attempt-1/config-home/go/pkg/mod/github.com/mark3labs/mcp-go@v0.39.1/server/request_handler.go:324
+5.  github.com/mark3labs/mcp-go/server.(*SSEServer).handleMessage.func1
+    D:/userfeedback/workspace/12-08/68438/A/attempt-1/config-home/go/pkg/mod/github.com/mark3labs/mcp-go@v0.39.1/server/sse.go:528
+
+2026-12-09 04:49:42 ai-mcp 使用工具 RunSafeShellCommand 请求内容 map[command:rm -rf /tmp/x]
+2026-12-09 04:49:42 ai-mcp 使用工具 SQL_Actuator 请求内容 map[sql:SELECT 1 AS one]

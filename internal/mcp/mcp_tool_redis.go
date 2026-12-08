@@ -3,7 +3,6 @@ package mcp
 import (
 	"ai-mcp/internal/consts"
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 
@@ -17,8 +16,16 @@ func (s *sMcpTool) ExecRedisCommand(ctx context.Context, request mcp.CallToolReq
 	// 获取命令和参数
 	command := request.GetString("command", "")
 	if command == "" {
-		err = errors.New("command is required")
-		return
+		return errResult(CodeInvalidArgument, "command is required"), nil
+	}
+
+	// 只读模式准入：写/管理类命令在下发前被拒绝
+	if consts.Config.DbConfig != nil && consts.Config.DbConfig.Readonly {
+		if isRedisWriteCommand(command) {
+			consts.Logger.Warningf(ctx, "只读模式拒绝 Redis 命令: %s", command)
+			return errResult(CodeRejectedReadonly,
+				fmt.Sprintf("只读模式拒绝执行（命令未下发）: %s 为写/管理类命令", strings.ToUpper(command))), nil
+		}
 	}
 
 	// 获取命令参数
@@ -26,12 +33,8 @@ func (s *sMcpTool) ExecRedisCommand(ctx context.Context, request mcp.CallToolReq
 	var args []interface{}
 	if argsStr != "" {
 		var argsArray []string
-		if err = gjson.Unmarshal([]byte(argsStr), &argsArray); err != nil {
-			errMsg := fmt.Sprintf("参数解析失败: %s", err.Error())
-			consts.Logger.Error(ctx, errMsg)
-			out = mcp.NewToolResultText(errMsg)
-			err = nil
-			return
+		if jErr := gjson.Unmarshal([]byte(argsStr), &argsArray); jErr != nil {
+			return errResult(CodeInvalidArgument, "args 参数解析失败（应为 JSON 字符串数组）: "+jErr.Error()), nil
 		}
 		// 转换为 interface{} 切片
 		args = make([]interface{}, len(argsArray))
@@ -40,37 +43,47 @@ func (s *sMcpTool) ExecRedisCommand(ctx context.Context, request mcp.CallToolReq
 		}
 	}
 
-	// 获取 Redis 连接
-	conn, err := g.Redis().Conn(ctx)
-	if err != nil {
-		errMsg := fmt.Sprintf("Redis连接失败: %s", err.Error())
-		consts.Logger.Error(ctx, errMsg)
-		out = mcp.NewToolResultText(errMsg)
-		err = nil
-		return
+	// 单次调用时限，超时自动取消
+	ctxTimeout, cancel := toolTimeoutCtx(ctx)
+	defer cancel()
+
+	// 获取 Redis 连接（每次调用独立获取，用完归还连接池，调用间无共享状态）
+	conn, cErr := g.Redis().Conn(ctxTimeout)
+	if cErr != nil {
+		if code := classifyCtxErr(ctx, ctxTimeout); code != "" {
+			return errResult(code, "Redis 调用被终止: "+cErr.Error()), nil
+		}
+		consts.Logger.Error(ctx, "Redis 连接失败: "+cErr.Error())
+		return errResult(CodeBackendDown, "Redis 连接失败（后端不可用）: "+cErr.Error()), nil
 	}
-	defer conn.Close(ctx)
+	// 用不带取消信号的上下文归还连接，避免调用被取消时连接泄漏
+	defer func() {
+		_ = conn.Close(context.WithoutCancel(ctx))
+	}()
 
 	// 执行 Redis 命令
-	result, err := conn.Do(ctx, command, args...)
-	if err != nil {
-		errMsg := fmt.Sprintf("Redis命令执行失败: %s", err.Error())
-		consts.Logger.Error(ctx, errMsg)
-		out = mcp.NewToolResultText(errMsg)
-		err = nil
-		return
+	result, dErr := conn.Do(ctxTimeout, command, args...)
+	if dErr != nil {
+		if code := classifyCtxErr(ctx, ctxTimeout); code != "" {
+			return errResult(code, "Redis 调用被终止: "+dErr.Error()), nil
+		}
+		if isBackendUnavailableErr(dErr) {
+			consts.Logger.Error(ctx, "Redis 后端不可用: "+dErr.Error())
+			return errResult(CodeBackendDown, "Redis 后端不可用: "+dErr.Error()), nil
+		}
+		consts.Logger.Error(ctx, "Redis 命令执行失败: "+dErr.Error())
+		return errResult(CodeExecFailed, "Redis 命令执行失败: "+dErr.Error()), nil
 	}
 
 	// 格式化返回结果
 	resultStr := formatRedisResult(command, result)
-	out = mcp.NewToolResultText(resultStr)
-	return
+	return okResult(g.Map{"result": resultStr, "raw": result}), nil
 }
 
 // formatRedisResult 格式化Redis命令的返回结果
 func formatRedisResult(command string, result interface{}) string {
 	if result == nil {
-		return "(nil)"
+		return "(Nil)"
 	}
 
 	cmd := strings.ToUpper(command)
@@ -112,7 +125,7 @@ func formatRedisResult(command string, result interface{}) string {
 	case map[string]interface{}:
 		// 对于 map 类型的返回值
 		if len(v) == 0 {
-			return "(empty map)"
+			return "(empty)"
 		}
 		var builder strings.Builder
 		builder.WriteString("Map data:\n")

@@ -99,6 +99,7 @@ GOEXPERIMENT=greenteagc go build -ldflags="-s -w" -o mcp-server
 ```yaml
 mcp-server:
   address: "127.0.0.1:18232"
+  toolTimeoutSeconds: 30  # 单个工具调用默认时限（秒）
 
 logger:
   path: "./logs"
@@ -170,6 +171,46 @@ MCP SSE服务已启动地址: http://127.0.0.1:18232/sse
 
 - `GetCalendarDays`：获取指定年与月的所有日期信息（是否周末、英文月名等）。
   - 参数：`year`、`month`(必填)
+
+## 工具调用执行通道（准入与生命周期）
+
+所有工具调用经过统一的执行通道，返回**结构化信封**，调用方可明确区分不同结局：
+
+```json
+{"status":"ok","code":"OK","data":{...}}
+{"status":"error","code":"READONLY_REJECTED","message":"只读模式拒绝执行（语句未执行）: ..."}
+```
+
+| code | 含义 |
+| --- | --- |
+| `OK` | 执行成功 |
+| `INVALID_ARGUMENT` | 参数错误（调用方问题） |
+| `READONLY_REJECTED` | 只读模式准入拒绝，语句/命令**未执行** |
+| `UNSAFE_COMMAND` | 命令安全准入拒绝，未执行 |
+| `BACKEND_UNAVAILABLE` | 数据库/Redis 后端不可用（连接失败等） |
+| `EXECUTION_FAILED` | 请求已送达后端，但执行失败 |
+| `TIMEOUT` / `CANCELED` | 超时被终止 / 客户端取消 |
+| `INTERNAL` | 服务内部错误（panic 已隔离在单次调用内） |
+
+错误结果的 MCP `isError` 置为 `true`。
+
+### 只读模式（`dbConfig.readonly: true`）
+- **SQL**：先做词法分析（剥离 `--`、`#`、`/* */` 注释与字符串字面量），再按分号逐条校验。注释/换行伪装、多语句夹带写操作、`SELECT ... INTO`、`WITH ... (DELETE ...)`、`EXPLAIN ANALYZE <写>`、可写 `PRAGMA` 等都在**真正执行前**被拒绝。
+- **Redis**：写/管理类命令（SET/DEL/FLUSHDB/EVAL/CONFIG 等）在下发前被拒绝。
+
+### 生命周期与并发
+- 每个工具调用有默认时限（`mcp-server.toolTimeoutSeconds`，默认 30s），超时自动取消并释放后端连接。
+- Shell 命令超时/取消时杀掉**整棵进程树**（Windows 用 `KILL_ON_JOB_CLOSE` Job Object，Unix 用进程组 `SIGKILL`），1 秒内返回且不残留子进程。
+- 每次调用独立获取后端连接、独立子进程，无共享可变状态，并发调用互不串扰；panic 隔离在单次调用内。
+
+### 验收测试
+测试不依赖真实外部服务：`internal/mcp` 下的测试自带假 Redis（最小 RESP 服务端）与假数据库（sqlite 临时文件）：
+
+```bash
+make test   # 或 go test ./internal/... -count=1
+```
+
+覆盖：只读绕过用例、取消/超时的进程释放、后端故障分类、50 并发混合调用（P95 ≤ 300ms、堆内存 ≤ 150MB）、SSE 端到端冒烟。
 
 ## 日志
 - 日志配置位于 `config.yaml` 的 `logger` 段；

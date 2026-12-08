@@ -2,10 +2,8 @@ package mcp
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
-	"github.com/gogf/gf/v2/encoding/gjson"
 	"github.com/gogf/gf/v2/frame/g"
 	"github.com/gogf/gf/v2/os/gtime"
 	"github.com/gogf/gf/v2/util/gconv"
@@ -15,25 +13,21 @@ import (
 func (s *sMcpTool) GetNowTime(ctx context.Context, request mcp.CallToolRequest) (out *mcp.CallToolResult, err error) {
 	now := gtime.Now()
 	// 获取指定时区
-	out = mcp.NewToolResultText(gjson.MustEncodeString(g.Map{
+	return okResult(g.Map{
 		"datetime":        now.Format("Y-m-d H:i:s"),
 		"UnixMillisecond": now.UnixMilli(),
-	}))
-	return
+	}), nil
 }
 
 // TimestampToDateTime 时间戳转换为日期时间
 func (s *sMcpTool) TimestampToDateTime(ctx context.Context, request mcp.CallToolRequest) (out *mcp.CallToolResult, err error) {
 	timestamp := request.GetString("timestamp", "")
 	if timestamp == "" {
-		err = errors.New("timestamp is empty")
-		return
+		return errResult(CodeInvalidArgument, "timestamp is empty"), nil
 	}
-	gtime.NewFromTimeStamp(gconv.Int64(timestamp)).Format("Y-m-d H:i:s")
-	out = mcp.NewToolResultText(gjson.MustEncodeString(g.Map{
+	return okResult(g.Map{
 		"datetime": gtime.NewFromTimeStamp(gconv.Int64(timestamp)).Format("Y-m-d H:i:s"),
-	}))
-	return
+	}), nil
 }
 
 // GetCalendarDays 获取指定年月的每一天日期
@@ -42,12 +36,10 @@ func (s *sMcpTool) GetCalendarDays(ctx context.Context, request mcp.CallToolRequ
 	month := request.GetString("month", "")
 
 	if year == "" {
-		err = errors.New("year is required")
-		return
+		return errResult(CodeInvalidArgument, "year is required"), nil
 	}
 	if month == "" {
-		err = errors.New("month is required")
-		return
+		return errResult(CodeInvalidArgument, "month is required"), nil
 	}
 
 	yearInt := gconv.Int(year)
@@ -55,19 +47,16 @@ func (s *sMcpTool) GetCalendarDays(ctx context.Context, request mcp.CallToolRequ
 
 	// 验证年份和月份的有效性
 	if yearInt < 1 || yearInt > 9999 {
-		err = errors.New("year must be between 1 and 9999")
-		return
+		return errResult(CodeInvalidArgument, "year must be between 1 and 9999"), nil
 	}
 	if monthInt < 1 || monthInt > 12 {
-		err = errors.New("month must be between 1 and 12")
-		return
+		return errResult(CodeInvalidArgument, "month must be between 1 and 12"), nil
 	}
 
 	// 获取该月的第一天
 	firstDay := gtime.NewFromStr(fmt.Sprintf("%d-%02d-01", yearInt, monthInt))
 	if firstDay == nil {
-		err = errors.New("invalid date")
-		return
+		return errResult(CodeInvalidArgument, "invalid date"), nil
 	}
 
 	// 获取该月的最后一天（下个月的第一天减一天）
@@ -92,14 +81,11 @@ func (s *sMcpTool) GetCalendarDays(ctx context.Context, request mcp.CallToolRequ
 		currentDay = currentDay.AddDate(0, 0, 1)
 	}
 
-	result := g.Map{
+	return okResult(g.Map{
 		"year":      yearInt,
 		"month":     monthInt,
 		"monthName": firstDay.Format("F"),
 		"totalDays": len(days),
 		"days":      days,
-	}
-
-	out = mcp.NewToolResultText(gjson.MustEncodeString(result))
-	return
+	}), nil
 }

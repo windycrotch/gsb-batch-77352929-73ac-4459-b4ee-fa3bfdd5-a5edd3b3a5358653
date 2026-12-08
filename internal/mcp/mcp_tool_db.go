@@ -4,49 +4,67 @@ import (
 	"ai-mcp/internal/consts"
 	"ai-mcp/utility"
 	"context"
-	"errors"
 	"fmt"
 	"strings"
 
-	"github.com/gogf/gf/v2/encoding/gjson"
+	"github.com/gogf/gf/v2/database/gdb"
 	"github.com/gogf/gf/v2/frame/g"
 	"github.com/mark3labs/mcp-go/mcp"
 )
+
+// dbInstance 返回默认数据库实例。
+// 包级变量便于测试替换：g.DB() 经 gins 缓存且不可失效，
+// 测试改用 gdb.Instance（gdb.SetConfigGroup 会清空其缓存）。
+var dbInstance = func() (gdb.DB, error) {
+	return g.DB(), nil
+}
 
 // ExecSql 执行SQL
 func (s *sMcpTool) ExecSql(ctx context.Context, request mcp.CallToolRequest) (out *mcp.CallToolResult, err error) {
 	sql := request.GetString("sql", "")
 	if sql == "" {
-		err = errors.New("sql is required")
-		return
+		return errResult(CodeInvalidArgument, "sql is required"), nil
 	}
 
-	// 检查是否启用只读模式
+	// 只读模式准入：任何会改动数据的语句在真正执行前被拒绝，
+	// 拒绝结果（READONLY_REJECTED）与执行失败（EXECUTION_FAILED）可区分。
 	if consts.Config.DbConfig != nil && consts.Config.DbConfig.Readonly {
-		if !isReadOnlySQL(sql) {
-			errMsg := "数据库当前处于只读模式，只允许执行查询操作（SELECT语句）"
-			consts.Logger.Warning(ctx, errMsg)
-			out = mcp.NewToolResultText(errMsg)
-			err = nil
-			return
+		if allowed, reason := CheckReadOnlySQL(sql); !allowed {
+			consts.Logger.Warningf(ctx, "只读模式拒绝 SQL: %s, 原因: %s", sql, reason)
+			return errResult(CodeRejectedReadonly, "只读模式拒绝执行（语句未执行）: "+reason), nil
 		}
 	}
 
-	sqlOut, err := g.DB().Query(ctx, sql)
-	if err != nil {
-		outStr := fmt.Sprintf("数据库执行失败：%s", err.Error())
-		consts.Logger.Error(ctx, outStr)
-		out = mcp.NewToolResultText(outStr)
-		err = nil
-		return
+	// 单次调用时限，超时自动取消，释放数据库连接
+	ctxTimeout, cancel := toolTimeoutCtx(ctx)
+	defer cancel()
+
+	db, derr := dbInstance()
+	if derr != nil {
+		consts.Logger.Error(ctx, "数据库实例获取失败: "+derr.Error())
+		return errResult(CodeBackendDown, "数据库不可用: "+derr.Error()), nil
 	}
 
-	respStr, err := utility.ConvertAnyToMarkdownTable(sqlOut.List())
-	if err != nil {
-		return
+	sqlOut, qerr := db.Query(ctxTimeout, sql)
+	if qerr != nil {
+		if code := classifyCtxErr(ctx, ctxTimeout); code != "" {
+			return errResult(code, "SQL 调用被终止: "+qerr.Error()), nil
+		}
+		if isBackendUnavailableErr(qerr) {
+			consts.Logger.Error(ctx, "数据库不可用: "+qerr.Error())
+			return errResult(CodeBackendDown, "数据库不可用: "+qerr.Error()), nil
+		}
+		consts.Logger.Error(ctx, "SQL 执行失败: "+qerr.Error())
+		return errResult(CodeExecFailed, "SQL 执行失败: "+qerr.Error()), nil
 	}
-	out = mcp.NewToolResultText(respStr)
-	return
+
+	rows := sqlOut.List()
+	mdTable, convErr := utility.ConvertAnyToMarkdownTable(rows)
+	if convErr != nil {
+		// 执行成功但无返回行
+		return okResult(g.Map{"rows": rows, "rowCount": len(rows)}), nil
+	}
+	return okResult(g.Map{"table": mdTable, "rows": rows, "rowCount": len(rows)}), nil
 }
 
 // GetDatabaseInfo 获取数据库信息
@@ -56,8 +74,7 @@ func (s *sMcpTool) GetDatabaseInfo(ctx context.Context, request mcp.CallToolRequ
 	// 获取数据库配置信息
 	dbConfig := g.DB(dbname).GetConfig()
 	if dbConfig == nil {
-		err = errors.New("无法获取数据库配置")
-		return
+		return errResult(CodeInvalidArgument, "无法获取数据库配置: "+dbname), nil
 	}
 
 	// 构建数据库信息
@@ -73,28 +90,38 @@ func (s *sMcpTool) GetDatabaseInfo(ctx context.Context, request mcp.CallToolRequ
 		"debug":        dbConfig.Debug,
 	}
 
+	// 单次调用时限
+	ctxTimeout, cancel := toolTimeoutCtx(ctx)
+	defer cancel()
+
+	db, derr := dbInstance()
+	if derr != nil {
+		return errResult(CodeBackendDown, "数据库不可用: "+derr.Error()), nil
+	}
+
 	// 测试连接并获取数据库版本信息
 	versionQuery := getVersionQuery(dbConfig.Type)
 	if versionQuery != "" {
-		sqlOut, queryErr := g.DB().Query(ctx, versionQuery)
+		sqlOut, queryErr := db.Query(ctxTimeout, versionQuery)
 		if queryErr == nil && sqlOut != nil && len(sqlOut.List()) > 0 {
 			versionInfo := sqlOut.List()[0]
 			dbInfo["version"] = versionInfo
+		} else if queryErr != nil && isBackendUnavailableErr(queryErr) {
+			return errResult(CodeBackendDown, "数据库不可用: "+queryErr.Error()), nil
 		}
 	}
 
 	// 获取数据库大小（如果支持）
 	sizeQuery := getSizeQuery(dbConfig.Type, dbname)
 	if sizeQuery != "" {
-		sqlOut, queryErr := g.DB().Query(ctx, sizeQuery)
+		sqlOut, queryErr := db.Query(ctxTimeout, sizeQuery)
 		if queryErr == nil && sqlOut != nil && len(sqlOut.List()) > 0 {
 			sizeInfo := sqlOut.List()[0]
 			dbInfo["databaseSize"] = sizeInfo
 		}
 	}
 
-	out = mcp.NewToolResultText(gjson.MustEncodeString(dbInfo))
-	return
+	return okResult(dbInfo), nil
 }
 
 // 从连接字符串中提取主机地址
@@ -222,38 +249,4 @@ func getSizeQuery(dbType, dbname string) string {
 	default:
 		return ""
 	}
-}
-
-// isReadOnlySQL 检查SQL语句是否为只读操作
-func isReadOnlySQL(sql string) bool {
-	// 去除前后空格并转换为大写
-	sql = strings.TrimSpace(strings.ToUpper(sql))
-
-	// 检查是否以SELECT开头（包括WITH语句，因为WITH通常用于查询）
-	if strings.HasPrefix(sql, "SELECT") || strings.HasPrefix(sql, "WITH") {
-		return true
-	}
-
-	// 检查是否为SHOW语句（MySQL的SHOW语句是只读的）
-	if strings.HasPrefix(sql, "SHOW") {
-		return true
-	}
-
-	// 检查是否为DESCRIBE或DESC语句
-	if strings.HasPrefix(sql, "DESCRIBE") || strings.HasPrefix(sql, "DESC") {
-		return true
-	}
-
-	// 检查是否为EXPLAIN语句
-	if strings.HasPrefix(sql, "EXPLAIN") {
-		return true
-	}
-
-	// 检查是否为PRAGMA语句（SQLite的PRAGMA语句通常是只读的）
-	if strings.HasPrefix(sql, "PRAGMA") {
-		return true
-	}
-
-	// 其他情况都认为是非只读操作
-	return false
 }

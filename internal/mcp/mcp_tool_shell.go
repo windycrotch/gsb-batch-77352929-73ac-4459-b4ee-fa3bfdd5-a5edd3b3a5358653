@@ -7,18 +7,21 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gogf/gf/v2/encoding/gjson"
 	"github.com/gogf/gf/v2/frame/g"
 	"github.com/gogf/gf/v2/util/gconv"
 	"github.com/mark3labs/mcp-go/mcp"
 )
 
-// RunSafeShellCommand 执行安全受限的终端命令
+// RunSafeShellCommand 执行安全受限的终端命令。
+//
+// 生命周期：
+//   - 准入：validateSafeCommand 拒绝危险命令（UNSAFE_COMMAND，未执行）；
+//   - 执行：独立子进程，受 timeoutSeconds 与客户端取消约束；
+//   - 终止：超时/取消时杀掉整棵进程树，WaitDelay 兜底，1 秒内释放。
 func (s *sMcpTool) RunSafeShellCommand(ctx context.Context, request mcp.CallToolRequest) (out *mcp.CallToolResult, err error) {
 	command := request.GetString("command", "")
 	if command == "" {
-		err = errors.New("command is required")
-		return
+		return errResult(CodeInvalidArgument, "command is required"), nil
 	}
 
 	// 超时（秒），默认 10 秒，最大 60 秒
@@ -33,20 +36,15 @@ func (s *sMcpTool) RunSafeShellCommand(ctx context.Context, request mcp.CallTool
 	// 可选工作目录
 	cwd := request.GetString("cwd", "")
 
-	// 风险校验
-	if err = validateSafeCommand(command); err != nil {
-		out = mcp.NewToolResultText(err.Error())
-		err = nil
-		return
+	// 准入校验：拒绝即返回，不占用任何后端资源
+	if vErr := validateSafeCommand(command); vErr != nil {
+		return errResult(CodeRejectedUnsafe, vErr.Error()), nil
 	}
 
-	// 为了避免交互，使用非交互 shell，并由我们禁用危险操作符
 	ctxTimeout, cancel := context.WithTimeout(ctx, time.Duration(timeoutSeconds)*time.Second)
 	defer cancel()
 
-	// 使用 /bin/zsh -lc 或 /bin/sh -lc 均可；macOS 默认有 zsh
-	// 我们已在 validateSafeCommand 中禁止了管道与重定向等操作符
-	cmd := exec.CommandContext(ctxTimeout, "/bin/zsh", "-lc", command)
+	cmd := newShellCmd(ctxTimeout, command)
 	if cwd != "" {
 		cmd.Dir = cwd
 	}
@@ -60,37 +58,46 @@ func (s *sMcpTool) RunSafeShellCommand(ctx context.Context, request mcp.CallTool
 	runErr := cmd.Run()
 	durationMs := time.Since(start).Milliseconds()
 
-	killedByTimeout := ctxTimeout.Err() == context.DeadlineExceeded
-
-	// 退出码
-	exitCode := 0
-	if runErr != nil {
-		// 提取退出码（在大多数情况下）
-		if exitErr, ok := runErr.(*exec.ExitError); ok {
-			exitCode = exitErr.ExitCode()
-		} else {
-			exitCode = -1
-		}
-	}
-
 	// 限制输出大小，防止过大返回
 	stdout := trimLong(stdoutBytes.String(), 64*1024)
 	stderr := trimLong(stderrBytes.String(), 32*1024)
 
 	result := g.Map{
-		"stdout":           stdout,
-		"stderr":           stderr,
-		"exitCode":         exitCode,
-		"durationMs":       durationMs,
-		"killedByTimeout":  killedByTimeout,
-		"timeoutSeconds":   timeoutSeconds,
-		"workingDirectory": cmd.Dir,
-		"command":          command,
+		"stdout":         stdout,
+		"stderr":         stderr,
+		"durationMs":     durationMs,
+		"timeoutSeconds": timeoutSeconds,
+		"workingDir":     cmd.Dir,
+		"command":        command,
 	}
 
-	// 对于非零退出码，仍返回结果文本，而不是返回错误
-	out = mcp.NewToolResultText(gjson.MustEncodeString(result))
-	return
+	// 超时：进程树已被杀死并回收
+	if ctxTimeout.Err() == context.DeadlineExceeded {
+		result["killedByTimeout"] = true
+		return errResultWithData(CodeTimeout, "命令执行超时被终止", result), nil
+	}
+	// 客户端取消：进程树已被杀死并回收
+	if ctx.Err() == context.Canceled {
+		result["canceled"] = true
+		return errResultWithData(CodeCanceled, "调用被客户端取消，子进程已终止", result), nil
+	}
+
+	// 退出码
+	exitCode := 0
+	if runErr != nil {
+		var exitErr *exec.ExitError
+		if errors.As(runErr, &exitErr) {
+			exitCode = exitErr.ExitCode()
+		} else {
+			// 启动失败（如 shell 不存在、cwd 不存在）
+			return errResultWithData(CodeExecFailed, "命令启动失败: "+runErr.Error(), result), nil
+		}
+	}
+	result["exitCode"] = exitCode
+	result["killedByTimeout"] = false
+
+	// 非零退出码属于「命令已执行、命令本身失败」，通过 exitCode 字段区分
+	return okResult(result), nil
 }
 
 // validateSafeCommand 黑名单规则与操作符禁用

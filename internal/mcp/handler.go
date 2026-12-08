@@ -168,22 +168,25 @@ func (s *sMcpHandler) GetList() []model.McpReg {
 	}
 }
 
+// GetMcpFn 把工具处理函数包装为带生命周期的执行通道：
+//   - 每次调用独立执行，无共享可变状态，并发调用互不串扰；
+//   - panic 被隔离在单次调用内，返回 INTERNAL 错误结果，不影响其他调用；
+//   - 上下文（超时/客户端取消）原样透传给工具函数。
 func (s *sMcpHandler) GetMcpFn(item *model.McpReg) (fn server.ToolHandlerFunc) {
+	toolFn := item.Fn
+	toolName := item.Name
 	return func(ctx context.Context, request mcp.CallToolRequest) (result *mcp.CallToolResult, err error) {
 		defer func() {
-			if err := recover(); err != nil {
-				consts.Logger.Printf(ctx, "panic error %+v", err)
-				fn = func(_ context.Context, _ mcp.CallToolRequest) (out *mcp.CallToolResult, outErr error) {
-					return mcp.NewToolResultText(fmt.Sprintf("panic error %+v", err)), nil
-				}
+			if r := recover(); r != nil {
+				consts.Logger.Printf(ctx, "工具 %s Panic: %+v", toolName, r)
+				result = errResult(CodeInternal, fmt.Sprintf("工具内部错误: %v", r))
+				err = nil
 			}
 		}()
-		consts.Logger.Printf(ctx, "使用工具 %s 请求内容 %+v", item.Name, request.Params.Arguments)
-		if item.Fn == nil {
-			return func(ctx context.Context, request mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-				return mcp.NewToolResultText("处理函数未定义"), nil
-			}(ctx, request)
+		consts.Logger.Printf(ctx, "使用工具 %s 请求内容 %+v", toolName, request.Params.Arguments)
+		if toolFn == nil {
+			return errResult(CodeInternal, "处理函数未定义"), nil
 		}
-		return item.Fn(ctx, request)
+		return toolFn(ctx, request)
 	}
 }
