@@ -23,12 +23,29 @@
 package impl
 
 import (
+    "errors"
     "net"
     "strings"
     "sync"
+    "time"
 
     "github.com/dualface/go-cli-colorlog"
     "github.com/dualface/go-gbc/gbc"
+)
+
+const (
+    // maxShutdownDuration is the hard upper bound for the whole Stop/Start
+    // shutdown sequence: stop accepting, then close and evict every group's
+    // connections.
+    maxShutdownDuration = 5 * time.Second
+
+    // acceptRetryDelay prevents a busy loop if Accept keeps returning an error
+    // that is not caused by a closed listener.
+    acceptRetryDelay = 10 * time.Millisecond
+
+    // maxAcceptWait bounds how long shutdown waits for the accept goroutine
+    // before moving on to closing connections.
+    maxAcceptWait = 500 * time.Millisecond
 )
 
 type (
@@ -37,15 +54,20 @@ type (
 
         onConnectFunc gbc.OnConnectFunc
         groups        map[gbc.ConnectionGroup]bool
-        quit          chan int
-        mutex         *sync.Mutex
+
+        mutex     sync.Mutex
+        quit      chan struct{}
+        quitOnce  sync.Once
+        started   bool
+        acceptWg  sync.WaitGroup
     }
 )
 
 func NewBasicConnectionManager() *BasicConnectionManager {
     cm := &BasicConnectionManager{
         DefaultGroup: NewBasicConnectionGroup("incoming", nil),
-        mutex:        &sync.Mutex{},
+        quit:         make(chan struct{}),
+        groups:       make(map[gbc.ConnectionGroup]bool),
     }
     return cm
 }
@@ -53,47 +75,68 @@ func NewBasicConnectionManager() *BasicConnectionManager {
 // interface ConnectionManager
 
 func (cm *BasicConnectionManager) OnConnect(f gbc.OnConnectFunc) {
+    cm.mutex.Lock()
     cm.onConnectFunc = f
+    cm.mutex.Unlock()
 }
 
 func (cm *BasicConnectionManager) Start(l net.Listener) (err error) {
     clog.PrintInfo("listening at: %s", l.Addr().String())
 
-    cm.groups = make(map[gbc.ConnectionGroup]bool)
-    cm.quit = make(chan int)
-
-    // handle connect
-    cm.DefaultGroup.Start()
-    go cm.startAcceptConnect(l)
-
-    // waiting for quit
-loop:
-    for {
-        select {
-        case <-cm.quit:
-            break loop
-        }
+    cm.mutex.Lock()
+    if cm.started {
+        cm.mutex.Unlock()
+        l.Close()
+        return
     }
+    cm.started = true
+    cm.DefaultGroup.Start()
+    cm.acceptWg.Add(1)
+    cm.mutex.Unlock()
 
-    // stop accept new connect
+    go func() {
+        defer cm.acceptWg.Done()
+        cm.startAcceptConnect(l)
+    }()
+
+    // waiting for quit; the quit channel is created in the constructor so a
+    // Stop that races with Start (e.g. Ctrl+C during startup) is not lost
+    <-cm.quit
+
+    // one overall deadline for the whole shutdown sequence
+    deadline := time.Now().Add(maxShutdownDuration)
+
+    // 1. stop accepting new connections
     l.Close()
 
-    // close all groups and clear
+    // 2. wait for the accept loop to observe the closed listener and exit
+    waitGroup(&cm.acceptWg, time.Now().Add(maxAcceptWait))
+
+    // 3. close all groups (this evicts every connection and waits for the
+    //    per-connection writer/reader goroutines, all bounded by remaining
+    //    shutdown budget)
+    cm.mutex.Lock()
+    groups := make([]gbc.ConnectionGroup, 0, len(cm.groups)+1)
     for group := range cm.groups {
-        group.Close()
+        groups = append(groups, group)
     }
+    groups = append(groups, cm.DefaultGroup)
     cm.groups = make(map[gbc.ConnectionGroup]bool)
+    cm.mutex.Unlock()
+
+    for _, group := range groups {
+        closeGroupWithin(group, deadline)
+    }
 
     clog.PrintInfo("closed")
     return
 }
 
 func (cm *BasicConnectionManager) Stop() {
-    if cm.quit != nil {
-        cm.quit <- 1
+    // idempotent and safe to call concurrently or before Start
+    cm.quitOnce.Do(func() {
         close(cm.quit)
-        cm.quit = nil
-    }
+    })
 }
 
 // private
@@ -102,19 +145,73 @@ func (cm *BasicConnectionManager) startAcceptConnect(l net.Listener) {
     for {
         rawConn, err := l.Accept()
         if err != nil {
-            if !strings.Contains(err.Error(), "use of closed network connection") {
-                clog.PrintWarn(err.Error())
+            select {
+            case <-cm.quit:
+                return
+            default:
             }
+
+            // Do not spin on a permanently broken listener.  A closed listener
+            // reports a net.ErrClosed-style error; detect it explicitly rather
+            // than matching error text, and exit immediately.
+            if isClosedNetworkError(err) {
+                return
+            }
+
+            clog.PrintWarn("%s", err.Error())
+            time.Sleep(acceptRetryDelay)
             continue
         }
 
+        cm.mutex.Lock()
+        onConnectFunc := cm.onConnectFunc
+        cm.mutex.Unlock()
+
         var conn gbc.Connection
-        if cm.onConnectFunc == nil {
+        if onConnectFunc == nil {
             conn = NewBasicConnection(rawConn, NewCommandMessageInputFilter())
         } else {
-            conn = cm.onConnectFunc(rawConn)
+            conn = onConnectFunc(rawConn)
         }
-        cm.DefaultGroup.Add(conn)
+
+        if err := cm.DefaultGroup.Add(conn); err != nil {
+            // group is shutting down: never leak an accepted connection
+            conn.Close()
+            continue
+        }
         conn.Start()
     }
+}
+
+func isClosedNetworkError(err error) bool {
+    if err == nil {
+        return false
+    }
+    // net.ErrClosed is what a Listener returns after Close on current Go
+    // versions; keep the string check for transports that report otherwise.
+    if errors.Is(err, net.ErrClosed) {
+        return true
+    }
+    return strings.Contains(err.Error(), "use of closed network connection")
+}
+
+func closeGroupWithin(group gbc.ConnectionGroup, deadline time.Time) {
+    groupCloseDone := make(chan struct{})
+    go func() {
+        group.Close()
+        close(groupCloseDone)
+    }()
+
+    if !waitChan(groupCloseDone, deadline) {
+        clog.PrintWarn("connection group did not close within shutdown budget")
+    }
+}
+
+func waitGroup(wg *sync.WaitGroup, deadline time.Time) bool {
+    done := make(chan struct{})
+    go func() {
+        wg.Wait()
+        close(done)
+    }()
+    return waitChan(done, deadline)
 }

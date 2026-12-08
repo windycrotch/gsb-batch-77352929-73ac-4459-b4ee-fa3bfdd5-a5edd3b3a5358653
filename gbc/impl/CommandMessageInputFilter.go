@@ -23,6 +23,8 @@
 package impl
 
 import (
+    "sync"
+
     "github.com/dualface/go-gbc/gbc"
 )
 
@@ -30,15 +32,23 @@ type (
     CommandMessageInputFilter struct {
         MessageChan chan gbc.RawMessage
 
+        mutex        sync.RWMutex
         headerBuf    []byte
         headerOffset int
         msg          *CommandMessage
+
+        // unsubscribed is closed once the consumer detaches (channel set to
+        // nil), so a reader parked in a blocking send can never outlive
+        // shutdown.
+        unsubscribed chan struct{}
+        unsubOnce    sync.Once
     }
 )
 
 func NewCommandMessageInputFilter() *CommandMessageInputFilter {
     p := &CommandMessageInputFilter{
-        headerBuf: make([]byte, CommandMessageHeaderLen),
+        headerBuf:    make([]byte, CommandMessageHeaderLen),
+        unsubscribed: make(chan struct{}),
     }
     return p
 }
@@ -93,9 +103,7 @@ func (f *CommandMessageInputFilter) WriteBytes(input []byte) (output []byte, err
 
         // if get a message, send it
         if f.msg.RemainsBytes() == 0 {
-            if f.MessageChan != nil {
-                f.MessageChan <- f.msg
-            }
+            f.deliver(f.msg)
             f.msg = nil
         }
     }
@@ -104,5 +112,40 @@ func (f *CommandMessageInputFilter) WriteBytes(input []byte) (output []byte, err
 }
 
 func (f *CommandMessageInputFilter) SetRawMessageChannel(mc chan gbc.RawMessage) {
+    f.mutex.Lock()
     f.MessageChan = mc
+    // Every subscription gets a fresh abort channel, so a connection that is
+    // removed and later re-added to another group can receive messages again.
+    // The previous channel (if any) is closed first, releasing any reader
+    // parked on it.
+    if f.unsubscribed != nil {
+        f.unsubOnce.Do(func() {
+            close(f.unsubscribed)
+        })
+    }
+    f.unsubscribed = make(chan struct{})
+    f.unsubOnce = sync.Once{}
+    f.mutex.Unlock()
+}
+
+// private
+
+// deliver hands a parsed message to the consumer.  It preserves the original
+// blocking semantics (the reader waits while the group processes messages),
+// but a blocking send is aborted if the consumer unsubscribes or the group
+// channel is nil, so the reader goroutine always exits during shutdown.
+func (f *CommandMessageInputFilter) deliver(m *CommandMessage) {
+    f.mutex.RLock()
+    mc := f.MessageChan
+    unsubscribed := f.unsubscribed
+    f.mutex.RUnlock()
+
+    if mc == nil {
+        return
+    }
+
+    select {
+    case mc <- m:
+    case <-unsubscribed:
+    }
 }
