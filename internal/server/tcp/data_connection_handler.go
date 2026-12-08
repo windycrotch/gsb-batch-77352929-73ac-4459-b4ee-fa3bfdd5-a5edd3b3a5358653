@@ -126,8 +126,18 @@ func (h *DataConnectionHandler) Handle(frame *protocol.Frame) error {
 	}
 	ackFrame := protocol.NewFrame(protocol.FrameTypeDataConnectAck, respData)
 
+	// Bound the ACK write. A peer that never drains its receive buffer would
+	// otherwise block this goroutine indefinitely while holding the reserved
+	// slot; the deadline turns that into an error, which releases the
+	// reservation through the deferred cleanup.
+	if err := h.conn.SetWriteDeadline(time.Now().Add(dataHandshakeTimeout)); err != nil {
+		return fmt.Errorf("failed to set data connect ack deadline: %w", err)
+	}
 	if err := protocol.WriteFrame(h.conn, ackFrame); err != nil {
 		return fmt.Errorf("failed to send data connect ack: %w", err)
+	}
+	if err := h.conn.SetWriteDeadline(time.Time{}); err != nil {
+		return fmt.Errorf("failed to clear data connect ack deadline: %w", err)
 	}
 
 	h.logger.Info("Data connection accepted",
@@ -186,6 +196,8 @@ func dataConnectionRejectCode(err error) string {
 		return "connection_limit_exceeded"
 	case errors.Is(err, ErrDuplicateDataConnectionID):
 		return "duplicate_connection_id"
+	case errors.Is(err, ErrDataConnectionReservationLost):
+		return "reservation_lost"
 	case errors.Is(err, ErrReservedDataConnectionID), errors.Is(err, ErrInvalidDataConnectionID):
 		return "invalid_connection_id"
 	case errors.Is(err, ErrConnectionGroupClosed):
@@ -221,5 +233,15 @@ func (h *DataConnectionHandler) sendError(code, message string) {
 		return
 	}
 	frame := protocol.NewFrame(protocol.FrameTypeDataConnectAck, respData)
-	_ = protocol.WriteFrame(h.conn, frame)
+	// Bound the reject write so an unresponsive peer cannot block the serving
+	// goroutine; rejected callers still receive an explicit reason when the
+	// peer is reading.
+	_ = h.conn.SetWriteDeadline(time.Now().Add(dataHandshakeTimeout))
+	if err := protocol.WriteFrame(h.conn, frame); err != nil {
+		h.logger.Debug("Failed to deliver data connect rejection",
+			zap.String("reason", code),
+			zap.Error(err),
+		)
+	}
+	_ = h.conn.SetWriteDeadline(time.Time{})
 }

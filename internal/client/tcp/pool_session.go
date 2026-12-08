@@ -195,6 +195,23 @@ func (c *PoolClient) addDataSession() error {
 	return nil
 }
 
+// applyNegotiatedDataCapLocked clamps the local pool sizing to the data
+// connection cap negotiated with the server. The cap counts data connections
+// only; the primary control session is separate, so the total session ceiling
+// becomes cap+1. Caller must hold c.mu.
+func (c *PoolClient) applyNegotiatedDataCapLocked(dataCap int) {
+	negotiatedTotal := dataCap + 1
+	if c.maxSessions > negotiatedTotal {
+		c.maxSessions = negotiatedTotal
+	}
+	if c.minSessions > negotiatedTotal {
+		c.minSessions = negotiatedTotal
+	}
+	if c.initialSessions > negotiatedTotal {
+		c.initialSessions = negotiatedTotal
+	}
+}
+
 func (c *PoolClient) reserveSessionSlot() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()

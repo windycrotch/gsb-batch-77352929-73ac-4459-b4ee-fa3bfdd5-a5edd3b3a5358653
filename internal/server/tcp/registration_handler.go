@@ -255,6 +255,7 @@ func (rh *RegistrationHandler) BuildRegistrationResponse(result *RegistrationRes
 		TunnelID:         result.TunnelID,
 		SupportsDataConn: result.SupportsDataConn,
 		RecommendedConns: result.RecommendedConns,
+		MaxDataConns:     result.MaxDataConns,
 	}
 	return resp, nil
 }

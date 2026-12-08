@@ -333,6 +333,11 @@ func (c *PoolClient) Connect() (err error) {
 	c.subdomain = resp.Subdomain
 	if resp.SupportsDataConn && resp.TunnelID != "" {
 		c.tunnelID = resp.TunnelID
+		// Clamp the local pool to the server-negotiated cap so the client never
+		// dials more data connections than the server will admit.
+		if resp.MaxDataConns > 0 {
+			c.applyNegotiatedDataCapLocked(resp.MaxDataConns)
+		}
 	}
 
 	if resp.Bandwidth > 0 {

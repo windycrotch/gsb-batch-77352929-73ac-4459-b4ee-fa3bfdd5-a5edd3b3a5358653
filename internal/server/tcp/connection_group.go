@@ -19,6 +19,19 @@ import (
 
 const primarySessionID = "primary"
 
+const (
+	// dataHandshakeTimeout bounds how long a data connection may stay in the
+	// reserved (pre-commit) state. A peer that stops reading mid-handshake can
+	// otherwise wedge the serving goroutine on a blocking write and hold its
+	// slot until the OS-level TCP keepalive fires. Sweeping stale reservations
+	// guarantees such a connection never permanently occupies capacity.
+	dataHandshakeTimeout = 10 * time.Second
+	// reservationSweepInterval is the cadence at which stale reservations are
+	// reclaimed. It stays well under the 2s recovery budget once a reservation
+	// has actually expired.
+	reservationSweepInterval = time.Second
+)
+
 var (
 	ErrInvalidDataConnectionID       = errors.New("invalid data connection id")
 	ErrReservedDataConnectionID      = errors.New("reserved data connection id")
@@ -42,9 +55,14 @@ type ConnectionGroup struct {
 	stopCh       chan struct{}
 	logger       *zap.Logger
 
-	pendingDataSessions map[string]struct{}
+	// pendingDataSessions maps a reserved connection ID to the time its
+	// reservation began. Timestamps let the reservation reaper reclaim slots
+	// from handshakes that never complete.
+	pendingDataSessions map[string]time.Time
 
 	heartbeatStarted bool
+	reaperStarted    bool
+	reaperOnce       sync.Once
 }
 
 func NewConnectionGroup(tunnelID, subdomain, token string, primaryConn *Connection, tunnelType protocol.TunnelType, logger *zap.Logger) *ConnectionGroup {
@@ -52,7 +70,7 @@ func NewConnectionGroup(tunnelID, subdomain, token string, primaryConn *Connecti
 }
 
 func NewConnectionGroupWithMaxDataConns(tunnelID, subdomain, token string, primaryConn *Connection, tunnelType protocol.TunnelType, maxDataConns int, logger *zap.Logger) *ConnectionGroup {
-	return &ConnectionGroup{
+	g := &ConnectionGroup{
 		TunnelID:            tunnelID,
 		Subdomain:           subdomain,
 		Token:               token,
@@ -64,7 +82,58 @@ func NewConnectionGroupWithMaxDataConns(tunnelID, subdomain, token string, prima
 		LastActivity:        time.Now(),
 		stopCh:              make(chan struct{}),
 		logger:              logger.With(zap.String("tunnel_id", tunnelID)),
-		pendingDataSessions: make(map[string]struct{}),
+		pendingDataSessions: make(map[string]time.Time),
+	}
+	g.StartReservationReaper()
+	return g
+}
+
+// StartReservationReaper starts a background loop that releases data
+// connection reservations which never reach the committed state within
+// dataHandshakeTimeout. It is safe to call multiple times; only the first call
+// starts a goroutine, so groups constructed directly (without this constructor)
+// can opt in lazily without ever spawning more than one reaper.
+func (g *ConnectionGroup) StartReservationReaper() {
+	g.reaperOnce.Do(func() {
+		g.reaperStarted = true
+		go g.reservationReaperLoop()
+	})
+}
+
+func (g *ConnectionGroup) reservationReaperLoop() {
+	ticker := time.NewTicker(reservationSweepInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-g.stopCh:
+			return
+		case <-ticker.C:
+			g.sweepExpiredReservations(time.Now())
+		}
+	}
+}
+
+// sweepExpiredReservations removes reservations older than dataHandshakeTimeout
+// so an interrupted or stalled handshake cannot keep a capacity slot forever.
+func (g *ConnectionGroup) sweepExpiredReservations(now time.Time) {
+	g.mu.Lock()
+	var expired []string
+	for connID, reservedAt := range g.pendingDataSessions {
+		if now.Sub(reservedAt) >= dataHandshakeTimeout {
+			expired = append(expired, connID)
+		}
+	}
+	for _, connID := range expired {
+		delete(g.pendingDataSessions, connID)
+	}
+	g.mu.Unlock()
+
+	for _, connID := range expired {
+		g.logger.Warn("Releasing expired data connection reservation",
+			zap.String("connection_id", connID),
+			zap.Duration("handshake_timeout", dataHandshakeTimeout),
+		)
 	}
 }
 
@@ -222,7 +291,7 @@ func (g *ConnectionGroup) Close() {
 		}
 	}
 	g.Sessions = make(map[string]*mux.Session)
-	g.pendingDataSessions = make(map[string]struct{})
+	g.pendingDataSessions = make(map[string]time.Time)
 
 	g.mu.Unlock()
 
@@ -253,30 +322,33 @@ func (g *ConnectionGroup) ReserveDataSession(connID string) error {
 	}
 
 	g.mu.Lock()
-	defer g.mu.Unlock()
 
 	if g.Sessions == nil {
 		g.Sessions = make(map[string]*mux.Session)
 	}
 	if g.pendingDataSessions == nil {
-		g.pendingDataSessions = make(map[string]struct{})
+		g.pendingDataSessions = make(map[string]time.Time)
 	}
 	select {
 	case <-g.stopCh:
+		g.mu.Unlock()
 		return ErrConnectionGroupClosed
 	default:
 	}
 
 	if _, exists := g.Sessions[connID]; exists {
+		g.mu.Unlock()
 		return fmt.Errorf("%w: %q", ErrDuplicateDataConnectionID, connID)
 	}
 	if _, exists := g.pendingDataSessions[connID]; exists {
+		g.mu.Unlock()
 		return fmt.Errorf("%w: %q", ErrDuplicateDataConnectionID, connID)
 	}
 
 	activeDataConns := g.dataSessionCountLocked()
 	pendingDataConns := len(g.pendingDataSessions)
 	if g.MaxDataConns <= 0 || activeDataConns+pendingDataConns >= g.MaxDataConns {
+		g.mu.Unlock()
 		return fmt.Errorf("%w: active=%d pending=%d max=%d",
 			ErrDataConnectionLimitExceeded,
 			activeDataConns,
@@ -285,8 +357,16 @@ func (g *ConnectionGroup) ReserveDataSession(connID string) error {
 		)
 	}
 
-	g.pendingDataSessions[connID] = struct{}{}
+	g.pendingDataSessions[connID] = time.Now()
 	g.LastActivity = time.Now()
+	// Groups built via the constructor already run a reaper. For groups
+	// constructed directly (e.g. manager cleanup tests), opt in here; Once
+	// makes this a no-op for everyone else and never spawns a duplicate.
+	needsReaper := !g.reaperStarted
+	g.mu.Unlock()
+	if needsReaper {
+		g.StartReservationReaper()
+	}
 	return nil
 }
 
@@ -303,7 +383,7 @@ func (g *ConnectionGroup) CommitReservedSession(connID string, session *mux.Sess
 		g.Sessions = make(map[string]*mux.Session)
 	}
 	if g.pendingDataSessions == nil {
-		g.pendingDataSessions = make(map[string]struct{})
+		g.pendingDataSessions = make(map[string]time.Time)
 	}
 	select {
 	case <-g.stopCh:
@@ -368,6 +448,21 @@ func (g *ConnectionGroup) AddSession(connID string, session *mux.Session) {
 	}
 	if g.Sessions == nil {
 		g.Sessions = make(map[string]*mux.Session)
+	}
+	// The primary session is the tunnel's control connection and never counts
+	// against the data-connection cap. Every other ID must honor the negotiated
+	// limit so no commit path can oversubscribe capacity.
+	if connID != primarySessionID && g.MaxDataConns > 0 {
+		_, alreadyPresent := g.Sessions[connID]
+		if !alreadyPresent && g.dataSessionCountLocked()+len(g.pendingDataSessions) >= g.MaxDataConns {
+			g.mu.Unlock()
+			g.logger.Warn("Rejecting data session beyond connection cap",
+				zap.String("connection_id", connID),
+				zap.Int("max_data_conns", g.MaxDataConns),
+			)
+			_ = session.Close()
+			return
+		}
 	}
 	if existing := g.Sessions[connID]; existing != nil && existing != session {
 		oldSession = existing
