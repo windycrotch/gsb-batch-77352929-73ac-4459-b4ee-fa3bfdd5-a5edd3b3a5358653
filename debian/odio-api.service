@@ -1,0 +1,12 @@
+[Unit]
+Description=Odio Remote Api
+Documentation=https://github.com/b0bbywan/go-odio-api
+
+[Service]
+ExecStart=/usr/bin/odio-api
+Restart=always
+RestartSec=5
+TimeoutSec=30
+
+[Install]
+WantedBy=default.target

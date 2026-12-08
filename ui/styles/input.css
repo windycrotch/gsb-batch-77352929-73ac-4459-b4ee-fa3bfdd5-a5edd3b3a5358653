@@ -1,0 +1,475 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/*
+ * Preflight resets buttons through a selector list that contains :where(),
+ * understood by chromium 88 and up. Older engines drop the whole rule, the
+ * leading bare `button` selector included, and fall back to native button
+ * chrome: a white box that swallows the icon drawn inside it in currentColor.
+ * QtWebEngine 5.15 ships chromium 87, so restate the reset without :where().
+ */
+@layer base {
+	button,
+	[type='button'],
+	[type='reset'],
+	[type='submit'] {
+		-webkit-appearance: button;
+		background-color: transparent;
+		background-image: none;
+	}
+}
+
+/* Remove native <details> disclosure marker */
+details > summary {
+	list-style: none;
+}
+details > summary::-webkit-details-marker {
+	display: none;
+}
+
+/* Custom scrollbar for dark theme */
+::-webkit-scrollbar {
+	width: 8px;
+	height: 8px;
+}
+::-webkit-scrollbar-track {
+	background: #0d1410;
+}
+::-webkit-scrollbar-thumb {
+	background: #243629;
+	border-radius: 4px;
+}
+::-webkit-scrollbar-thumb:hover {
+	background: #3a5440;
+}
+
+/* HTMX request indicator */
+button.htmx-request {
+	opacity: 0.6;
+	pointer-events: none;
+}
+
+/* Custom animations */
+@keyframes pulse-opacity {
+	0%, 100% { opacity: 0.6; }
+	50% { opacity: 0.8; }
+}
+
+button.htmx-request {
+	animation: pulse-opacity 1s ease-in-out infinite;
+}
+
+/* Inline spinner (e.g. bluetooth connect in progress) */
+@keyframes spin {
+	to { transform: rotate(360deg); }
+}
+
+.spinner {
+	display: inline-block;
+	width: 0.85rem;
+	height: 0.85rem;
+	border: 2px solid currentColor;
+	border-top-color: transparent;
+	border-radius: 9999px;
+	animation: spin 1s linear infinite;
+	vertical-align: middle;
+}
+
+/* Upgrade progress ring (circumference 100; fill via stroke-dashoffset) */
+.upgrade-ring {
+	transform: rotate(-90deg);
+}
+.upgrade-ring-track {
+	fill: none;
+	stroke: currentColor;
+	stroke-opacity: 0.2;
+	stroke-width: 4;
+}
+.upgrade-ring-fill {
+	fill: none;
+	stroke: currentColor;
+	stroke-width: 4;
+	stroke-dasharray: 100;
+	stroke-linecap: round;
+}
+
+/* Volume & seek sliders */
+.volume-slider,
+.seek-slider {
+	accent-color: #c8963a;
+	height: 4px;
+	border-radius: 2px;
+	background: #243629;
+	outline: none;
+	opacity: 0.9;
+	transition: opacity 0.2s;
+}
+
+.volume-slider {
+	width: 100%;
+}
+
+.seek-slider {
+	flex: 1;
+}
+
+.volume-slider:hover,
+.seek-slider:hover {
+	opacity: 1;
+}
+
+.volume-slider::-webkit-slider-thumb,
+.seek-slider::-webkit-slider-thumb {
+	-webkit-appearance: none;
+	appearance: none;
+	width: 14px;
+	height: 14px;
+	border-radius: 50%;
+	background: #c8963a;
+	cursor: pointer;
+}
+
+.volume-slider::-moz-range-thumb,
+.seek-slider::-moz-range-thumb {
+	width: 14px;
+	height: 14px;
+	border-radius: 50%;
+	background: #c8963a;
+	cursor: pointer;
+	border: none;
+}
+
+.volume-slider::-moz-range-progress,
+.seek-slider::-moz-range-progress {
+	background: #c8963a;
+	height: 4px;
+	border-radius: 2px;
+}
+
+/* Forest theme: highlight playing state with leaf green */
+.status-badge-playing {
+	background-color: rgba(74, 124, 89, 0.2);
+	color: #4a7c59;
+}
+
+/* Component utility classes */
+@layer components {
+	.section-card {
+		@apply rounded-xl bg-zinc-800 p-4 shadow-lg overflow-hidden;
+	}
+
+	.section-header {
+		@apply mb-4 flex items-center justify-between;
+	}
+
+	/* <summary> used as section-header: suppress mb when collapsed */
+	details > summary.section-header {
+		@apply mb-0 cursor-pointer;
+	}
+	details[open] > summary.section-header {
+		@apply mb-4;
+	}
+
+	/* Collapse chevron — mobile only */
+	.section-toggle {
+		@apply text-zinc-500 transition-transform duration-200 sm:hidden;
+	}
+	details[open] > summary .section-toggle {
+		@apply rotate-180;
+	}
+
+	.section-title {
+		@apply text-lg font-semibold;
+	}
+
+	.badge {
+		@apply rounded-full px-2 py-1 text-xs;
+	}
+
+	.badge-green {
+		@apply bg-leaf/10 text-leaf;
+	}
+
+	.badge-blue {
+		@apply bg-zinc-700/50 text-zinc-400;
+	}
+
+	.badge-purple {
+		@apply bg-moss/30 text-zinc-300;
+	}
+
+	.badge-red {
+		@apply bg-red-500/20 text-red-400;
+	}
+
+	.player-card {
+		@apply rounded-lg bg-zinc-900/50 p-3 transition-colors hover:bg-zinc-900;
+		container-type: inline-size;
+	}
+
+	/* When the player-card is a <details>, give it the same vertical rhythm
+	   as a <div> with flex flex-col gap-3 used to provide. */
+	details.player-card[open] > *:not(summary) {
+		@apply mt-3;
+	}
+
+	.player-summary {
+		@apply flex items-center cursor-pointer;
+	}
+
+	details[open] > summary.player-summary {
+		@apply mb-1;
+	}
+
+	.player-toggle {
+		@apply text-zinc-500 transition-transform duration-200;
+	}
+
+	details[open] > summary .player-toggle {
+		@apply rotate-180;
+	}
+
+	details[open] > summary .processing-active {
+		@apply hidden;
+	}
+
+	.switch {
+		@apply relative h-6 w-11 shrink-0 rounded-full bg-zinc-600 transition-colors;
+	}
+
+	.switch[aria-checked="true"] {
+		@apply bg-lime;
+	}
+
+	.switch-thumb {
+		@apply absolute left-0.5 top-0.5 h-5 w-5 rounded-full bg-zinc-400 transition-transform;
+	}
+
+	.switch[aria-checked="true"] .switch-thumb {
+		@apply translate-x-5 bg-zinc-900;
+	}
+
+	/* Container queries land in chromium 105 and the framebuffer browser runs
+	   87, where the cqw declaration is dropped and the cap with it: the art
+	   stretches and the tracklist grows instead of scrolling, which swamps a
+	   480px tall pi screen. The vh fallback has to stay the same on both so
+	   the card keeps its height when toggling between the two views. */
+	.player-art {
+		@apply mx-auto w-full max-w-[75%] rounded-md mb-2 cursor-zoom-in;
+		max-height: 50vh;
+		max-height: 75cqw;
+	}
+
+	/* Tracklist view — capped to the cover's footprint, scrolls inside */
+	.tracklist {
+		@apply mb-3 overflow-y-auto rounded-md px-2;
+		max-height: 50vh;
+		max-height: 75cqw;
+	}
+
+	.tracklist-row {
+		@apply flex items-center gap-1;
+	}
+
+	.tracklist-goto {
+		@apply min-w-0 flex-1 truncate rounded px-2 py-1.5 text-left text-sm text-zinc-300 transition-colors hover:bg-zinc-700/50;
+	}
+
+	.tracklist-current .tracklist-goto {
+		@apply text-lime;
+	}
+
+	.tracklist-remove {
+		@apply shrink-0 rounded p-1 text-zinc-500 transition-colors hover:bg-zinc-700/50 hover:text-red-400;
+	}
+	.tracklist-remove svg {
+		@apply h-3.5 w-3.5;
+	}
+
+	.player-view-toggle {
+		@apply mr-2 rounded text-zinc-500 transition-colors hover:text-zinc-300 focus:outline-none focus-visible:ring-2 focus-visible:ring-lime/50;
+	}
+
+	.art-overlay {
+		@apply fixed inset-0 z-50 flex items-center justify-center bg-zinc-950/80 p-4 backdrop-blur-sm cursor-zoom-out;
+	}
+
+	.art-overlay img {
+		@apply max-h-full max-w-full rounded-lg shadow-2xl;
+	}
+
+	/* Where a link opens, next to its label. */
+	.link-icon {
+		@apply inline-flex align-middle opacity-60;
+	}
+
+	.link-icon svg {
+		@apply h-3.5 w-3.5;
+	}
+
+	.service-panel {
+		@apply fixed inset-0 z-50;
+	}
+
+	.service-panel-scrim {
+		@apply absolute inset-0 bg-zinc-950/60 backdrop-blur-sm;
+	}
+
+	/* Side drawer; a bottom sheet on phones. The app scrolls inside its frame. */
+	.service-panel-sheet {
+		@apply absolute inset-y-0 right-0 flex w-full max-w-[400px] flex-col border-l border-zinc-800 bg-zinc-900 shadow-2xl;
+		overscroll-behavior: contain;
+	}
+
+	@media (max-width: 639px) {
+		.service-panel-sheet {
+			@apply top-auto max-w-none rounded-t-xl border-l-0 border-t;
+			height: 88vh;
+		}
+	}
+
+	.service-panel-header {
+		@apply flex items-center justify-between gap-2 border-b border-zinc-800 px-4 py-2 text-sm font-semibold text-zinc-200;
+	}
+
+	/* A framed app on its "system" theme follows this into dark mode. */
+	.service-panel iframe {
+		@apply w-full flex-1 border-0;
+		color-scheme: dark;
+	}
+
+	body.panel-open {
+		overflow: hidden;
+	}
+
+	.btn {
+		@apply rounded-lg bg-zinc-700/50 px-3 py-2 text-sm transition-colors hover:bg-zinc-700 active:scale-95;
+	}
+
+	.btn-active {
+		@apply text-lime;
+	}
+
+	.toast {
+		@apply rounded-full px-3 py-2 text-sm shadow-lg pointer-events-auto opacity-0 transition-opacity duration-200 max-w-md;
+	}
+
+	.toast-visible {
+		@apply opacity-100;
+	}
+
+	.toast-error {
+		@apply bg-red-500/20 text-red-400 border border-red-500/30;
+	}
+
+	.toast-success {
+		@apply bg-leaf/20 text-leaf border border-leaf/30;
+	}
+
+	.text-muted {
+		@apply text-zinc-400;
+	}
+
+	.text-subtle {
+		@apply text-zinc-500;
+	}
+
+	.info-card {
+		@apply rounded-lg bg-zinc-900/50 p-3;
+	}
+
+	.client-card {
+		@apply flex items-center justify-between rounded-lg bg-zinc-900/50 p-2.5 transition-colors hover:bg-zinc-900;
+	}
+
+	.service-card {
+		@apply flex items-center justify-between rounded-lg bg-zinc-900/50 p-3 transition-colors hover:bg-zinc-900;
+	}
+
+	/* Layout utilities */
+	.grid-responsive {
+		@apply grid gap-4 sm:grid-cols-2 lg:grid-cols-3;
+	}
+
+	.empty-state {
+		@apply flex flex-col items-center justify-center py-8 text-center;
+	}
+
+	.empty-state-large {
+		@apply flex min-h-[50vh] items-center justify-center;
+	}
+
+	.content-area {
+		@apply min-w-0 flex-1;
+	}
+
+	.meta-area {
+		@apply ml-3 flex shrink-0 items-center gap-2;
+	}
+
+	.controls-group {
+		@apply flex shrink-0 gap-1 sm:gap-2;
+	}
+
+	/* Typography utilities */
+	.player-name {
+		@apply truncate font-medium;
+		color: #e4e4e7;
+	}
+
+	.player-meta {
+		@apply truncate text-sm;
+		color: #a1a1aa;
+	}
+
+	.player-meta-small {
+		@apply truncate text-xs;
+		color: #71717a;
+	}
+
+	.empty-state-icon {
+		@apply mb-2 text-4xl opacity-50;
+	}
+	.empty-state-icon svg {
+		@apply h-9 w-9;
+	}
+
+	.empty-state-icon-large {
+		@apply mb-4 text-6xl;
+	}
+	.empty-state-icon-large svg {
+		@apply h-14 w-14;
+	}
+
+	.empty-state-title {
+		@apply mb-2 text-xl font-semibold text-zinc-300;
+	}
+
+	/* Status indicators */
+	.status-badge {
+		@apply rounded px-1.5 py-0.5 text-xs;
+	}
+
+	.status-badge-playing {
+		@apply bg-green-500/20 text-green-400;
+	}
+
+	.status-badge-paused {
+		@apply bg-zinc-600 text-zinc-400;
+	}
+
+	.status-dot {
+		@apply h-2 w-2 rounded-full;
+	}
+
+	/* Position seeker row */
+	.seeker-row {
+		@apply flex items-center gap-2;
+	}
+
+	.pos-time,
+	.dur-time {
+		@apply text-xs text-zinc-500 tabular-nums shrink-0;
+	}
+}
