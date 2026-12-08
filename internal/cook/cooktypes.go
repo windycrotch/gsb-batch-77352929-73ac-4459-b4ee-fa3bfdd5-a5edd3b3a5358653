@@ -22,6 +22,9 @@ const (
 	StepCompleted
 	StepFailed
 	StepSkipped
+	// StepCancelled marks a step (or whole job) whose execution was stopped
+	// by an explicit cancel request. It is a terminal state.
+	StepCancelled
 )
 
 type (

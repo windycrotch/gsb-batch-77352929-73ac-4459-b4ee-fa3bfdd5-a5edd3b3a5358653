@@ -383,6 +383,8 @@ func printJobDetail(s *jobs.JobSummary) {
 			fmt.Printf("  Result: %s\n", color.CyanString("In Progress"))
 		case cook.StepNotStarted:
 			fmt.Printf("  Result: %s\n", "Not Started")
+		case cook.StepCancelled:
+			fmt.Printf("  Result: %s\n", color.RedString("Cancelled"))
 		}
 		if len(step.Changes) > 0 {
 			fmt.Println("  Notes:")
@@ -410,6 +412,8 @@ func formatStatus(status jobs.JobStatus) string {
 		return color.YellowString("pending")
 	case jobs.JobPartial:
 		return color.YellowString("partial")
+	case jobs.JobCancelled:
+		return color.RedString("cancelled")
 	default:
 		return "unknown"
 	}

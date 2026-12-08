@@ -54,9 +54,14 @@ func TestReadJobFile_InvalidJSON(t *testing.T) {
 
 func TestListSproutDirs_EmptyLogDir(t *testing.T) {
 	store := NewStoreWithDir("")
-	_, err := store.listSproutDirs()
-	if err != ErrInvalidJobDir {
-		t.Errorf("expected ErrInvalidJobDir, got %v", err)
+	// An empty/unset log dir behaves as an empty indexed store rather than an
+	// error: there are simply no sprouts to list.
+	sprouts, err := store.listSproutDirs()
+	if err != nil {
+		t.Errorf("expected nil error for empty log dir, got %v", err)
+	}
+	if len(sprouts) != 0 {
+		t.Errorf("expected no sprouts, got %v", sprouts)
 	}
 }
 
@@ -76,25 +81,33 @@ func TestGetJob_ReadError(t *testing.T) {
 
 func TestFindJob_EmptyLogDir(t *testing.T) {
 	store := NewStoreWithDir("")
+	// An empty log dir is an empty store: lookups report not found.
 	_, err := store.FindJob("any-jid")
-	if err != ErrInvalidJobDir {
-		t.Errorf("expected ErrInvalidJobDir, got %v", err)
+	if err != ErrJobNotFound {
+		t.Errorf("expected ErrJobNotFound, got %v", err)
 	}
 }
 
 func TestListAllJobs_InvalidLogDir(t *testing.T) {
 	store := NewStoreWithDir("")
-	_, err := store.ListAllJobs(0)
-	if err != ErrInvalidJobDir {
-		t.Errorf("expected ErrInvalidJobDir, got %v", err)
+	// An empty log dir is an empty store: listing returns no jobs.
+	jobs, err := store.ListAllJobs(0)
+	if err != nil {
+		t.Errorf("expected nil error, got %v", err)
+	}
+	if len(jobs) != 0 {
+		t.Errorf("expected 0 jobs, got %d", len(jobs))
 	}
 }
 
 func TestListSprouts_InvalidLogDir(t *testing.T) {
 	store := NewStoreWithDir("")
-	_, err := store.ListSprouts()
-	if err != ErrInvalidJobDir {
-		t.Errorf("expected ErrInvalidJobDir, got %v", err)
+	sprouts, err := store.ListSprouts()
+	if err != nil {
+		t.Errorf("expected nil error, got %v", err)
+	}
+	if len(sprouts) != 0 {
+		t.Errorf("expected 0 sprouts, got %d", len(sprouts))
 	}
 }
 

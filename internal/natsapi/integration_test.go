@@ -12,6 +12,7 @@ import (
 	"github.com/gogrlx/grlx/v2/internal/audit"
 	"github.com/gogrlx/grlx/v2/internal/config"
 	"github.com/gogrlx/grlx/v2/internal/cook"
+	"github.com/gogrlx/grlx/v2/internal/jobs"
 	"github.com/gogrlx/grlx/v2/internal/pki"
 	"github.com/gogrlx/grlx/v2/internal/rbac"
 	"github.com/gogrlx/grlx/v2/internal/shell"
@@ -884,10 +885,17 @@ func TestHandleJobsCancelWithNATS(t *testing.T) {
 	}
 	writeTestJob(t, dir, "sprout-cancel-int", "jid-cancel-int", steps)
 
-	// Subscribe to capture the cancel message.
-	cancelReceived := make(chan bool, 1)
+	// Subscribe to capture the cancel message and reply like a real sprout.
+	// The reply proves delivery; without it the farmer request times out.
+	cancelReceived := make(chan *nats.Msg, 1)
 	nc.Subscribe("grlx.sprouts.sprout-cancel-int.cancel", func(msg *nats.Msg) {
-		cancelReceived <- true
+		ack, _ := json.Marshal(cook.CancelAck{
+			Acknowledged: true,
+			JobID:        "jid-cancel-int",
+			Cancelled:    true,
+		})
+		msg.Respond(ack)
+		cancelReceived <- msg
 	})
 	nc.Flush()
 
@@ -897,20 +905,57 @@ func TestHandleJobsCancelWithNATS(t *testing.T) {
 		t.Fatalf("handleJobsCancel: %v", err)
 	}
 
-	m, ok := result.(map[string]string)
+	resp, ok := result.(JobsCancelResponse)
 	if !ok {
-		t.Fatalf("result type = %T, want map[string]string", result)
+		t.Fatalf("result type = %T, want JobsCancelResponse", result)
 	}
-	if m["jid"] != "jid-cancel-int" {
-		t.Errorf("jid = %q, want %q", m["jid"], "jid-cancel-int")
+	if resp.JID != "jid-cancel-int" {
+		t.Errorf("jid = %q, want %q", resp.JID, "jid-cancel-int")
+	}
+	if resp.Sprout != "sprout-cancel-int" {
+		t.Errorf("sprout = %q, want sprout-cancel-int", resp.Sprout)
 	}
 
-	// Verify cancel was published.
+	// Verify cancel was published exactly once.
 	select {
-	case <-cancelReceived:
-		// OK
+	case msg := <-cancelReceived:
+		var req cook.CancelRequest
+		if err := json.Unmarshal(msg.Data, &req); err != nil {
+			t.Fatalf("unmarshal cancel request: %v", err)
+		}
+		if req.JID != "jid-cancel-int" {
+			t.Errorf("cancel payload jid = %q, want jid-cancel-int", req.JID)
+		}
 	case <-time.After(2 * time.Second):
 		t.Error("cancel message not received within timeout")
+	}
+
+	// The durable cancel terminal state must now be recorded.
+	status, statusErr := jobStore.JobStatusOf("jid-cancel-int")
+	if statusErr != nil {
+		t.Fatalf("JobStatusOf: %v", statusErr)
+	}
+	if status != jobs.JobCancelled {
+		t.Errorf("status = %s, want cancelled", status)
+	}
+
+	// A duplicate cancel is idempotent: no second message, same terminal state.
+	dup, dupErr := handleJobsCancel(params)
+	if dupErr != nil {
+		t.Fatalf("duplicate handleJobsCancel: %v", dupErr)
+	}
+	dupResp, ok := dup.(JobsCancelResponse)
+	if !ok {
+		t.Fatalf("duplicate result type = %T", dup)
+	}
+	if dupResp.JID != "jid-cancel-int" {
+		t.Errorf("duplicate jid = %q", dupResp.JID)
+	}
+	select {
+	case <-cancelReceived:
+		t.Error("duplicate cancel must not re-send a message")
+	case <-time.After(300 * time.Millisecond):
+		// expected: no second delivery
 	}
 }
 

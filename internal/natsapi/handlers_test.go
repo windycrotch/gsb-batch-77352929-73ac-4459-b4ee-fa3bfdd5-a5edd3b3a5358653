@@ -413,10 +413,18 @@ func TestHandleJobsDeleteNotFound(t *testing.T) {
 	_, cleanup := setupJobStore(t)
 	defer cleanup()
 
-	params := json.RawMessage(`{"jid":"nonexistent"}`)
-	_, err := handleJobsDelete(params)
-	if err == nil {
-		t.Fatal("expected error for nonexistent job")
+	// Deleting a job that does not exist is an idempotent no-op: the desired
+	// end state (job absent) already holds, so no error is surfaced.
+	result, err := handleJobsDelete(json.RawMessage(`{"jid":"nonexistent"}`))
+	if err != nil {
+		t.Fatalf("expected idempotent success for missing job, got %v", err)
+	}
+	resp, ok := result.(JobsDeleteResponse)
+	if !ok {
+		t.Fatalf("result type = %T, want JobsDeleteResponse", result)
+	}
+	if resp.JID != "nonexistent" {
+		t.Errorf("unexpected jid %q", resp.JID)
 	}
 }
 

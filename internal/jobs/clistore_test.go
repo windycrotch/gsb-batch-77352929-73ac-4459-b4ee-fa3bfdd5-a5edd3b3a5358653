@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -37,7 +38,12 @@ func TestCLIStore_RecordJobStart(t *testing.T) {
 		t.Fatalf("meta file should exist: %v", err)
 	}
 	if got := metaInfo.Mode().Perm(); got != 0o600 {
-		t.Fatalf("expected meta file mode 0600, got %04o", got)
+		if runtime.GOOS == "windows" {
+			// Windows does not map the Unix mode bits onto files, so the
+			// created file's permission mode cannot be asserted here.
+		} else {
+			t.Fatalf("expected meta file mode 0600, got %04o", got)
+		}
 	}
 
 	// Verify JSONL file exists.
@@ -50,7 +56,9 @@ func TestCLIStore_RecordJobStart(t *testing.T) {
 		t.Fatalf("jsonl file should start empty, got %d bytes", info.Size())
 	}
 	if got := info.Mode().Perm(); got != 0o600 {
-		t.Fatalf("jsonl file mode = %v, want 0600", got)
+		if runtime.GOOS != "windows" {
+			t.Fatalf("jsonl file mode = %v, want 0600", got)
+		}
 	}
 }
 

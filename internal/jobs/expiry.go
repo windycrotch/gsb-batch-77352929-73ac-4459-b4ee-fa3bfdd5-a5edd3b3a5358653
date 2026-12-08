@@ -4,7 +4,6 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"strings"
 	"time"
 
 	log "github.com/gogrlx/grlx/v2/internal/log"
@@ -43,58 +42,62 @@ func (s *Store) StartReaperCtx(ctx context.Context, ttl time.Duration) {
 	}()
 }
 
-// reap deletes job log files whose modification time is older than the TTL.
+// reap deletes expired job log files and evicts them from the in-memory
+// index, so long-running farmers never retain memory for jobs that were
+// removed from disk.
 func (s *Store) reap(ttl time.Duration) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	cutoff := time.Now().Add(-ttl)
-	sprouts, err := s.listSproutDirsUnlocked()
-	if err != nil {
-		log.Errorf("reaper: listing sprout dirs: %v", err)
+	if err := s.ensureIndex(); err != nil {
+		log.Errorf("reaper: initializing index: %v", err)
 		return
 	}
 
+	cutoff := time.Now().Add(-ttl)
+
+	s.indexMu.Lock()
+	defer s.indexMu.Unlock()
+
 	removed := 0
-	for _, sproutID := range sprouts {
-		sproutDir := filepath.Join(s.logDir, sproutID)
-		entries, readErr := os.ReadDir(sproutDir)
-		if readErr != nil {
+	for jid, e := range s.index {
+		jobFile, _ := s.jobPaths(e)
+		info, err := os.Stat(jobFile)
+		if err != nil {
+			if os.IsNotExist(err) {
+				// File vanished out-of-band; drop the stale index entry.
+				delete(s.index, jid)
+			}
 			continue
 		}
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".jsonl") {
-				continue
-			}
-			info, infoErr := entry.Info()
-			if infoErr != nil {
-				continue
-			}
-			if info.ModTime().Before(cutoff) {
-				jobFile := filepath.Join(sproutDir, entry.Name())
-				if rmErr := os.Remove(jobFile); rmErr != nil {
-					log.Errorf("reaper: removing %s: %v", jobFile, rmErr)
-				} else {
-					removed++
-				}
-				// Remove companion metadata file if it exists.
-				jid := strings.TrimSuffix(entry.Name(), ".jsonl")
-				metaFile := filepath.Join(sproutDir, jid+".meta.json")
-				os.Remove(metaFile) // ignore error — file may not exist
-			}
+		if !info.ModTime().Before(cutoff) {
+			continue
 		}
+		if rmErr := os.Remove(jobFile); rmErr != nil && !os.IsNotExist(rmErr) {
+			log.Errorf("reaper: removing %s: %v", jobFile, rmErr)
+			continue
+		}
+		// Remove companion metadata and state sidecars if present.
+		sproutDir := filepath.Join(s.logDir, e.sproutID)
+		if rmErr := os.Remove(filepath.Join(sproutDir, jid+".meta.json")); rmErr != nil && !os.IsNotExist(rmErr) {
+			log.Errorf("reaper: removing meta for %s: %v", jid, rmErr)
+		}
+		if rmErr := os.Remove(stateFileFor(sproutDir, jid)); rmErr != nil && !os.IsNotExist(rmErr) {
+			log.Errorf("reaper: removing state for %s: %v", jid, rmErr)
+		}
+		delete(s.index, jid)
+		removed++
 		if err := removeDirIfEmpty(sproutDir); err != nil {
 			log.Errorf("reaper: cleaning %s: %v", sproutDir, err)
 		}
 	}
+	s.jidLock.reap(s.index)
 
 	if removed > 0 {
 		log.Noticef("reaper: removed %d expired job log(s)", removed)
 	}
 }
 
-// listSproutDirsUnlocked is the same as listSproutDirs but assumes the caller
-// already holds the lock.
+// listSproutDirsUnlocked is retained for callers/tests that inspect the raw
+// on-disk layout. It lists sprout directories under the log dir without
+// touching the index.
 func (s *Store) listSproutDirsUnlocked() ([]string, error) {
 	if s.logDir == "" {
 		return nil, ErrInvalidJobDir
@@ -115,4 +118,13 @@ func (s *Store) listSproutDirsUnlocked() ([]string, error) {
 		}
 	}
 	return sprouts, nil
+}
+
+// listSproutDirs returns directory names under the job log dir (each is a
+// sprout ID), preferring the indexed view and falling back to disk.
+func (s *Store) listSproutDirs() ([]string, error) {
+	if err := s.ensureIndex(); err != nil {
+		return nil, err
+	}
+	return s.ListSprouts()
 }

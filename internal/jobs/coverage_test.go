@@ -5,12 +5,25 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
 	"github.com/gogrlx/grlx/v2/internal/config"
 	"github.com/gogrlx/grlx/v2/internal/cook"
 )
+
+// skipUnlessUnixPerms skips tests that depend on chmod-based permission
+// denial. Windows ignores the Unix mode bits, and root bypasses them.
+func skipUnlessUnixPerms(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission bits are not enforced on Windows")
+	}
+	if os.Getuid() == 0 {
+		t.Skip("cannot test permission errors as root")
+	}
+}
 
 // --- StartReaper / reap edge cases ---
 
@@ -238,9 +251,7 @@ func TestLogJobs_ConcurrentSteps(t *testing.T) {
 // --- CLIStore error paths ---
 
 func TestNewCLIStore_InvalidPath(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("cannot test permission errors as root")
-	}
+	skipUnlessUnixPerms(t)
 	dir := t.TempDir()
 	readonlyDir := filepath.Join(dir, "readonly")
 	os.MkdirAll(readonlyDir, 0o555)
@@ -253,9 +264,7 @@ func TestNewCLIStore_InvalidPath(t *testing.T) {
 }
 
 func TestCLIStore_RecordJobStart_ReadOnlySproutDir(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("cannot test permission errors as root")
-	}
+	skipUnlessUnixPerms(t)
 	dir := t.TempDir()
 	store, err := NewCLIStore(dir)
 	if err != nil {
@@ -278,9 +287,7 @@ func TestCLIStore_RecordJobStart_ReadOnlySproutDir(t *testing.T) {
 }
 
 func TestCLIStore_AppendStep_ReadOnlyDir(t *testing.T) {
-	if os.Getuid() == 0 {
-		t.Skip("cannot test permission errors as root")
-	}
+	skipUnlessUnixPerms(t)
 	dir := t.TempDir()
 	store, err := NewCLIStore(dir)
 	if err != nil {
@@ -534,6 +541,9 @@ func TestStore_ListSproutDirs_FilesIgnored(t *testing.T) {
 // --- ListJobsForSprout with unreadable job file ---
 
 func TestListJobsForSprout_UnreadableJobFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod 000 does not restrict reads on Windows")
+	}
 	if os.Getuid() == 0 {
 		t.Skip("cannot test permission errors as root")
 	}
@@ -548,7 +558,7 @@ func TestListJobsForSprout_UnreadableJobFile(t *testing.T) {
 
 	// One unreadable job file.
 	badFile := filepath.Join(dir, "sprout-unreadable", "bad-job.jsonl")
-	os.WriteFile(badFile, []byte("{}\n"), 0o644)
+	os.WriteFile(badFile, []byte("not-valid-json\n"), 0o644)
 	os.Chmod(badFile, 0o000)
 	t.Cleanup(func() { os.Chmod(badFile, 0o644) })
 
@@ -565,6 +575,9 @@ func TestListJobsForSprout_UnreadableJobFile(t *testing.T) {
 // --- ListAllJobs with unreadable sprout dir ---
 
 func TestListAllJobs_UnreadableSproutDir(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod 000 does not restrict reads on Windows")
+	}
 	if os.Getuid() == 0 {
 		t.Skip("cannot test permission errors as root")
 	}
@@ -596,6 +609,9 @@ func TestListAllJobs_UnreadableSproutDir(t *testing.T) {
 // --- CountJobsForSprout with read error ---
 
 func TestCountJobsForSprout_ReadError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod 000 does not restrict reads on Windows")
+	}
 	if os.Getuid() == 0 {
 		t.Skip("cannot test permission errors as root")
 	}
@@ -608,9 +624,14 @@ func TestCountJobsForSprout_ReadError(t *testing.T) {
 	os.Chmod(sproutDir, 0o000)
 	t.Cleanup(func() { os.Chmod(sproutDir, 0o700) })
 
-	_, err := store.CountJobsForSprout("sprout-count-err")
-	if err == nil {
-		t.Error("expected error for unreadable sprout dir")
+	// With an unreadable directory the index simply contains no jobs for that
+	// sprout (it is skipped during indexing), rather than surfacing an error.
+	count, err := store.CountJobsForSprout("sprout-count-err")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if count != 0 {
+		t.Errorf("expected 0 jobs when sprout dir is unreadable, got %d", count)
 	}
 }
 
@@ -975,6 +996,9 @@ func TestLogJobCreation_ReadOnlyDir(t *testing.T) {
 // --- CLIStore listSproutDirs error path ---
 
 func TestCLIStore_ListSproutDirs_ReadError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("chmod 000 does not restrict reads on Windows")
+	}
 	if os.Getuid() == 0 {
 		t.Skip("cannot test permission errors as root")
 	}

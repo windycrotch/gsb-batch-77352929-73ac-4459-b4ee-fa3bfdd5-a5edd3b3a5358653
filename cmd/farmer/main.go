@@ -398,6 +398,12 @@ func ConnectFarmer(ctx context.Context, done chan<- struct{}) {
 	jobs.RegisterNatsConn(nc)
 	facts.RegisterFarmerListener(nc)
 
+	// Share the single indexed store between the job-event subscriptions and
+	// the API handlers so list/get/cancel/delete observe one consistent view.
+	if listenerStore := jobs.ListenerStore(); listenerStore != nil {
+		natsapi.SetJobStore(listenerStore)
+	}
+
 	// Set version info and subscribe NATS API handlers.
 	natsapi.SetBuildVersion(config.Version{
 		Arch:      runtime.GOOS,
@@ -410,8 +416,12 @@ func ConnectFarmer(ctx context.Context, done chan<- struct{}) {
 	} else {
 		log.Info("NATS API handlers registered")
 	}
-	// Start the job log reaper to clean up old job files.
-	jobStore := jobs.NewStore()
+	// Start the job log reaper on the same indexed store that backs the job
+	// event subscriptions, so expiration evicts both the files and the index.
+	jobStore := jobs.ListenerStore()
+	if jobStore == nil {
+		jobStore = jobs.NewStore()
+	}
 	jobStore.StartReaperCtx(ctx, config.JobLogTTL)
 	<-ctx.Done()
 	nc.Close()

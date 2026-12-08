@@ -212,12 +212,15 @@ func TestListAllJobs_WithLimit(t *testing.T) {
 func TestListSprouts(t *testing.T) {
 	dir := t.TempDir()
 	store := NewStoreWithDir(dir)
+	now := time.Now().Truncate(time.Second)
 
-	// Create sprout directories
-	for _, sprout := range []string{"alpha", "beta", "gamma"} {
-		if err := os.MkdirAll(filepath.Join(dir, sprout), 0o700); err != nil {
-			t.Fatal(err)
-		}
+	// The index is built from job files (not bare directories), so create one
+	// job per sprout. JIDs are the index key, so each seed job needs a unique
+	// JID.
+	for i, sprout := range []string{"alpha", "beta", "gamma"} {
+		writeJobFile(t, dir, sprout, fmt.Sprintf("seed-job-%d", i), []cook.StepCompletion{
+			makeStep("s1", cook.StepCompleted, now, time.Second),
+		})
 	}
 
 	sprouts, err := store.ListSprouts()
@@ -225,7 +228,7 @@ func TestListSprouts(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if len(sprouts) != 3 {
-		t.Errorf("expected 3 sprouts, got %d", len(sprouts))
+		t.Errorf("expected 3 sprouts, got %d (%v)", len(sprouts), sprouts)
 	}
 }
 
@@ -454,8 +457,8 @@ func TestListSprouts_NonexistentDir(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if sprouts != nil {
-		t.Errorf("expected nil sprouts, got %v", sprouts)
+	if len(sprouts) != 0 {
+		t.Errorf("expected 0 sprouts, got %v", sprouts)
 	}
 }
 

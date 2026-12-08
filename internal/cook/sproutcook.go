@@ -65,9 +65,32 @@ func CookRecipeEnvelope(envelope RecipeEnvelope) error {
 	completed := 0
 	// ctx bounds the total wall-clock time for the entire recipe. When it fires,
 	// in-flight steps observe the cancellation through their Apply/Test context.
+	//
+	// The same ctx is bound to the process-wide job registry so an explicit
+	// cancel request (grlx.sprouts.<id>.cancel) can interrupt the recipe; the
+	// timeout deadline still applies independently.
+	defaultRegistry.Register(envelope.JobID)
 	ctx, cancel := context.WithTimeout(context.Background(), DefaultCookTimeout)
-	defer cancel()
+	defaultRegistry.BindCancel(envelope.JobID, cancel)
+	// stepWG tracks every spawned step goroutine so CookRecipeEnvelope never
+	// returns while one is still touching package-global state (the cooker
+	// factory, NATS conn, or config). Waiting on it prevents goroutine leaks
+	// and teardown data races on cancel/timeout.
+	var stepWG sync.WaitGroup
+	defer func() {
+		cancel()
+		stepWG.Wait()
+		// Retire the control so duplicate cancel requests get a stable
+		// idempotent answer instead of touching a finished job again.
+		defaultRegistry.finish(envelope.JobID)
+	}()
 	for {
+		// Check cancellation first so a cancel that races with an already
+		// buffered completion takes prompt effect instead of waiting for the
+		// select to happen to pick ctx.Done().
+		if ctx.Err() != nil {
+			return handleRecipeContextDone(ctx, envelope.JobID)
+		}
 		select {
 		// each time a step completes, check if any other steps can be started
 		case completion := <-completionChan:
@@ -95,13 +118,18 @@ func CookRecipeEnvelope(envelope RecipeEnvelope) error {
 					entry := completionMap[id]
 					entry.CompletionStatus = StepFailed
 					completionMap[id] = entry
-					go func(cChan chan StepCompletion, id StepID, err error) {
-						cChan <- StepCompletion{
+					stepWG.Add(1)
+					go func(ctx context.Context, cChan chan StepCompletion, id StepID, err error) {
+						defer stepWG.Done()
+						select {
+						case cChan <- StepCompletion{
 							ID:               id,
 							CompletionStatus: StepFailed,
 							Error:            err,
+						}:
+						case <-ctx.Done():
 						}
-					}(completionChan, id, err)
+					}(ctx, completionChan, id, err)
 					continue
 				}
 				if !requisitesMet {
@@ -111,17 +139,22 @@ func CookRecipeEnvelope(envelope RecipeEnvelope) error {
 				entry.CompletionStatus = StepInProgress
 				completionMap[id] = entry
 				// all requisites are met, so start the step in a goroutine
+				stepWG.Add(1)
 				go func(ctx context.Context, step Step, cChan chan StepCompletion, testMode bool) {
+					defer stepWG.Done()
 					started := time.Now()
 					// use the ingredient package to load and cook the step
 					ingredient, err := NewRecipeCooker(step.ID, step.Ingredient, step.Method, step.Properties)
 					if err != nil {
-						cChan <- StepCompletion{
+						select {
+						case cChan <- StepCompletion{
 							ID:               step.ID,
 							CompletionStatus: StepFailed,
 							Started:          started,
 							Duration:         time.Since(started),
 							Error:            err,
+						}:
+						case <-ctx.Done():
 						}
 						return
 					}
@@ -146,7 +179,7 @@ func CookRecipeEnvelope(envelope RecipeEnvelope) error {
 					if !res.Succeeded {
 						status = StepFailed
 					}
-					cChan <- StepCompletion{
+					completion := StepCompletion{
 						ID:               step.ID,
 						CompletionStatus: status,
 						ChangesMade:      changed,
@@ -154,6 +187,14 @@ func CookRecipeEnvelope(envelope RecipeEnvelope) error {
 						Started:          started,
 						Duration:         duration,
 						Error:            err,
+					}
+					// Do not block forever if the recipe already ended
+					// (cancel/timeout): the buffered channel may be full once
+					// the main loop has returned, so abandon the result and let
+					// the goroutine exit instead of leaking it.
+					select {
+					case cChan <- completion:
+					case <-ctx.Done():
 					}
 				}(ctx, stepMap[id], completionChan, envelope.Test)
 				noneInProgress = false
@@ -178,22 +219,56 @@ func CookRecipeEnvelope(envelope RecipeEnvelope) error {
 				log.Info("All steps completed")
 				return nil
 			}
-		// The recipe exceeded its total time budget.
+		// The recipe exceeded its total time budget, or it was explicitly
+		// cancelled. The two are distinguished by their error cause.
 		case <-ctx.Done():
-			log.Errorf("recipe %s timed out after %v", envelope.JobID, DefaultCookTimeout)
-			completion := StepCompletion{
-				ID:               StepID(fmt.Sprintf("timeout-%s", envelope.JobID)),
-				CompletionStatus: StepFailed,
-				Error:            ErrCookTimeout,
-			}
-			b, marshalErr := json.Marshal(completion)
-			if marshalErr != nil {
-				log.Errorf("failed to marshal timeout completion: %v", marshalErr)
-			}
-			conn.Publish("grlx.cook."+pki.GetSproutID()+"."+envelope.JobID, b)
-			return ErrCookTimeout
+			return handleRecipeContextDone(ctx, envelope.JobID)
 		}
 	}
+}
+
+// handleRecipeContextDone publishes the terminal completion marker for a
+// recipe whose context ended. An explicit cancel yields ErrJobCancelled and a
+// StepCancelled marker; a deadline yields ErrCookTimeout and a StepFailed
+// marker. In both cases the farmer-side log converges on a terminal state.
+func handleRecipeContextDone(ctx context.Context, jobID string) error {
+	cancelled := errors.Is(ctx.Err(), context.Canceled)
+	if cancelled {
+		log.Warnf("recipe %s cancelled by operator request", jobID)
+	} else {
+		log.Errorf("recipe %s timed out after %v", jobID, DefaultCookTimeout)
+	}
+
+	var completion StepCompletion
+	var retErr error
+	if cancelled {
+		completion = StepCompletion{
+			ID:               StepID(fmt.Sprintf("cancelled-%s", jobID)),
+			CompletionStatus: StepCancelled,
+			Error:            ErrJobCancelled,
+		}
+		retErr = ErrJobCancelled
+	} else {
+		completion = StepCompletion{
+			ID:               StepID(fmt.Sprintf("timeout-%s", jobID)),
+			CompletionStatus: StepFailed,
+			Error:            ErrCookTimeout,
+		}
+		retErr = ErrCookTimeout
+	}
+	b, marshalErr := json.Marshal(completion)
+	if marshalErr != nil {
+		log.Errorf("failed to marshal terminal completion: %v", marshalErr)
+	}
+	if pubErr := conn.Publish("grlx.cook."+pki.GetSproutID()+"."+jobID, b); pubErr != nil {
+		log.Errorf("failed to publish terminal completion for %s: %v", jobID, pubErr)
+	}
+	// Flush so the terminal marker is handed to the bus before the function
+	// returns and the caller potentially tears the connection down.
+	if conn != nil {
+		_ = conn.Flush()
+	}
+	return retErr
 }
 
 // logStepResult writes a step completion result to the local job log directory,

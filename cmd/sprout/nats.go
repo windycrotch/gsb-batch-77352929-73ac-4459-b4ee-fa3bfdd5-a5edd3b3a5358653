@@ -121,6 +121,13 @@ func natsInit(nc *nats.Conn) error {
 		return err
 	}
 
+	// Job cancellation requests from the farmer. The cook package registry
+	// guarantees each JID is cancelled at most once and answers duplicate
+	// requests idempotently.
+	if _, err := cook.SubscribeCancel(nc, sproutID); err != nil {
+		return err
+	}
+
 	// Interactive shell sessions.
 	_, err = nc.Subscribe("grlx.sprouts."+sproutID+".shell.start", func(m *nats.Msg) {
 		shell.HandleShellStart(nc, m)
