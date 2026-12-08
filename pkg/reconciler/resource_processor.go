@@ -14,7 +14,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-const maxWorkflowTemplateCount = 3 // only include non-rerun template
+const maxWorkflowTemplateCount = 3 // max newest regular (non-rerun) versioned templates retained
 
 // resourceProcessor handles CRUD operations for Argo resources
 type resourceProcessor struct {
@@ -244,6 +244,27 @@ func (p *resourceProcessor) handleCreationError(err error, resourceType, resourc
 	}, fmt.Errorf("failed to create %w", err)
 }
 
+// workflowTemplateGC enforces the version cap for the LakeFlow's regular
+// (non-rerun) WorkflowTemplates.
+//
+// Retention policy (convergent and reference-safe):
+//   - Rerun templates (labeled is-retry/is-resubmit) are owned by the rerun
+//     manager's own GC and are never evicted here.
+//   - Templates still referenced by ANY existing Workflow carrying the
+//     LakeFlow label (in-flight and historical executions, including
+//     CronWorkflow-spawned children and retry/resubmit clones) or by a
+//     managed CronWorkflow's WorkflowTemplateRef are PROTECTED and never
+//     deleted — this is what keeps in-flight execution and rerun references
+//     valid.
+//   - Among the remaining regular templates, the newest
+//     maxWorkflowTemplateCount are kept; every other regular template is
+//     evicted oldest-first by version timestamp (falling back to
+//     CreationTimestamp). Protected older versions are retained in addition
+//     to the newest cap rather than forcing a referenced execution to break.
+//
+// If the reference set cannot be observed (a List fails), eviction is skipped
+// for this pass: deleting a referenced template is the irrecoverable failure
+// the policy must avoid, and the next reconciliation retries the cap.
 func (p *resourceProcessor) workflowTemplateGC(ctx context.Context, lw *v1alpha1.LakeFlow) {
 	logger.Info("Starting to gc workflowTemplate",
 		"lakeWorkflow", lw.Name, "maxKept", maxWorkflowTemplateCount)
@@ -258,30 +279,77 @@ func (p *resourceProcessor) workflowTemplateGC(ctx context.Context, lw *v1alpha1
 		return
 	}
 
-	var templates []*argowfv1.WorkflowTemplate
-	for i := range list.Items {
-		wt := &list.Items[i]
-		if isRerunWorkflowTemplate(wt) {
-			continue
-		}
-		templates = append(templates, wt)
-	}
-
-	sort.Slice(templates, func(i, j int) bool {
-		ti := adapter.GetTemplateTimestamp(templates[i].Name)
-		tj := adapter.GetTemplateTimestamp(templates[j].Name)
-		if ti != tj {
-			return ti > tj
-		}
-		return templates[i].CreationTimestamp.After(templates[j].CreationTimestamp.Time)
-	})
-
-	if len(templates) <= maxWorkflowTemplateCount {
+	protected, refErr := p.collectReferencedTemplateNames(ctx, lw)
+	if refErr != nil {
+		logger.Error(refErr, "Failed to collect WorkflowTemplate references; skipping template eviction this pass",
+			"lakeWorkflow", lw.Name)
 		return
 	}
 
-	for _, wt := range templates[maxWorkflowTemplateCount:] {
+	var regular []*argowfv1.WorkflowTemplate
+	protectedCount := 0
+	for i := range list.Items {
+		wt := &list.Items[i]
+		if isRerunWorkflowTemplate(wt) {
+			// Rerun templates have their own deterministic-name GC.
+			continue
+		}
+		regular = append(regular, wt)
+		if _, ok := protected[wt.Name]; ok {
+			protectedCount++
+			logger.Info("Keeping WorkflowTemplate referenced by an execution or CronWorkflow",
+				"name", wt.Name, "lakeWorkflow", lw.Name)
+		}
+	}
+
+	// Newest-first ordering by version timestamp, with CreationTimestamp as
+	// the tie-breaker for legacy/non-versioned names.
+	sort.Slice(regular, func(i, j int) bool {
+		ti := adapter.GetTemplateTimestamp(regular[i].Name)
+		tj := adapter.GetTemplateTimestamp(regular[j].Name)
+		if ti != tj {
+			return ti > tj
+		}
+		return regular[i].CreationTimestamp.After(regular[j].CreationTimestamp.Time)
+	})
+
+	// Keep set = the newest cap regular versions UNION every protected
+	// version. A protected version outside the newest cap is retained even
+	// though it counts beyond the cap: it is still referenced by an in-flight
+	// or rerun execution and must not be deleted.
+	keep := make(map[string]struct{}, maxWorkflowTemplateCount+protectedCount)
+	for i := 0; i < len(regular) && i < maxWorkflowTemplateCount; i++ {
+		keep[regular[i].Name] = struct{}{}
+	}
+	for name := range protected {
+		keep[name] = struct{}{}
+	}
+
+	var evictable []*argowfv1.WorkflowTemplate
+	for _, wt := range regular {
+		if _, ok := keep[wt.Name]; ok {
+			continue
+		}
+		evictable = append(evictable, wt)
+	}
+
+	if len(evictable) == 0 {
+		logger.Info("WorkflowTemplate GC nothing to evict",
+			"lakeWorkflow", lw.Name,
+			"regular", len(regular),
+			"protected", protectedCount,
+			"maxKept", maxWorkflowTemplateCount)
+		return
+	}
+
+	// Evict oldest-first for deterministic behavior/logs. evictable follows
+	// newest-first order; reverse it.
+	for i := len(evictable) - 1; i >= 0; i-- {
+		wt := evictable[i]
 		if err := p.resourceManager.Delete(ctx, wt.Name, lw.Namespace, &argowfv1.WorkflowTemplate{}); err != nil {
+			if errors.IsNotFound(err) {
+				continue
+			}
 			logger.Error(err, "Failed to delete WorkflowTemplate",
 				"name", wt.Name, "lakeWorkflow", lw.Name)
 			continue
@@ -290,7 +358,47 @@ func (p *resourceProcessor) workflowTemplateGC(ctx context.Context, lw *v1alpha1
 			"name", wt.Name, "lakeWorkflow", lw.Name, "timestamp", adapter.GetTemplateTimestamp(wt.Name))
 	}
 	logger.Info("WorkflowTemplate GC completed",
-		"lakeWorkflow", lw.Name, "maxKept", maxWorkflowTemplateCount)
+		"lakeWorkflow", lw.Name,
+		"maxKept", maxWorkflowTemplateCount,
+		"regularKept", len(keep),
+		"protected", protectedCount,
+		"deleted", len(evictable))
+}
+
+// collectReferencedTemplateNames returns the set of WorkflowTemplate names
+// currently referenced by any Workflow instance carrying the LakeFlow label
+// (in-flight and historical executions, including CronWorkflow-spawned and
+// rerun workflows) and by any managed CronWorkflow.
+func (p *resourceProcessor) collectReferencedTemplateNames(ctx context.Context, lw *v1alpha1.LakeFlow) (map[string]struct{}, error) {
+	referenced := make(map[string]struct{})
+
+	workflowList := &argowfv1.WorkflowList{}
+	if err := p.resourceManager.List(ctx, lw.Namespace, workflowList,
+		client.MatchingLabels{v1alpha1.WorkflowNameLabel: lw.Name},
+	); err != nil {
+		return nil, fmt.Errorf("list Workflows for template reference scan: %w", err)
+	}
+	for i := range workflowList.Items {
+		wf := &workflowList.Items[i]
+		if ref := wf.Spec.WorkflowTemplateRef; ref != nil && ref.Name != "" {
+			referenced[ref.Name] = struct{}{}
+		}
+	}
+
+	cronList := &argowfv1.CronWorkflowList{}
+	if err := p.resourceManager.List(ctx, lw.Namespace, cronList,
+		client.MatchingLabels{v1alpha1.WorkflowNameLabel: lw.Name},
+	); err != nil {
+		return nil, fmt.Errorf("list CronWorkflows for template reference scan: %w", err)
+	}
+	for i := range cronList.Items {
+		cron := &cronList.Items[i]
+		if ref := cron.Spec.WorkflowSpec.WorkflowTemplateRef; ref != nil && ref.Name != "" {
+			referenced[ref.Name] = struct{}{}
+		}
+	}
+
+	return referenced, nil
 }
 
 func isRerunWorkflowTemplate(template *argowfv1.WorkflowTemplate) bool {

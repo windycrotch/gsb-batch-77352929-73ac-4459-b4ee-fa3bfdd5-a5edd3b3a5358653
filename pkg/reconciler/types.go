@@ -49,6 +49,11 @@ type ReconcileResult struct {
 	Message       string
 	ResourceNames map[string]string // resource type -> resource name
 	Error         error
+	// Migration carries the trigger-migration convergence report for this
+	// run (CronWorkflow pruning outcome). It is nil for reconciles that did
+	// not run the migration convergence path (e.g. first creation or a
+	// no-change loop without drift).
+	Migration *TriggerMigrationReport
 }
 
 // errorResult builds a ReconcileResult for a failed reconciliation. The message

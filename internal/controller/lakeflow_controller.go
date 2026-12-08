@@ -35,6 +35,7 @@ import (
 	"github.com/pzhenzhou/lakeflow-controller/pkg/rerun"
 	"github.com/pzhenzhou/lakeflow-controller/pkg/status"
 	"github.com/pzhenzhou/lakeflow-controller/pkg/validation"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
@@ -163,7 +164,25 @@ func (r *LakeFlowController) Reconcile(ctx context.Context, req ctrl.Request) (c
 	result, recErr := r.reconciler.Process(ctx, &lakeWorkflow)
 	if recErr != nil {
 		logger.Error(recErr, "Resource reconciliation failed")
-		result = reconciler.NewErrorResult(recErr)
+		if result == nil {
+			result = reconciler.NewErrorResult(recErr)
+		} else {
+			// Preserve the structured result (including the trigger-migration
+			// report) so status conditions carry per-resource diagnostics;
+			// mark the action as Error for the status handler.
+			result.Action = reconciler.ReconcileActionError
+			result.Error = recErr
+			if result.Message == "" {
+				result.Message = recErr.Error()
+			}
+		}
+		// Surface migration cleanup failures as a Kubernetes event too: the
+		// status condition is durable and retry-driven, the event is the
+		// immediate ops signal.
+		if result.Migration != nil && result.Migration.PendingCleanup() && r.EventRecorder != nil {
+			r.EventRecorder.Event(&lakeWorkflow, corev1.EventTypeWarning,
+				"TriggerMigrationCleanupFailed", result.Migration.DiagnosticMessage())
+		}
 	}
 
 	// Apply the reconciliation outcome to the status.

@@ -83,6 +83,14 @@ func NewLakeFlowReconciler(
 // Lakeflow Controller only manages WorkflowTemplate, CronWorkflow, and Workflow resources.
 func (r *reconcilerImpl) Process(ctx context.Context, lw *v1alpha1.LakeFlow) (*ReconcileResult, error) {
 	logger.Info("Starting reconciliation", "lakeflow", lw.Name, "namespace", lw.Namespace)
+
+	// Serialize concurrent Process calls for the same LakeFlow within this
+	// process so a migration window with rapid/concurrent edits cannot
+	// interleave CRUD bursts. Cluster-state convergence (label lists,
+	// canonical names, idempotent apply) is the cross-replica guarantee.
+	unlock := lakeFlowKeyedLocks.Lock(lw.Namespace, lw.Name)
+	defer unlock()
+
 	exists, existingLW, err := r.lakeWorkflowExists(ctx, lw)
 	if err != nil {
 		return errorResult(err, "Failed to check if LakeFlow exists: %v", err), err
@@ -93,29 +101,56 @@ func (r *reconcilerImpl) Process(ctx context.Context, lw *v1alpha1.LakeFlow) (*R
 		return r.createResources(ctx, lw)
 	}
 
-	hasChanges, err := r.hasLakeFlowChanged(lw, existingLW)
+	// Fence against a stale reconcile input: the LakeFlow fetched inside
+	// lakeWorkflowExists is the live cluster object and may already carry a
+	// newer spec than the object this loop started with (concurrent/rapid
+	// edits, overlapping reconciles). Reconcile the live spec so an older
+	// in-flight pass can never leave an older resource set behind.
+	desiredLW := lw
+	if existingLW.Generation > lw.Generation {
+		logger.Info("Reconcile input is stale relative to cluster, using latest LakeFlow spec",
+			"lakeflow", lw.Name,
+			"inputGeneration", lw.Generation,
+			"clusterGeneration", existingLW.Generation)
+		desiredLW = existingLW
+	}
+
+	hasChanges, err := r.hasLakeFlowChanged(desiredLW, existingLW)
 	if err != nil {
 		return errorResult(err, "Failed to detect changes: %v", err), err
 	}
 
 	if !hasChanges {
-		hasChanges, err = r.hasSparkPVCLabelDrift(ctx, lw, existingLW)
+		hasChanges, err = r.hasSparkPVCLabelDrift(ctx, desiredLW, existingLW)
 		if err != nil {
 			return errorResult(err, "Failed to check Spark PVC label drift: %v", err), err
 		}
 	}
 
 	if !hasChanges {
-		logger.Info("No changes detected in LakeFlow spec", "lakeflow", lw.Name)
+		// Generation is observed and labels match, but the actual trigger
+		// resource set may still have drifted (a previous cleanup failed, a
+		// duplicate CronWorkflow exists, or a migration was interrupted).
+		// Detect and converge that drift so the transition is self-healing.
+		triggerDrift, driftErr := r.hasTriggerResourceDrift(ctx, desiredLW)
+		if driftErr != nil {
+			return errorResult(driftErr, "Failed to check trigger resource drift: %v", driftErr), driftErr
+		}
+		if triggerDrift {
+			logger.Info("Trigger resource set drift detected, converging migration", "lakeflow", desiredLW.Name)
+			return r.updateResources(ctx, desiredLW, existingLW)
+		}
+
+		logger.Info("No changes detected in LakeFlow spec", "lakeflow", desiredLW.Name)
 		return &ReconcileResult{
 			Action:        ReconcileActionNoChange,
 			Message:       "No changes detected, resources are up to date",
-			ResourceNames: r.getExistingResourceNames(ctx, lw),
+			ResourceNames: r.getExistingResourceNames(ctx, desiredLW),
 		}, nil
 	}
 
-	logger.Info("Changes detected in LakeFlow, updating resources", "lakeflow", lw.Name)
-	return r.updateResources(ctx, lw, existingLW)
+	logger.Info("Changes detected in LakeFlow, updating resources", "lakeflow", desiredLW.Name)
+	return r.updateResources(ctx, desiredLW, existingLW)
 }
 
 // lakeWorkflowExists checks if this LakeFlow has been processed before.
@@ -370,13 +405,14 @@ func (r *reconcilerImpl) updateResources(ctx context.Context, lw *v1alpha1.LakeF
 		"generation", lw.Generation,
 		"observedGeneration", existingLW.Status.ObservedGeneration)
 
-	// Step 1.5: Clean up resources that are no longer desired after trigger-type migration.
-	if cleanupErr := r.cleanupObsoleteResources(ctx, lw, existingLW); cleanupErr != nil {
-		logger.Error(cleanupErr, "Failed to clean up obsolete resources during trigger migration", "lakeflow", lw.Name)
-		return errorResult(cleanupErr, "Failed to clean up obsolete resources: %v", cleanupErr), cleanupErr
-	}
+	// updateResources ordering is deliberate for trigger migration convergence:
+	// storage infra -> render desired set -> APPLY desired resources first ->
+	// prune obsolete trigger resources -> reference-aware template GC. Applying
+	// first means a later cleanup failure can never roll back (or starve) the
+	// newly created resources; the cleanup report drives status diagnostics
+	// and the next reconciliation retries the remaining deletions.
 
-	// Step 1.6: Ensure storage (StorageClass/PVC) reflects the (possibly updated)
+	// Step 1: Ensure storage (StorageClass/PVC) reflects the (possibly updated)
 	// spec before the Argo resources that reference it are updated.
 	if infraErr := r.applyInfra(ctx, lw); infraErr != nil {
 		logger.Error(infraErr, "Failed to provision storage during update", "lakeflow", lw.Name)
@@ -390,7 +426,9 @@ func (r *reconcilerImpl) updateResources(ctx context.Context, lw *v1alpha1.LakeF
 		return errorResult(convertErr, "Failed to convert LakeFlow to Argo resources: %v", convertErr), convertErr
 	}
 
-	// Step 3: Process the resource update (creates new template, updates CronWorkflow)
+	// Step 3: Apply the desired resource set (creates the new versioned
+	// WorkflowTemplate; creates/updates the canonical CronWorkflow for
+	// schedule triggers).
 	result, err := r.processor.processResource(ctx, ResourceActionUpdated, lw, argoResources, r.processor.updateArgoResource)
 	if err != nil {
 		logger.Error(err, "Failed to process resource update",
@@ -398,21 +436,51 @@ func (r *reconcilerImpl) updateResources(ctx context.Context, lw *v1alpha1.LakeF
 			"oldTemplate", oldTemplateName)
 		return result, err
 	}
+	if result == nil {
+		result = &ReconcileResult{ResourceNames: make(map[string]string)}
+	}
+	if result.ResourceNames == nil {
+		result.ResourceNames = make(map[string]string)
+	}
 
-	// Step 4: Log template versioning (old templates are NOT deleted to preserve history/audit trail)
+	// Step 4: Converge the trigger resource set — delete CronWorkflows that
+	// belong to the previous trigger type (or stale duplicates). The report
+	// carries per-resource failures for status diagnostics and retry.
+	migrationReport, cleanupErr := r.pruneObsoleteCronWorkflows(ctx, lw, existingLW)
+	result.Migration = migrationReport
+
+	// Step 5: Enforce the WorkflowTemplate version cap with reference
+	// protection. The create path already GCs after each new template; run an
+	// explicit reference-aware pass here so the cap is enforced once the
+	// desired trigger resources (CronWorkflow refs) have settled.
+	r.processor.workflowTemplateGC(ctx, lw)
+
+	// Step 6: Log template versioning (old templates are retained up to the
+	// cap and whenever still referenced by in-flight/rerun executions).
 	newTemplateName := ""
-	if result.ResourceNames != nil {
-		if name, ok := result.ResourceNames["WorkflowTemplate"]; ok {
-			newTemplateName = name
-		}
+	if name, ok := result.ResourceNames["WorkflowTemplate"]; ok {
+		newTemplateName = name
 	}
 
 	if oldTemplateName != "" && newTemplateName != "" && oldTemplateName != newTemplateName {
-		logger.Info("WorkflowTemplate version updated (old template preserved for history)",
+		logger.Info("WorkflowTemplate version updated (old template retained per GC policy)",
 			"lakeflow", lw.Name,
 			"oldTemplate", oldTemplateName,
 			"newTemplate", newTemplateName,
-			"note", "Old templates are kept for execution history and audit purposes")
+			"note", "Old templates are kept for in-flight execution and rerun references, bounded by the version cap")
+	}
+
+	if cleanupErr != nil {
+		// Desired resources are already applied; return the cleanup error so
+		// the controller persists a diagnosable condition and requeues. The
+		// next reconciliation repeats the idempotent apply and retries the
+		// remaining deletions.
+		logger.Error(cleanupErr, "Trigger migration cleanup did not fully converge",
+			"lakeflow", lw.Name)
+		result.Action = ReconcileActionError
+		result.Error = cleanupErr
+		result.Message = cleanupErr.Error()
+		return result, cleanupErr
 	}
 
 	return result, nil
@@ -431,6 +499,11 @@ func determineTriggerClass(trigger v1alpha1.Trigger) workflowTriggerClass {
 // cleanupObsoleteResources deletes Argo resources that belong to the previous trigger type
 // but are no longer needed after a trigger-type migration.
 //
+// It is the status-driven entry point kept for direct callers/tests; the full
+// list-based convergence (duplicate CronWorkflows, failure reports and retry
+// diagnostics) lives in pruneObsoleteCronWorkflows, which updateResources calls
+// AFTER applying the desired resources.
+//
 // IMPORTANT: We detect the previous trigger type from **status fields**, NOT from
 // existingLW.Spec. Both lw and existingLW are fetched from the API server AFTER
 // the user's spec update, so their Spec is identical. The status, however, still
@@ -438,36 +511,8 @@ func determineTriggerClass(trigger v1alpha1.Trigger) workflowTriggerClass {
 //   - status.cronWorkflow != "" → was previously scheduled
 //   - status.workflowName != "" → was previously immediate/dependency
 func (r *reconcilerImpl) cleanupObsoleteResources(ctx context.Context, desiredLW *v1alpha1.LakeFlow, existingLW *v1alpha1.LakeFlow) error {
-	newTriggerClass := determineTriggerClass(desiredLW.Spec.WorkflowTrigger)
-	wasPreviouslyScheduled := existingLW.Status.CronWorkflow != ""
-
-	// Leaving schedule mode: delete the old CronWorkflow to avoid stale scheduled executions.
-	if wasPreviouslyScheduled && newTriggerClass != triggerClassSchedule {
-		cronWorkflowName := existingLW.Status.CronWorkflow
-
-		logger.Info("Trigger migration leaves schedule mode, deleting obsolete CronWorkflow",
-			"lakeflow", desiredLW.Name,
-			"namespace", desiredLW.Namespace,
-			"newTriggerClass", newTriggerClass,
-			"cronWorkflow", cronWorkflowName)
-
-		cronWf := &argowfv1.CronWorkflow{}
-		if err := r.resourceManager.Delete(ctx, cronWorkflowName, desiredLW.Namespace, cronWf); err != nil {
-			if errors.IsNotFound(err) {
-				logger.Info("Obsolete CronWorkflow already removed, continuing reconciliation",
-					"cronWorkflow", cronWorkflowName,
-					"lakeflow", desiredLW.Name)
-				return nil
-			}
-			return fmt.Errorf("failed to delete obsolete CronWorkflow %s: %w", cronWorkflowName, err)
-		}
-
-		logger.Info("Deleted obsolete CronWorkflow after trigger migration",
-			"cronWorkflow", cronWorkflowName,
-			"lakeflow", desiredLW.Name)
-	}
-
-	return nil
+	_, err := r.pruneObsoleteCronWorkflows(ctx, desiredLW, existingLW)
+	return err
 }
 
 // getExistingResourceNames retrieves the names of existing resources for status tracking

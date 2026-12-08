@@ -543,6 +543,16 @@ func (h *reconcileStateHandler) syncCronWorkflowStatus(ctx context.Context, lw *
 
 // UpdateReconciliationStatus updates the status based on reconciliation results
 func (h *reconcileStateHandler) UpdateReconciliationStatus(ctx context.Context, lw *v1alpha1.LakeFlow, result *reconciler.ReconcileResult) error {
+	// Record trigger-migration convergence diagnostics first, including the
+	// error path where the report carries cleanup failures. This keeps
+	// diagnosable migration state in status even when ObservedGeneration is
+	// intentionally not advanced.
+	var migrationReport *reconciler.TriggerMigrationReport
+	if result != nil {
+		migrationReport = result.Migration
+	}
+	updateTriggerMigrationCondition(lw, migrationReport)
+
 	switch result.Action {
 	case reconciler.ReconcileActionCreated:
 		updateCondition(lw, string(v1alpha1.ConditionTypeArgoResourceCreated), corev1.ConditionTrue, ReasonResourcesCreated, result.Message)

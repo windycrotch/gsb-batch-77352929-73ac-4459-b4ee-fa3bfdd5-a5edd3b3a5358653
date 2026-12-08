@@ -44,9 +44,15 @@ const (
 	ConditionTypeDependenciesEvaluated WorkflowConditionType = "DependenciesEvaluated"
 	ConditionTypeConverted             WorkflowConditionType = "Converted"
 	ConditionTypeArgoResourceCreated   WorkflowConditionType = "ArgoResourceCreated"
-	ConditionTypeParallelismEvaluated  WorkflowConditionType = "ParallelismEvaluated"
-	ConditionTypePolicyActive          WorkflowConditionType = "ParallelismPolicyActive"
-	ConditionTypeUsageUpdated          WorkflowConditionType = "UsageUpdated"
+	// ConditionTypeTriggerMigration records trigger-type migration convergence:
+	// True with a convergence message when the underlying trigger resource set
+	// matches the spec; False with per-resource diagnostics when obsolete
+	// trigger resources could not be deleted and the next reconciliation must
+	// keep retrying.
+	ConditionTypeTriggerMigration     WorkflowConditionType = "TriggerMigration"
+	ConditionTypeParallelismEvaluated WorkflowConditionType = "ParallelismEvaluated"
+	ConditionTypePolicyActive         WorkflowConditionType = "ParallelismPolicyActive"
+	ConditionTypeUsageUpdated         WorkflowConditionType = "UsageUpdated"
 )
 
 const (
