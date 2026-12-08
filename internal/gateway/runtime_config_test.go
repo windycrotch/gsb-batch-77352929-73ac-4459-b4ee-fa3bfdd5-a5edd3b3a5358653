@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -69,8 +70,14 @@ func TestRuntimeConfigAPIIsAuthenticatedValidatedAndPrivate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if info.Mode().Perm() != 0o600 {
+	// Unix modes are enforced exactly; Windows reports synthetic permission
+	// bits (0666 for a writable file) because NTFS ACLs are not mapped into
+	// FileMode.Perm by the Go standard library.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
 		t.Fatalf("runtime config mode=%o, want 600", info.Mode().Perm())
+	}
+	if runtime.GOOS == "windows" && info.Mode().Perm()&0o200 == 0 {
+		t.Fatalf("runtime config is not writable: mode=%o", info.Mode().Perm())
 	}
 	if _, err := os.Stat(gateway.cfg.RuntimeConfigPath + ".backup"); err != nil {
 		t.Fatal(err)
