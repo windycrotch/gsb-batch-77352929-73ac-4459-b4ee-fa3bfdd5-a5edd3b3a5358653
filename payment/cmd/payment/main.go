@@ -45,5 +45,5 @@ func main() {
 	dodoClient := internal.NewDodoClient(config.DodoAPIKEY, config.DodoTestMode)
 	service := internal.NewPaymentService(dodoClient, repository)
 
-	log.Fatal(internal.StartServers(service, consumer, config.OrderServiceURL, config.GrpcPort, config.WebhookPort))
+	log.Fatal(internal.StartServers(service, consumer, repository, config.OrderServiceURL, config.GrpcPort, config.WebhookPort))
 }

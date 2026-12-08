@@ -224,6 +224,36 @@ mutation {
 }
 ```
 
+## 🛡️ Payment Callback Convergence (Idempotency & Recovery)
+
+The payment → order callback path now closes the loop with an idempotent
+ledger, bounded wait-and-attach for early callbacks, terminal-state immutability
+and an outbox-backed retry dispatcher that catches up after order-service
+outages. The design, the A1–A8 boundary mapping and the wiring are documented in
+[`PAYMENT_CALLBACK_CONVERGENCE.md`](./PAYMENT_CALLBACK_CONVERGENCE.md).
+
+A dependency-free, repeatable local sample constructs duplicate, out-of-order,
+callback-before-order, downstream-outage/recovery, the 200-callback / ~30%
+duplicate latency budget and the pending-cap/TTL flood scenarios:
+
+```bash
+go run ./cmd/callbackdemo -runs=3
+
+# One-command acceptance gate (the exact toolchain probes + sample):
+bash scripts/run-callback-checks.sh        # Windows: scripts\run-callback-checks.ps1
+```
+
+The hard-boundary probes are:
+
+```bash
+go test ./payment/... ./order/... -run TestPaymentCallback -count=5
+go test ./payment/... -run TestConcurrentCallbacks -race -count=3
+go test ./payment/... -bench BenchmarkCallbackThroughput -benchtime=200x -count=3
+go test ./order/... -run TestDownstreamRecovery -count=3
+```
+
+---
+
 ## 🤝 Contributing
 We welcome contributions! To contribute:
 

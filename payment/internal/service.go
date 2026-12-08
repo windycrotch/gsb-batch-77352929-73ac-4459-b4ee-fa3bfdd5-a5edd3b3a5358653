@@ -32,6 +32,11 @@ type Service interface {
 	) (checkoutURL string, err error)
 
 	HandlePaymentWebhook(ctx context.Context, w http.ResponseWriter, r *http.Request) (*models.Transaction, error)
+
+	// ParsePaymentWebhook verifies and decodes a provider callback without
+	// persisting it. The convergent webhook handler pairs it with the
+	// idempotent CallbackPipeline (effective record + outbox delivery).
+	ParsePaymentWebhook(ctx context.Context, w http.ResponseWriter, r *http.Request) (*models.Transaction, error)
 }
 
 type paymentService struct {
@@ -161,7 +166,7 @@ func (d *paymentService) FindOrCreateCustomer(ctx context.Context, userId uint64
 }
 
 func (d *paymentService) HandlePaymentWebhook(ctx context.Context, w http.ResponseWriter, r *http.Request) (*models.Transaction, error) {
-	updatedTransaction, err := d.client.HandleWebhook(w, r)
+	updatedTransaction, err := d.ParsePaymentWebhook(ctx, w, r)
 	if err != nil {
 		return nil, err
 	}
@@ -172,4 +177,10 @@ func (d *paymentService) HandlePaymentWebhook(ctx context.Context, w http.Respon
 	}
 
 	return updatedTransaction, nil
+}
+
+// ParsePaymentWebhook delegates signature verification and payload decoding to
+// the payment client. It performs no persistence.
+func (d *paymentService) ParsePaymentWebhook(ctx context.Context, w http.ResponseWriter, r *http.Request) (*models.Transaction, error) {
+	return d.client.HandleWebhook(w, r)
 }

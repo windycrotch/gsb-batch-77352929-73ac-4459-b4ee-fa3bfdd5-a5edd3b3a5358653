@@ -217,7 +217,9 @@ func (d *dodoClient) HandleWebhook(w http.ResponseWriter, r *http.Request) (*mod
 		log.Printf("Unhandled webhook event type: %s", payload.Type)
 	}
 
-	// Return a 200 OK to acknowledge receipt of the webhook
-	w.WriteHeader(http.StatusOK)
+	// The final HTTP status is written by the webhook handler after the
+	// idempotent pipeline has accepted the callback (200 with a stable ack,
+	// or 5xx so the provider retries). Parsing itself only writes error
+	// responses above.
 	return transaction, nil
 }

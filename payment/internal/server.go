@@ -16,7 +16,7 @@ import (
 )
 
 // StartServers runs both gRPC and HTTP webhook servers concurrently
-func StartServers(service Service, consumer sarama.Consumer, orderURL string, grpcPort, webhookPort int) error {
+func StartServers(service Service, consumer sarama.Consumer, repository Repository, orderURL string, grpcPort, webhookPort int) error {
 	var wg sync.WaitGroup
 	errCh := make(chan error, 3)
 
@@ -46,7 +46,7 @@ func StartServers(service Service, consumer sarama.Consumer, orderURL string, gr
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if err := listenWebhook(service, orderURL, webhookPort); err != nil {
+		if err := listenWebhook(service, repository, orderURL, webhookPort); err != nil {
 			errCh <- fmt.Errorf("webhook server error: %w", err)
 		}
 	}()
@@ -83,16 +83,26 @@ func ListenGRPC(service Service, orderURL string, port int) error {
 	return serv.Serve(lis)
 }
 
-func listenWebhook(service Service, orderURL string, port int) error {
+func listenWebhook(service Service, repository Repository, orderURL string, port int) error {
 	orderClient, err := order.NewClient(orderURL)
 	if err != nil {
 		return err
 	}
 	defer orderClient.Close()
 
+	// The convergence pipeline owns idempotent accounting, bounded
+	// wait-and-attach and recoverable outbox delivery to the order service.
+	pipeline := NewCallbackPipeline(repository, orderClient)
+	defer func() {
+		if err := pipeline.Close(); err != nil {
+			log.Printf("callback pipeline close error: %v", err)
+		}
+	}()
+
 	webhookServer := &WebhookServer{
 		service:     service,
 		orderClient: orderClient,
+		pipeline:    pipeline,
 	}
 
 	mux := http.NewServeMux()
@@ -103,6 +113,6 @@ func listenWebhook(service Service, orderURL string, port int) error {
 		Handler: mux,
 	}
 
-	log.Printf("Webhook server listening on port %d", port)
+	log.Printf("Webhook server listening on port %d (idempotent convergence pipeline enabled)", port)
 	return server.ListenAndServe()
 }

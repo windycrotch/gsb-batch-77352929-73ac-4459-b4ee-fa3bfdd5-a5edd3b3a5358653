@@ -14,6 +14,7 @@ import (
 
 func main() {
 	var repository internal.Repository
+	var db *gorm.DB
 
 	producer, err := sarama.NewAsyncProducer([]string{config.BootstrapServers}, nil)
 	if err != nil {
@@ -27,9 +28,10 @@ func main() {
 	}(producer)
 
 	retry.ForeverSleep(2*time.Second, func(_ int) (err error) {
-		db, err := gorm.Open(postgres.Open(config.DatabaseUrl), &gorm.Config{})
+		db, err = gorm.Open(postgres.Open(config.DatabaseUrl), &gorm.Config{})
 		if err != nil {
 			log.Println(err)
+			return err
 		}
 		repository, err = internal.NewPostgresRepository(db)
 		if err != nil {
@@ -40,5 +42,8 @@ func main() {
 	defer repository.Close()
 	log.Println("Listening on port 8080...")
 	service := internal.NewOrderService(repository, producer)
-	log.Fatal(internal.ListenGRPC(service, config.AccountUrl, config.ProductUrl, 8080))
+
+	// Terminal-guarded payment status reconciliation over the orders table.
+	reconciler := internal.NewPaymentStatusReconciler(internal.NewGormOrderStatusStore(db))
+	log.Fatal(internal.ListenGRPCWithReconciler(service, config.AccountUrl, config.ProductUrl, 8080, reconciler))
 }

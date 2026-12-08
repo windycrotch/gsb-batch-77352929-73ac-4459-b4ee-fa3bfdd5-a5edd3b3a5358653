@@ -11,8 +11,11 @@ import (
 	"github.com/rasadov/EcommerceAPI/order/models"
 	"github.com/rasadov/EcommerceAPI/order/proto/pb"
 	product "github.com/rasadov/EcommerceAPI/product/client"
+	"github.com/rasadov/EcommerceAPI/settlement"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/reflection"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/emptypb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
@@ -22,9 +25,17 @@ type grpcServer struct {
 	service       Service
 	accountClient *account.Client
 	productClient *product.Client
+	reconciler    *PaymentStatusReconciler
 }
 
 func ListenGRPC(service Service, accountURL string, productURL string, port int) error {
+	return ListenGRPCWithReconciler(service, accountURL, productURL, port, nil)
+}
+
+// ListenGRPCWithReconciler starts the order gRPC server with the terminal-guarded
+// payment status reconciler. When reconciler is nil the server keeps the
+// original blind repository update path.
+func ListenGRPCWithReconciler(service Service, accountURL string, productURL string, port int, reconciler *PaymentStatusReconciler) error {
 	accountClient, err := account.NewClient(accountURL)
 	if err != nil {
 		return err
@@ -49,6 +60,7 @@ func ListenGRPC(service Service, accountURL string, productURL string, port int)
 		service,
 		accountClient,
 		productClient,
+		reconciler,
 	})
 	reflection.Register(serv)
 
@@ -186,6 +198,27 @@ func (server *grpcServer) GetOrdersForAccount(ctx context.Context, request *wrap
 }
 
 func (server *grpcServer) UpdateOrderStatus(ctx context.Context, request *pb.UpdateOrderStatusRequest) (*emptypb.Empty, error) {
+	if server.reconciler != nil {
+		result, err := server.reconciler.ApplyStatus(ctx, request.OrderId, request.Status)
+		if err != nil {
+			log.Println("Error reconciling order payment status", err)
+			return nil, err
+		}
+		switch result.Outcome {
+		case settlement.ApplyNotFound:
+			// The order row is not visible yet. The payment pipeline parks the
+			// callback for wait-and-attach and retries; returning NotFound is
+			// the protocol signal that triggers it (not a permanent failure).
+			return nil, status.Errorf(codes.NotFound, "order %d not found", request.OrderId)
+		case settlement.ApplyTerminalLocked:
+			log.Printf("Suppressed terminal-state regression for order %d: incoming=%q current=%s",
+				request.OrderId, request.Status, result.Current)
+		case settlement.ApplyAlreadyCurrent:
+			// Idempotent redelivery of an already-converged status: acknowledge.
+		}
+		return &emptypb.Empty{}, nil
+	}
+
 	err := server.service.UpdateOrderPaymentStatus(ctx, request.OrderId, request.Status)
 
 	if err != nil {
