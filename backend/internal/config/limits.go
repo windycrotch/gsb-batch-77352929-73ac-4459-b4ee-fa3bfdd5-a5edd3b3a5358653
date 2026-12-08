@@ -524,8 +524,28 @@ const (
 	// IdleTimeout bounds a kept-alive connection between requests.
 	IdleTimeout = 120 * time.Second
 
-	// ShutdownTimeout bounds graceful shutdown.
+	// ShutdownTimeout bounds graceful HTTP shutdown when no tighter budget
+	// applies. The realtime link uses ShutdownHTTPDrain below so an open event
+	// stream cannot spend the whole stop budget on a stuck writer.
 	ShutdownTimeout = 10 * time.Second
+
+	// ShutdownStreamBudget is the allowed time from the stop signal for every
+	// open /api/events stream to end. The streams are signalled directly —
+	// the request context is canceled and the subscriber channels closed — so
+	// healthy connections finish in milliseconds; this is the acceptance
+	// bound (2s), not a pacing interval.
+	ShutdownStreamBudget = 2 * time.Second
+
+	// ShutdownHTTPDrain bounds http.Server.Shutdown after the streams have
+	// been signalled. A handler blocked writing to a dead client is released
+	// by the per-write deadline, and if the drain still has not finished the
+	// server is force-closed. Kept inside ShutdownTotalBudget.
+	ShutdownHTTPDrain = 2 * time.Second
+
+	// ShutdownTotalBudget is the end-to-end deadline from the stop signal to
+	// the process being gone. The queue is persisted before worker wind-down,
+	// so the critical state write is not waiting on this budget.
+	ShutdownTotalBudget = 5 * time.Second
 
 	// IdleExitAfter is how long a bare run keeps going once it has nothing
 	// to download and nothing is watching it. Long enough to survive a

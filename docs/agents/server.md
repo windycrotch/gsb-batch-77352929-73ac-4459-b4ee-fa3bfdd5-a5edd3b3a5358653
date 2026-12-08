@@ -163,13 +163,49 @@ with
 
 ## Shutdown
 
-**Shutdown ordering matters.** `http.Server.Shutdown` waits for in-flight
-requests and does *not* cancel their contexts, so an open SSE stream holds it
-until the deadline. `main.go` calls `manager.Close()` **before**
-`srv.Shutdown()`; the manager closes subscriber channels, which ends the
-streams. `Manager.Close` is idempotent, so the `defer` stays safe. What
-`Close` saves, and why it saves before stopping, is in
-[download.md](download.md).
+**Shutdown ordering matters, and the stop state has to be observable at once.**
+`http.Server.Shutdown` waits for in-flight requests and does *not* cancel their
+contexts, so an open SSE stream holds it until the deadline. The sequence the
+process uses lives in `Server.Shutdown` (`internal/server/shutdown.go`) and is
+the same entry point the acceptance tests drive over real TCP connections:
+
+1. `Server.BeginShutdown` runs once: the atomic shutdown flag flips
+   `/api/health` to `503` (`shutting_down`), the server's `BaseContext` (the
+   parent of every request context) is canceled, and
+   `Manager.CloseSubscribers` closes every subscriber channel. The SSE
+   handlers therefore leave their `select` from either `r.Context().Done()` or
+   the closed channel — streams end well inside the 2s stream budget, not
+   after the manager's worker wind-down.
+2. `http.Server.Shutdown` drains for `config.ShutdownHTTPDrain` (2s). A handler
+   blocked on a write to a dead client is bounded by `SSEWriteTimeout`; if the
+   drain still expires the server is `Close`d to force the connections down.
+3. `Manager.Close` does the final queue persistence **before** `m.stop()` and
+   `wg.Wait`, so committed jobs are saved (in-flight rows are recorded as
+   queued, the honest resumable state) even if workers take time to unwind.
+
+`Manager.Close` and `CloseSubscribers` are both idempotent (`sync.Once` plus
+map-membership-guarded channel closes), so repeated signals, the deferred
+`manager.Close` in `main.go` and concurrent shutdown calls neither block nor
+panic. The whole sequence is budgeted by `config.ShutdownTotalBudget` (5s).
+The signal set is platform-specific (`signals_unix.go` /
+`signals_windows.go`); on Windows `os.Interrupt` covers both Ctrl-C and
+Ctrl-Break.
+
+The acceptance contract A1–A8 is executable in
+`internal/server/acceptance_test.go` (`go test ./internal/server -run
+TestAcceptance -race`): real listeners and real HTTP SSE clients for
+reconnect snapshots, one-leave isolation, a socket-stuck reader, idle
+recovery, shutdown timing/persistence and the 50-subscriber/20-changes-per-
+second push latency. `cmd/ssebench` is the repeated in-process load tool: it
+reports push P50/P95/P99 on the broadcast path and the process resident-set
+growth against an idle baseline. `cmd/sseprobe` goes one step further and
+drives a **built heapleach binary** as a child over real HTTP — phased RSS
+(idle / 50 streams / load peak / settled), the 20-changes/s driver, and the
+platform stop signal (Ctrl-Break on Windows, SIGTERM to the process group on
+Unix) with health-transition, stream-end and process-exit timing; it exits
+non-zero when the 2s stream / 5s process / 64 MiB settled-memory budgets are
+missed. Stretch the windows with `-duration`/`-rounds` or the test's
+`HEAPLEACH_ACCEPTANCE_LOAD_SECONDS`.
 
 ## Headless mode
 

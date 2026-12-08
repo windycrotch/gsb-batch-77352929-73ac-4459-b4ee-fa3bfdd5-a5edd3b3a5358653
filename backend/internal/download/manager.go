@@ -137,8 +137,18 @@ type Manager struct {
 	subsMu sync.Mutex
 	// subs records whether each stream needs a complete snapshot.
 	subs      map[chan []byte]*subscriber
-	closed    bool // set under subsMu by Close; a late Subscribe is answered closed
+	closed    bool // set under subsMu by CloseSubscribers; a late Subscribe is answered closed
 	closeOnce sync.Once
+	// subCloseOnce makes CloseSubscribers idempotent independently of Close:
+	// shutdown releases the streams first and saves/closes the manager after.
+	subCloseOnce sync.Once
+
+	// pushObserver, when installed, observes the server-side processing time
+	// of each broadcast frame (snapshot build, patch diff, encode and the
+	// non-blocking fan-out to subscriber channels). The real-connection load
+	// acceptance installs one to enforce the push latency budget; production
+	// leaves it nil. It is invoked from the single broadcaster goroutine.
+	pushObserver atomic.Value // PushObserver
 
 	// hostCount is how many extractors the registry holds, fixed at
 	// construction. It rides in every snapshot, and asking the registry to
@@ -244,6 +254,13 @@ func (m *Manager) Start() {
 // can both defer it and call it explicitly at the right moment.
 func (m *Manager) Close() {
 	m.closeOnce.Do(func() {
+		// Release every event stream before anything else. The shutdown
+		// budget is measured from the signal, while the queue save and the
+		// worker wind-down below can take their own time on a busy process;
+		// an open page must not wait for them. CloseSubscribers is idempotent
+		// and also answers later Subscribes with an already-closed channel.
+		m.CloseSubscribers()
+
 		m.settingsMu.Lock()
 		// Before the cancellation, not after it. Stopping cancels every
 		// transfer in flight, and a worker winding down marks its item
@@ -275,14 +292,6 @@ func (m *Manager) Close() {
 				m.log.Warn("close proxy database", "err", err)
 			}
 		}
-
-		m.subsMu.Lock()
-		m.closed = true
-		for ch := range m.subs {
-			close(ch)
-			delete(m.subs, ch)
-		}
-		m.subsMu.Unlock()
 	})
 }
 

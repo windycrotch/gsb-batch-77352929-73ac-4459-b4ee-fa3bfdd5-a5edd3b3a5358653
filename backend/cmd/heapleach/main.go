@@ -18,7 +18,6 @@ import (
 	"os/signal"
 	"runtime"
 	"strings"
-	"syscall"
 	"time"
 
 	"golang.org/x/term"
@@ -79,9 +78,12 @@ func run() error {
 		defer stopProfiler()
 	}
 
-	// Signals are handled the same either way: the manager is closed, and
-	// partial files stay on disk for the next run to resume.
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	// Signals are handled the same either way: the server's shutdown
+	// coordinator (or the headless run's context) closes the manager, and
+	// partial files stay on disk for the next run to resume. The signal set
+	// is platform-specific: Windows consoles deliver Ctrl-Break as SIGBREAK,
+	// which a service/console stop uses where POSIX uses SIGTERM.
+	ctx, stop := signal.NotifyContext(context.Background(), shutdownSignals()...)
 	defer stop()
 
 	client := httpx.New(cfg.UserAgent, cfg.AcceptLanguage(), cfg.MaxRetries, cfg.Timeout)
@@ -140,8 +142,11 @@ func run() error {
 
 	api := server.New(cfg, manager, log, assets, history)
 	srv := &http.Server{
-		Addr:              cfg.Addr,
-		Handler:           api.Handler(),
+		Addr:    cfg.Addr,
+		Handler: api.Handler(),
+		// Canceled by Server.BeginShutdown so SSE streams leave their select
+		// as soon as the stop signal is acted on.
+		BaseContext:       api.BaseContext(),
 		ReadHeaderTimeout: config.ReadHeaderTimeout,
 		ReadTimeout:       config.RequestTimeout,
 		WriteTimeout:      config.RequestTimeout,
@@ -189,18 +194,19 @@ func run() error {
 		log.Info("nothing left to download and no browser watching; exiting")
 	}
 
-	// Stop the manager first. http.Server.Shutdown waits for in-flight
-	// requests, and it does not cancel their contexts — so the long-lived
-	// /api/events streams would keep it waiting until the deadline. Closing
-	// the manager ends those streams (and aborts transfers, whose .part
-	// files stay on disk for the next run to resume).
-	manager.Close()
-
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), config.ShutdownTimeout)
-	defer cancel()
-	if err := srv.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("shutdown: %w", err)
-	}
+	// Converge the realtime link and the process within the stop budget.
+	// api.Shutdown begins the stop state first — /api/health flips to
+	// unavailable, every request context is canceled and the manager closes
+	// its subscriber channels, so open SSE streams end within the stream
+	// budget instead of holding http.Server.Shutdown until its deadline.
+	// The HTTP drain is bounded and a stuck writer's connection is force
+	// closed; only then does Manager.Close persist the queue and stop workers
+	// (the final save happens before the worker wait, so submitted jobs are
+	// not lost or rolled back). Manager.Close is idempotent, so the deferred
+	// Close below stays safe on every return path.
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), config.ShutdownTotalBudget)
+	defer cancelShutdown()
+	api.Shutdown(shutdownCtx, srv)
 	return nil
 }
 

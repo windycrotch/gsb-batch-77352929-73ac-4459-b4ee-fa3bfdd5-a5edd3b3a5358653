@@ -6,11 +6,13 @@ package server
 
 import (
 	"bytes"
+	"context"
 	"io/fs"
 	"log/slog"
 	"net/http"
 	"path"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -39,11 +41,31 @@ type Server struct {
 	// nobody is sitting at, so the request time is what proves recency.
 	lastSeen atomic.Int64
 	streams  atomic.Int64
+
+	// Shutdown coordination. shutdown flips /api/health to unavailable;
+	// shutdownCtx is the BaseContext every request derives from, so canceling
+	// it at stop makes the SSE handlers leave their select at once —
+	// http.Server.Shutdown deliberately does not cancel request contexts.
+	shutdown       atomic.Bool
+	shutdownOnce   sync.Once
+	shutdownDone   chan struct{}
+	shutdownCtx    context.Context
+	shutdownCancel context.CancelFunc
 }
 
 // New builds the HTTP handler set.
 func New(cfg *config.Config, mgr *download.Manager, log *slog.Logger, assets fs.FS, logs *logstore.Buffer) *Server {
-	s := &Server{cfg: cfg, mgr: mgr, log: log, logs: logs, static: spaHandler(assets)}
+	shutdownCtx, shutdownCancel := context.WithCancel(context.Background())
+	s := &Server{
+		cfg:            cfg,
+		mgr:            mgr,
+		log:            log,
+		logs:           logs,
+		static:         spaHandler(assets),
+		shutdownDone:   make(chan struct{}),
+		shutdownCtx:    shutdownCtx,
+		shutdownCancel: shutdownCancel,
+	}
 	// Counted from startup rather than from zero, so a process that is
 	// never visited still gets its full grace period before deciding
 	// nobody is coming.

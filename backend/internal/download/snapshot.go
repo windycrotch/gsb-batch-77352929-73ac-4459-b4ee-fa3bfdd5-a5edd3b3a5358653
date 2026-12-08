@@ -66,6 +66,44 @@ func (m *Manager) snapshotLocked() Snapshot {
 // because another subscriber's initial snapshot advanced the shared baseline.
 type subscriber struct{ stale bool }
 
+// PushObserver receives the processing cost of one broadcast frame, measured
+// inside the push path from snapshot construction through the subscriber
+// hand-off. The load acceptance harness uses it for the P95/P99 push budget.
+type PushObserver func(elapsed time.Duration)
+
+// SetPushObserver installs (or removes, with nil) the frame timing observer.
+// Call before traffic starts; the observer is invoked from the broadcaster.
+func (m *Manager) SetPushObserver(o PushObserver) {
+	m.pushObserver.Store(any(o))
+}
+
+func (m *Manager) observePush(elapsed time.Duration) {
+	if v := m.pushObserver.Load(); v != nil {
+		if o, ok := v.(PushObserver); ok && o != nil {
+			o(elapsed)
+		}
+	}
+}
+
+// CloseSubscribers ends every open event channel at once and marks the hub
+// closed, so a Subscribe arriving afterwards is answered with a closed
+// channel and no initial frame. It is the first act of Manager.Close and is
+// also safe to call on its own when the HTTP layer begins shutting down while
+// the manager is still saving the queue. Idempotent; never closes a channel
+// twice because every close and map deletion happens under subsMu and the
+// per-stream unsubscribe re-checks map membership.
+func (m *Manager) CloseSubscribers() {
+	m.subCloseOnce.Do(func() {
+		m.subsMu.Lock()
+		m.closed = true
+		for ch := range m.subs {
+			close(ch)
+			delete(m.subs, ch)
+		}
+		m.subsMu.Unlock()
+	})
+}
+
 // Subscribe registers for state snapshots and hands back the whole of the
 // current one to send first.
 // A subscriber arriving after Close gets an already closed channel.
@@ -376,12 +414,14 @@ func (m *Manager) patchLocked(snap Snapshot) Snapshot {
 // this older patch after it — rolling rows back, with every later patch a
 // diff against the newer state, so they would stay rolled back.
 func (m *Manager) frameLocked() {
+	start := time.Now()
 	snap := m.snapshotLocked()
 	patch := m.patchLocked(snap)
 	m.subsMu.Lock()
 	m.mu.Unlock()
 	defer m.subsMu.Unlock()
 	m.publishLocked(snap, patch)
+	m.observePush(time.Since(start))
 }
 
 // nudge asks for a frame now rather than on the next beat. For the user's

@@ -19,6 +19,17 @@ import (
 
 // handleHealth is a liveness probe for container orchestration.
 func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
+	// Once the stop sequence has begun the process is draining: report
+	// unavailable immediately so a deployer or load balancer stops sending
+	// new work, while the event streams finish. The version stays in the body
+	// so a deploy tool can still identify the build.
+	if s.shutdown.Load() {
+		writeJSON(w, http.StatusServiceUnavailable, map[string]string{
+			"status":  "shutting_down",
+			"version": s.cfg.Version,
+		})
+		return
+	}
 	// The version lets a deploy tool confirm that the process answering is
 	// the build it just started, not the one it replaced.
 	writeJSON(w, http.StatusOK, map[string]string{"status": "ok", "version": s.cfg.Version})

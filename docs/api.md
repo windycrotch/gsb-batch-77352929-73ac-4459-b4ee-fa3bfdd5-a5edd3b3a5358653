@@ -6,7 +6,7 @@ The API has no authentication. Read [network access and trust](usage.md#network-
 
 | Method | Path | Purpose |
 |---|---|---|
-| `GET` | `/api/health` | Liveness. |
+| `GET` | `/api/health` | Liveness with the build `version`; answers `503 {"status":"shutting_down"}` as soon as the process begins its shutdown sequence. |
 | `GET` | `/api/state` | Current snapshot. |
 | `GET` | `/api/events` | Complete initial snapshot, then item patches; missed updates are replaced with a complete snapshot. |
 | `GET` | `/api/logs` | Recent service logs. Pass the returned `session` and `next` as `session` and `after` for new entries; `reset` replaces prior history after a restart or retention gap. |
