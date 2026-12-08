@@ -564,13 +564,13 @@ func TestRemediationJobReconciler_MaxConcurrentJobs_Requeues(t *testing.T) {
 		t.Errorf("expected Requeue=true on blank-phase init, got %+v", result)
 	}
 
-	// Second call: Pending, at limit → RequeueAfter=30s.
+	// Second call: Pending, at limit → RequeueAfter=10s.
 	result, err = rec.Reconcile(ctx, ctrlReq("rjob-max-concurrent"))
 	if err != nil {
 		t.Fatalf("second Reconcile (at limit): %v", err)
 	}
-	if result.RequeueAfter != 30*time.Second {
-		t.Errorf("RequeueAfter = %v, want 30s", result.RequeueAfter)
+	if result.RequeueAfter != 10*time.Second {
+		t.Errorf("RequeueAfter = %v, want 10s", result.RequeueAfter)
 	}
 
 	var jobList batchv1.JobList

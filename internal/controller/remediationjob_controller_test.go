@@ -200,7 +200,7 @@ func TestRemediationJobReconciler_Pending_CreatesJob(t *testing.T) {
 	}
 }
 
-// TestRemediationJobReconciler_MaxConcurrent_Requeues verifies at-limit → no job, requeue after 30s.
+// TestRemediationJobReconciler_MaxConcurrent_Requeues verifies at-limit → no job, requeue after 10s.
 func TestRemediationJobReconciler_MaxConcurrent_Requeues(t *testing.T) {
 	const fp = "abcdefghijklmnopqrstuvwxyz012345abcdefghijklmnopqrstuvwxyz012345"
 	rjob := newRJob("test-rjob", fp)
@@ -232,8 +232,8 @@ func TestRemediationJobReconciler_MaxConcurrent_Requeues(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if result.RequeueAfter != 30*time.Second {
-		t.Errorf("expected 30s requeue, got %v", result.RequeueAfter)
+	if result.RequeueAfter != 10*time.Second {
+		t.Errorf("expected 10s requeue, got %v", result.RequeueAfter)
 	}
 
 	// No new job should be created
@@ -1410,52 +1410,49 @@ func TestCorrelationWindow_NonPrimary_RequeuesAndStaysPending(t *testing.T) {
 	}
 }
 
-// TestCorrelationWindow_NonPrimary_PrimaryDispatched_FallsBackToSolo verifies the
-// primaryGone deadline guard: when the non-primary's primary is PhaseDispatched
-// (successfully completed its own window + dispatch — no longer in pendingPeers),
-// and the non-primary has been alive long enough (> gracePeriod+window), the
-// non-primary must fall through to solo dispatch rather than looping forever.
+// TestCorrelationWindow_NonPrimary_PrimaryDispatched_SelfSuppresses verifies the
+// all-phases primary-liveness check: a primary that already dispatched has left the
+// Pending peer set but is still alive in the cluster. The non-primary must recognise it
+// (rather than misreading "absent from pendingPeers" as "primary gone"), self-suppress
+// using the primary's recorded group ID, and never dispatch its own Job.
 //
-// This catches the bug where primaryGone checked peers (Pending-only) and would
-// incorrectly treat a Dispatched primary as "gone", eventually causing the non-primary
-// to self-dispatch as a solo job even when the primary is alive and healthy.
-//
-// Correct behavior: only fall through when the primary is truly absent from the
-// cluster in ALL phases, not merely absent from the Pending set.
-func TestCorrelationWindow_NonPrimary_PrimaryDispatched_FallsBackToSolo(t *testing.T) {
+// The complementary grace-period/fallback behaviour (a truly absent primary) is covered
+// by TestCorrelationWindow_NonPrimary_PrimaryGone_FallsBackToSolo.
+func TestCorrelationWindow_NonPrimary_PrimaryDispatched_SelfSuppresses(t *testing.T) {
 	const fp = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
 	const fp2 = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
 
-	// Non-primary: old enough that waitedLongEnough=true.
-	// correlationWindowCfg gives window=30s, gracePeriod=3×30=90s → threshold=120s.
-	// Use 60s age here; this job is NOT old enough to fall through (primaryGone=false
-	// because the primary is Dispatched and still in the cluster).
+	// Non-primary, old enough that its correlation window has elapsed.
 	secondary := newRJobCreatedAt("np-dispatched-secondary", fp, time.Now().Add(-60*time.Second))
 	secondary.UID = "uid-np-dispatched-secondary"
 	secondary.Status.Phase = v1alpha1.PhasePending
 	secondary.Spec.Finding = v1alpha1.FindingSpec{Kind: "Pod", Name: "pod-np", Namespace: testNamespace}
 
-	// Primary: DISPATCHED (not Pending — absent from pendingPeers). The non-primary
-	// must NOT treat this as "primary gone". Under the fixed code, the primary is found
-	// in the all-phases list → primaryGone=false → still requeues 5s.
+	// Primary: DISPATCHED (not Pending — absent from pendingPeers) but still present in
+	// the cluster and carrying its group ID. The non-primary must recognise this primary
+	// as alive (not "gone") and self-suppress, never dispatching its own Job.
 	dispatchedPrimary := newRJobCreatedAt("np-dispatched-primary", fp2, time.Now().Add(-60*time.Second))
 	dispatchedPrimary.UID = "uid-np-dispatched-primary"
-	dispatchedPrimary.Status.Phase = v1alpha1.PhaseDispatched // NOT Pending
+	dispatchedPrimary.Status.Phase = v1alpha1.PhaseDispatched
+	dispatchedPrimary.Status.CorrelationGroupID = "grp-dispatched-test"
+	dispatchedPrimary.Labels = map[string]string{
+		"app.kubernetes.io/managed-by":   "mechanic-watcher",
+		domain.CorrelationGroupIDLabel:   "grp-dispatched-test",
+		domain.CorrelationGroupRoleLabel: domain.CorrelationRolePrimary,
+	}
 
 	c := newFakeClient(t, secondary, dispatchedPrimary)
 
-	job := defaultFakeJob(secondary)
-	jb := &fakeJobBuilder{returnJob: job}
+	jb := &fakeJobBuilder{}
 	// The correlator returns a match pointing at the Dispatched primary.
 	matchResult := domain.CorrelationResult{
 		Matched:    true,
-		GroupID:    "grp-dispatched-test",
+		GroupID:    "grp-rule-generated",
 		PrimaryUID: "uid-np-dispatched-primary",
 		Reason:     "test-match",
 	}
 	rule := fakeCorrelatorRule{name: "test-rule", result: matchResult}
 	corr := &correlator.Correlator{Rules: []domain.CorrelationRule{rule}}
-	// window=30s (from correlationWindowCfg); secondary is 60s old so the hold is already elapsed.
 	cfg := correlationWindowCfg()
 	r := newReconcilerWithCorrelator(t, c, jb, cfg, corr)
 
@@ -1463,19 +1460,85 @@ func TestCorrelationWindow_NonPrimary_PrimaryDispatched_FallsBackToSolo(t *testi
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	// Primary is Dispatched but still present in the cluster → primaryGone=false.
-	// Non-primary must still requeue 5s (not fall through to solo dispatch).
-	if result.RequeueAfter != 5*time.Second {
-		t.Errorf("expected RequeueAfter=5s when primary is Dispatched (not truly gone), got %v", result.RequeueAfter)
+	// Self-suppression is terminal for this reconcile — no requeue, no dispatch.
+	if result.RequeueAfter != 0 || result.Requeue {
+		t.Errorf("expected zero Result after self-suppression, got %+v", result)
 	}
 	if len(jb.calls) != 0 {
-		t.Errorf("expected no Build() calls when primary is Dispatched, got %d", len(jb.calls))
+		t.Errorf("expected no Build() calls when primary is already Dispatched, got %d", len(jb.calls))
 	}
 
-	// Now test the TRUE primaryGone case: primary is absent entirely from the cluster.
-	// Non-primary must fall through to solo dispatch when waitedLongEnough=true.
-	// With window=30s and gracePeriod=3×30=90s, threshold is gracePeriod+window=120s.
-	// Create the job 200s ago so time.Since(CT) > 120s → waitedLongEnough=true.
+	var updated v1alpha1.RemediationJob
+	if err := c.Get(context.Background(),
+		types.NamespacedName{Name: "np-dispatched-secondary", Namespace: testNamespace}, &updated); err != nil {
+		t.Fatalf("get secondary: %v", err)
+	}
+	if updated.Status.Phase != v1alpha1.PhaseSuppressed {
+		t.Errorf("secondary phase = %q, want %q (must self-suppress behind a live Dispatched primary)",
+			updated.Status.Phase, v1alpha1.PhaseSuppressed)
+	}
+	// The member must trace back to the primary via the primary's recorded group ID.
+	if updated.Status.CorrelationGroupID != "grp-dispatched-test" {
+		t.Errorf("secondary CorrelationGroupID = %q, want primary's %q",
+			updated.Status.CorrelationGroupID, "grp-dispatched-test")
+	}
+	if updated.Labels[domain.CorrelationGroupIDLabel] != "grp-dispatched-test" {
+		t.Errorf("secondary group-id label = %q, want %q",
+			updated.Labels[domain.CorrelationGroupIDLabel], "grp-dispatched-test")
+	}
+	if updated.Labels[domain.CorrelationGroupRoleLabel] != domain.CorrelationRoleCorrelated {
+		t.Errorf("secondary role label = %q, want %q",
+			updated.Labels[domain.CorrelationGroupRoleLabel], domain.CorrelationRoleCorrelated)
+	}
+}
+
+// TestCorrelationWindow_NonPrimary_PrimaryGone_FallsBackToSolo verifies the grace-period
+// fallback: when the primary is absent from the cluster entirely, a member first holds for
+// the grace period (so a transient disappearance does not fork the group), then degrades to
+// an independent dispatch so it is never wedged.
+func TestCorrelationWindow_NonPrimary_PrimaryGone_FallsBackToSolo(t *testing.T) {
+	const fp = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+	cfg := correlationWindowCfg() // window=30s; grace period = 3×window = 90s
+
+	// Young member: its primary UID is not in the cluster, but it is still within the
+	// grace period → it must hold (requeue), not dispatch and not self-suppress.
+	young := newRJobCreatedAt("np-gone-young", fp, time.Now().Add(-60*time.Second))
+	young.UID = "uid-np-gone-young"
+	young.Status.Phase = v1alpha1.PhasePending
+	young.Spec.Finding = v1alpha1.FindingSpec{Kind: "Pod", Name: "pod-np-gone-young", Namespace: testNamespace}
+	cYoung := newFakeClient(t, young)
+	jbYoung := &fakeJobBuilder{}
+	ruleYoung := fakeCorrelatorRule{name: "test-rule", result: domain.CorrelationResult{
+		Matched:    true,
+		GroupID:    "grp-gone-young",
+		PrimaryUID: "uid-missing-primary-young",
+		Reason:     "test-match",
+	}}
+	rYoung := newReconcilerWithCorrelator(t, cYoung, jbYoung, cfg,
+		&correlator.Correlator{Rules: []domain.CorrelationRule{ruleYoung}})
+
+	result, err := rYoung.Reconcile(context.Background(), rjobReqFor("np-gone-young"))
+	if err != nil {
+		t.Fatalf("unexpected error on grace-period hold: %v", err)
+	}
+	if result.RequeueAfter != 5*time.Second {
+		t.Errorf("grace-period hold: expected RequeueAfter=5s, got %v",
+			result.RequeueAfter)
+	}
+	if len(jbYoung.calls) != 0 {
+		t.Errorf("grace-period hold: expected no Build() calls, got %d", len(jbYoung.calls))
+	}
+	var youngUpdated v1alpha1.RemediationJob
+	if err := cYoung.Get(context.Background(),
+		types.NamespacedName{Name: "np-gone-young", Namespace: testNamespace}, &youngUpdated); err != nil {
+		t.Fatalf("get young: %v", err)
+	}
+	if youngUpdated.Status.Phase != v1alpha1.PhasePending {
+		t.Errorf("grace-period hold: phase = %q, want Pending", youngUpdated.Status.Phase)
+	}
+
+	// Old member: primary absent and grace period+window elapsed → solo dispatch.
+	// Threshold is gracePeriod+window = 120s; create it 200s ago to be safely past it.
 	secondary2 := newRJobCreatedAt("np-gone-secondary", fp, time.Now().Add(-200*time.Second))
 	secondary2.UID = "uid-np-gone-secondary"
 	secondary2.Status.Phase = v1alpha1.PhasePending
@@ -1498,8 +1561,7 @@ func TestCorrelationWindow_NonPrimary_PrimaryDispatched_FallsBackToSolo(t *testi
 	if err != nil {
 		t.Fatalf("unexpected error on truly-gone primary test: %v", err)
 	}
-	// Primary is truly gone and waitedLongEnough=true (window=0, gracePeriod=0, job is 60s old).
-	// Non-primary must fall through to solo dispatch.
+	// Primary is truly gone and the grace period elapsed → solo dispatch.
 	if result2.RequeueAfter != 0 {
 		t.Errorf("expected RequeueAfter=0 (solo dispatch) when primary is truly gone, got %v", result2.RequeueAfter)
 	}
@@ -2091,9 +2153,9 @@ func TestCorrelation_RecoveryPath_RespectsMaxConcurrentJobs(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 
-	// Must requeue after 30s — gate fired.
-	if result.RequeueAfter != 30*time.Second {
-		t.Errorf("expected RequeueAfter=30s (gate fired), got %v", result.RequeueAfter)
+	// Must requeue after 10s — gate fired.
+	if result.RequeueAfter != 10*time.Second {
+		t.Errorf("expected RequeueAfter=10s (gate fired), got %v", result.RequeueAfter)
 	}
 
 	// Build() must NOT have been called.
@@ -2268,7 +2330,7 @@ func TestConcurrencyGate_ExhaustedFailedJobNotCountedAsActive(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	// Gate should be open — a new job must be dispatched, not requeued.
-	if result.RequeueAfter == 30*time.Second {
+	if result.RequeueAfter == 10*time.Second {
 		t.Error("concurrency gate incorrectly blocked dispatch: exhausted job was counted as active")
 	}
 	var jobList batchv1.JobList
@@ -2317,7 +2379,7 @@ func TestConcurrencyGate_StalledJobWithTimeoutNotCountedAsActive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if result.RequeueAfter == 30*time.Second {
+	if result.RequeueAfter == 10*time.Second {
 		t.Error("concurrency gate incorrectly blocked dispatch: stalled job older than timeout was counted as active")
 	}
 	var jobList batchv1.JobList
@@ -2361,8 +2423,8 @@ func TestConcurrencyGate_ActiveJobStillCountedAsActive(t *testing.T) {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	// Gate must be closed — active job must block the new dispatch.
-	if result.RequeueAfter != 30*time.Second {
-		t.Errorf("expected 30s requeue (gate closed), got %v", result.RequeueAfter)
+	if result.RequeueAfter != 10*time.Second {
+		t.Errorf("expected 10s requeue (gate closed), got %v", result.RequeueAfter)
 	}
 	var jobList batchv1.JobList
 	if err := c.List(context.Background(), &jobList, client.InNamespace(testNamespace),
@@ -2407,7 +2469,7 @@ func TestConcurrencyGate_RecentJobWithNoActivityCountedAsActive(t *testing.T) {
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
-	if result.RequeueAfter != 30*time.Second {
-		t.Errorf("expected 30s requeue (recent job counts as active), got %v", result.RequeueAfter)
+	if result.RequeueAfter != 10*time.Second {
+		t.Errorf("expected 10s requeue (recent job counts as active), got %v", result.RequeueAfter)
 	}
 }
