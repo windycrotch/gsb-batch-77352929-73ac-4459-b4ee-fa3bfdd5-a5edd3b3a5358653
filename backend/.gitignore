@@ -1,0 +1,27 @@
+HELP.md
+target/
+!**/src/main/**/target/
+!**/src/test/**/target/
+
+# IDE configurations
+.idea
+*.iws
+*.iml
+*.ipr
+.vscode/
+.apt_generated
+.classpath
+.factorypath
+.project
+.settings
+.springBeans
+.sts4-cache
+
+# Build outputs
+build/
+!**/src/main/**/build/
+!**/src/test/**/build/
+
+# Datasets
+[Dd]ataset/
+*.csv
