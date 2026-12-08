@@ -1,6 +1,8 @@
 package tcp_test
 
 import (
+	"os"
+
 	"github.com/sydnash/lotou/core"
 	"github.com/sydnash/lotou/encoding/binary"
 	"github.com/sydnash/lotou/log"
@@ -46,7 +48,12 @@ func (c *C) OnSocketMSG(msg *core.Message) {
 	}
 }
 
+// TestClientManual is a long-running manual TCP client demo that dials
+// 127.0.0.1:3333 and blocks forever. Skipped by default; set LOTOU_RUN_MANUAL=1.
 func TestClient(t *testing.T) {
+	if os.Getenv("LOTOU_RUN_MANUAL") == "" {
+		t.Skip("manual long-running tcp client demo; set LOTOU_RUN_MANUAL=1 to run")
+	}
 	log.Init("test", log.FATAL_LEVEL, log.DEBUG_LEVEL, 10000, 1000)
 
 	for i := 0; i < 1; i++ {

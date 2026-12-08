@@ -2,7 +2,6 @@ package vector
 
 import (
 	"reflect"
-	"sort"
 	"testing"
 )
 

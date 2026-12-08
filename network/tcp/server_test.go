@@ -1,6 +1,8 @@
 package tcp_test
 
 import (
+	"os"
+
 	"github.com/sydnash/lotou/core"
 	"github.com/sydnash/lotou/encoding/binary"
 	"github.com/sydnash/lotou/log"
@@ -35,7 +37,12 @@ func (m *M) OnSocketMSG(msg *core.Message) {
 	}
 }
 
+// TestServerManual is a long-running manual TCP server demo on :3333 that
+// blocks forever. Skipped by default; set LOTOU_RUN_MANUAL=1 to run.
 func TestServer(t *testing.T) {
+	if os.Getenv("LOTOU_RUN_MANUAL") == "" {
+		t.Skip("manual long-running tcp server demo; set LOTOU_RUN_MANUAL=1 to run")
+	}
 	log.Init("test", log.FATAL_LEVEL, log.DEBUG_LEVEL, 10000, 1000)
 	m := &M{Skeleton: core.NewSkeleton(0)}
 	m.decoder = binary.NewDecoder()

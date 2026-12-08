@@ -2,11 +2,17 @@ package timer
 
 import (
 	"fmt"
+	"os"
 	"testing"
 	"time"
 )
 
+// TestTimerManual is a long-running manual schedule demo that blocks forever.
+// Skipped by default; set LOTOU_RUN_MANUAL=1 to run it.
 func TestTimer(t *testing.T) {
+	if os.Getenv("LOTOU_RUN_MANUAL") == "" {
+		t.Skip("manual long-running timer demo; set LOTOU_RUN_MANUAL=1 to run")
+	}
 	tick := time.NewTicker(time.Duration(100) * time.Millisecond)
 
 	ts := NewTS()

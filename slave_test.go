@@ -2,6 +2,8 @@ package lotou_test
 
 import (
 	"fmt"
+	"os"
+
 	"github.com/sydnash/lotou"
 	"github.com/sydnash/lotou/conf"
 	"github.com/sydnash/lotou/core"
@@ -31,7 +33,13 @@ func (g *Game) OnCloseNotify() {
 	g.SendClose(g.Id, true)
 }
 
-func TestSlave(t *testing.T) {
+// TestSlaveManual is the original end-to-end slave process demo; lotou.Start
+// blocks until a signal. Skipped by default; set LOTOU_RUN_MANUAL=1 to run it
+// together with a manual master on 127.0.0.1:4000.
+func TestSlaveManual(t *testing.T) {
+	if os.Getenv("LOTOU_RUN_MANUAL") == "" {
+		t.Skip("manual long-running lotou slave demo; set LOTOU_RUN_MANUAL=1 to run")
+	}
 	conf.CoreIsStandalone = false
 	conf.CoreIsMaster = false
 

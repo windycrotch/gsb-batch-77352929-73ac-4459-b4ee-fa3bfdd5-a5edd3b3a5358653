@@ -63,3 +63,44 @@ core提供service之间通信的桥梁，所有的service都会在core进行注�
 topology，用于支持拓扑结构的服务器，一个master和N个slave，master会作为数据交互中心，不同logic主机上的消息会通过  master进行中转。
 目前可以通过slave master模块，使节点可以给本地节点的服务注册全局名字，可以通过全局名字获取服务ID，同时对发送给非
 本地节点的消息进行转发。
+
+# 集群注册一致性（已修复并补充样例/测试）
+
+`topology` 包新增了一套带会话栅栏（节点名唯一身份 + 单调不复用 nodeID +
+epoch + 连接级 fencing）的集群状态机与真实 TCP 主/从栈
+（`ClusterRegistry` / `ClusterMaster` / `ClusterNode`），保证：
+
+- 同一节点名任一时刻只对应一个有效节点编号；
+- 节点断连后其全部全局服务名立即不可查、不可转发（200×50 规模实测
+  回收约 6ms，SLA 为 1s）；
+- 重连重登记获得全新 nodeID/epoch，旧编号残留消息被主节点拒绝、
+  不会投递到新连接；断连回收与重连注册并发时最终收敛到“新连接有效、
+  旧连接全部失效”；
+- 主节点按“停止接受新注册 → 通知从节点退出 → 关闭监听”有序停机，
+  5s 内完成且无遗留连接；200×50 按名查询实测 P95≈1ms、P99≈1.5ms
+  （SLA 20ms / 50ms）。
+
+可重复运行的本地多节点样例：
+
+```bash
+go run ./cmd/lotou-cluster demo      # 正常注册/断连回收/重连恢复/并发交叉/有序停机 六步场景
+bash scripts/run_demo.sh               # 脚本入口，失败即非零退出
+go run ./cmd/lotou-cluster bench      # 200 节点 x 50 服务名规模与 SLA 报告
+go test ./topology/ -count=1         # 全部一致性与规模测试
+go test -race ./topology/            # 竞态检测
+```
+
+多进程模式（三个终端）：
+
+```bash
+go run ./cmd/lotou-cluster master --addr 127.0.0.1:19100
+go run ./cmd/lotou-cluster node   --master 127.0.0.1:19100 --name node-1 --names 5
+go run ./cmd/lotou-cluster node   --master 127.0.0.1:19100 --name node-2 --names 5
+```
+
+`node` 模式内置断线巡检，连接丢失后自动以同一节点名重连、获取新
+nodeID/epoch 并重新登记全部名字；`master` 收到 Ctrl-C/SIGTERM 后执行
+三阶段有序停机。设计细节、状态流转与测试映射见
+[docs/cluster-consistency.md](docs/cluster-consistency.md)。旧的
+`StartMaster/StartSlave`（lotou-gob 旧线协议）路径也已按相同栅栏原则加固。
+

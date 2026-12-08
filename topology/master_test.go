@@ -1,6 +1,8 @@
 package topology_test
 
 import (
+	"os"
+
 	"github.com/sydnash/lotou/core"
 	"github.com/sydnash/lotou/log"
 	"github.com/sydnash/lotou/topology"
@@ -26,12 +28,19 @@ func (g *Game) OnNormalMSG(msg *core.Message) {
 func (g *Game) OnDistributeMSG(msg *core.Message) {
 	log.Info("%v", msg)
 }
-func TestMaster(t *testing.T) {
+
+// TestMasterManual is the original long-running manual master demo. It blocks
+// forever on purpose; it is skipped by default so `go test ./topology/...` is
+// repeatable. Run it with LOTOU_RUN_MANUAL=1 (and a free 127.0.0.1:4000).
+func TestMasterManual(t *testing.T) {
+	if os.Getenv("LOTOU_RUN_MANUAL") == "" {
+		t.Skip("manual long-running master demo; set LOTOU_RUN_MANUAL=1 to run")
+	}
 	log.Init("test", log.FATAL_LEVEL, log.DEBUG_LEVEL, 10000, 1000)
 
 	core.InitNode(false, true)
 	topology.StartMaster("127.0.0.1", "4000")
-	core.RegisterNode()
+	core.RegisterNode("master-manual")
 
 	game := &Game{core.NewSkeleton(0)}
 	id := core.StartService(&core.ModuleParam{

@@ -2,6 +2,8 @@ package topology_test
 
 import (
 	"fmt"
+	"os"
+
 	"github.com/sydnash/lotou/core"
 	"github.com/sydnash/lotou/log"
 	"github.com/sydnash/lotou/topology"
@@ -26,7 +28,13 @@ func (g *Game) OnMainLoop(dt int) {
 	}
 }
 
-func TestSlavea(t *testing.T) {
+// TestSlaveaManual is the original long-running manual slave demo. It blocks on
+// an empty channel; skipped by default. Run with LOTOU_RUN_MANUAL=1 together
+// with TestMasterManual on 127.0.0.1:4000.
+func TestSlaveaManual(t *testing.T) {
+	if os.Getenv("LOTOU_RUN_MANUAL") == "" {
+		t.Skip("manual long-running slave demo; set LOTOU_RUN_MANUAL=1 to run")
+	}
 	log.Init("test", log.FATAL_LEVEL, log.DEBUG_LEVEL, 10000, 1000)
 
 	remoteId = 0
@@ -34,7 +42,7 @@ func TestSlavea(t *testing.T) {
 	topology.StartSlave("127.0.0.1", "4000")
 
 	log.Info("start register node")
-	core.RegisterNode()
+	core.RegisterNode("slave-a-manual")
 	log.Info("start create service")
 	game := &Game{core.NewSkeleton(1000)}
 	core.StartService(&core.ModuleParam{

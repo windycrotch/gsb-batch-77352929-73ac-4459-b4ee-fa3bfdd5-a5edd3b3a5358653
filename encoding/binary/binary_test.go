@@ -26,9 +26,9 @@ func TestEncode(t *testing.T) {
 	a = append(a, "this is a string")
 	a = append(a, "这也是一个string")
 	t1 := struct {
-		a string
+		A string
 		B []byte
-	}{a: "结构体的字符串", B: []byte("结构体的字符串")}
+	}{A: "结构体的字符串", B: []byte("结构体的字符串")}
 	a = append(a, t1)
 
 	for _, v := range a {
