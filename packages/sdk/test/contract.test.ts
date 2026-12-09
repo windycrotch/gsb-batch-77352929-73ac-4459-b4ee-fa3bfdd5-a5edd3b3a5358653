@@ -55,8 +55,8 @@ test('the OpenAPI document declares the 24 documented operations (12 plus the Mo
   assert.equal(ops.filter((o) => !isR1(o)).length, 24);
 });
 
-test('the OpenAPI document declares the 16 R1 dispatch, repair, recovery, approval and Module 1 read operations', () => {
-  assert.equal(ops.filter(isR1).length, 16);
+test('the OpenAPI document declares the 17 R1 dispatch, repair, recovery, approval and Module 1 read operations', () => {
+  assert.equal(ops.filter(isR1).length, 17);
 });
 
 // POST operations that take no request body.

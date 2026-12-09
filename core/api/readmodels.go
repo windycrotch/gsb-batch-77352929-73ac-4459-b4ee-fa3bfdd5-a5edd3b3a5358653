@@ -17,7 +17,21 @@ import (
 func (h *handlers) registerReads(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/instructions/{instruction_id}/review", h.wrap(h.reviewInstruction))
 	mux.HandleFunc("GET /v1/dispatches/{op_ref}/detail", h.wrap(h.dispatchDetail))
+	mux.HandleFunc("GET /v1/dispatches/backlog", h.wrap(h.dispatchBacklog))
 	mux.HandleFunc("GET /v1/dispatches", h.wrap(h.listDispatches))
+}
+
+// dispatchBacklog reads the tenant's settlement backlog. It accepts no query
+// or body: the tenant is the caller's, and nothing else selects the scope.
+func (h *handlers) dispatchBacklog(ctx context.Context, p auth.Principal, r *http.Request) (*response, error) {
+	for k := range r.URL.Query() {
+		return nil, bad("UNKNOWN_FIELD", "query parameter %s is not accepted", k)
+	}
+	v, err := h.e.DispatchBacklog(ctx, p)
+	if err != nil {
+		return nil, err
+	}
+	return &response{http.StatusOK, v}, nil
 }
 
 func (h *handlers) reviewInstruction(ctx context.Context, p auth.Principal, r *http.Request) (*response, error) {

@@ -130,6 +130,7 @@ core/db/migrations/0048_m1_handoff_time.sql
 core/db/migrations/0049_m1_recovery_holds.sql
 core/db/migrations/0051_m1_qualification_envelope.sql
 core/db/migrations/0056_m1_dispatch_list_index.sql
+core/db/migrations/0057_m1_dispatch_backlog.sql
 core/db/provision.go
 core/db/published_test.go
 core/db/roles.go
@@ -166,6 +167,8 @@ core/engine/recovery.go
 core/engine/recoveryholds.go
 core/engine/repair.go
 core/engine/settle.go
+core/engine/settlebacklog.go
+core/engine/settlebacklog_test.go
 core/engine/settleworker.go
 core/engine/simulate.go
 core/engine/usage.go
@@ -401,6 +404,7 @@ tests/integration/m1_pools_test.go
 tests/integration/m1_readmodels_test.go
 tests/integration/m1_restart_qa_test.go
 tests/integration/m1_restart_test.go
+tests/integration/m1_settlement_backlog_test.go
 tests/integration/mcp_test.go
 tests/integration/quota_test.go
 tests/integration/r1_anchor_test.go

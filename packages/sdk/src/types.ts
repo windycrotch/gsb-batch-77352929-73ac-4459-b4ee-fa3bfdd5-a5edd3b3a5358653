@@ -868,6 +868,30 @@ export interface DispatchListQuery {
   cursor?: string;
 }
 
+/**
+ * GET /v1/dispatches/backlog: the tenant's settlement backlog. A read
+ * snapshot; it changes no dispatch state. backlog counts PENDING + UNRESOLVED;
+ * backed_off counts open operations whose next settle attempt is still in the
+ * future (excluded from the next pass); due is backlog - backed_off. HELD and
+ * MISMATCH are terminal and reported separately. converged is true exactly
+ * when backlog is 0.
+ */
+export interface DispatchBacklog {
+  tenant_id: Identifier;
+  pending: number;
+  unresolved: number;
+  backlog: number;
+  /** Milliseconds the oldest open operation has waited since dispatch; 0 when backlog is 0. */
+  oldest_wait_ms: number;
+  oldest_created_at?: Timestamp;
+  backed_off: number;
+  due: number;
+  held: number;
+  mismatch: number;
+  converged: boolean;
+  as_of: Timestamp;
+}
+
 // ---- Module 1 §5B policy and assessments ----
 
 export type PolicyOutcome = 'ALLOW' | 'REQUIRE_APPROVAL' | 'DENY';

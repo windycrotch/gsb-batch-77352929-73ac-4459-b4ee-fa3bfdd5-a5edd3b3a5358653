@@ -827,6 +827,15 @@ func (e *Engine) applySettlementTx(ctx context.Context, tx pgx.Tx, d *dispatchRo
 		}
 		changed = true
 	}
+	// A terminal operation is no longer owed by the settle worker. Clearing
+	// any open settle backoff here keeps the backlog view's backed-off count
+	// honest when the transition came from a manual settle or a repair
+	// rather than the worker, and leaves no record in backoff for ever.
+	if finalStatus[status] {
+		if err := resolveSettleBackoffTx(ctx, tx, d.tenant, d.opRef); err != nil {
+			return false, err
+		}
+	}
 	return changed, nil
 }
 

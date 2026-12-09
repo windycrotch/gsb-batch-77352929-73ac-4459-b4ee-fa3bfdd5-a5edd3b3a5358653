@@ -37,6 +37,7 @@ func TestR1ResponseSchemasMatchEngineTypes(t *testing.T) {
 	d := load(t)
 	for name, v := range map[string]any{
 		"DispatchResult":  engine.DispatchResult{},
+		"DispatchBacklog": engine.DispatchBacklogView{},
 		"RestoreReport":   engine.RestoreReport{},
 		"ReconcileReport": engine.ReconcileReport{},
 		"GateReport":      engine.GateReport{},

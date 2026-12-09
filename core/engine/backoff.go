@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // Per-record failure isolation for the background workers (SEC-DEF-002,
@@ -84,6 +86,21 @@ func (e *Engine) resolveBackoff(ctx context.Context, worker string, tenants, rec
 		FROM unnest($2::text[], $3::text[]) AS d(tenant_id, record_id)
 		WHERE w.worker = $1 AND w.tenant_id = d.tenant_id AND w.record_id = d.record_id AND w.resolved_at IS NULL`, worker, tenants, records); err != nil {
 		return unavailable(err)
+	}
+	return nil
+}
+
+// resolveSettleBackoffTx marks any open settle backoff of one operation
+// resolved inside the caller's transaction. It is called when the operation
+// reaches a terminal state through any path (the worker, a manual settle or a
+// confirmed repair), so a terminal operation is never left recorded as
+// backed off: the backlog view counts backoff only for operations still
+// owed, and "no record stays permanently in backoff" holds even for an
+// operation an operator settled by hand.
+func resolveSettleBackoffTx(ctx context.Context, tx pgx.Tx, tenant, opRef string) error {
+	if _, err := tx.Exec(ctx, `UPDATE steelmatter.worker_backoff SET resolved_at = clock_timestamp()
+		WHERE worker = 'settle' AND tenant_id = $1 AND record_id = $2 AND resolved_at IS NULL`, tenant, opRef); err != nil {
+		return err
 	}
 	return nil
 }

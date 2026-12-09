@@ -807,6 +807,40 @@ paths:
         '500': { $ref: '#/components/responses/Internal' }
         '503': { $ref: '#/components/responses/Unavailable' }
 
+  /v1/dispatches/backlog:
+    get:
+      tags: [dispatches]
+      operationId: getDispatchBacklog
+      summary: Module 1 §5A. Observer or operator reads the tenant's settlement backlog and whether it has converged.
+      description: |
+        One consistent read snapshot of the dispatched operations the settle
+        worker still owes: those PENDING or UNRESOLVED (backlog = pending +
+        unresolved), the wait of the oldest one since dispatch, how many are
+        currently backed off (next attempt still in the future, so the next
+        worker pass will not pick them up), and how many the next pass can
+        advance immediately (due = backlog - backed_off). HELD and MISMATCH are
+        terminal here and are reported separately; they never count toward
+        backlog. converged is true exactly when backlog is 0, that is, every
+        operation has reached COMMITTED, FENCED, MISMATCH or HELD: the check an
+        operator uses to confirm the batch settled after the destination
+        recovered. The query reads only and changes no dispatch state. A
+        caller who may not read dispatched operations gets 404 NOT_FOUND, the
+        same answer as an unknown operation, so the view discloses neither the
+        operation nor the tenant.
+      x-steelmatter-principals: [observer, operator]
+      responses:
+        '200':
+          description: The settlement backlog.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DispatchBacklog' }
+        '400': { $ref: '#/components/responses/BadRequest' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/Internal' }
+        '503': { $ref: '#/components/responses/Unavailable' }
   /v1/dispatches:
     get:
       tags: [dispatches]
@@ -2006,6 +2040,54 @@ components:
           description: >-
             Set on a committed operation whose order changed at the destination afterwards (lost in a restore,
             deleted, or edited or cancelled). The amount stays committed; record a finding.
+    DispatchBacklog:
+      description: |
+        The tenant's settlement backlog (Module 1 §5A). A read snapshot; it
+        changes no dispatch state. backlog counts PENDING + UNRESOLVED;
+        backed_off counts open operations whose next settle attempt is still in
+        the future (excluded from the next pass); due is backlog minus
+        backed_off. HELD and MISMATCH are terminal and reported separately.
+        converged is true exactly when backlog is 0.
+      type: object
+      additionalProperties: false
+      required: [tenant_id, pending, unresolved, backlog, oldest_wait_ms, backed_off, due, held, mismatch, converged, as_of]
+      properties:
+        tenant_id: { $ref: '#/components/schemas/Identifier' }
+        pending: { $ref: '#/components/schemas/NonNegativeInteger' }
+        unresolved: { $ref: '#/components/schemas/NonNegativeInteger' }
+        backlog:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+          description: pending + unresolved; the operations the settle worker still owes.
+        oldest_wait_ms:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+          description: Milliseconds the oldest open operation has waited since dispatch; 0 when backlog is 0.
+        oldest_created_at: { $ref: '#/components/schemas/Timestamp' }
+        backed_off:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+          description: Open operations whose settle backoff is still in the future; not eligible for the next pass.
+        due:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+          description: backlog minus backed_off; the open operations the next worker pass can advance immediately.
+        held:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+          description: HELD operations waiting for an operator finding; never part of backlog.
+        mismatch:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+          description: MISMATCH operations waiting for an operator finding; never part of backlog.
+        converged: { type: boolean, description: True exactly when backlog is 0; every operation has reached COMMITTED, FENCED, MISMATCH or HELD. }
+        as_of: { $ref: '#/components/schemas/Timestamp' }
     KindCapability:
       type: object
       additionalProperties: false

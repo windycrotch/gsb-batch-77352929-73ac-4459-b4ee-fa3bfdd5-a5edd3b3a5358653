@@ -464,6 +464,12 @@ func TestM1RestartResponsesMatchOpenAPI(t *testing.T) {
 	}
 	requireOpenAPI(t, "ReviewView", "GET /v1/instructions/{id}/review", raw)
 
+	st, raw = e.callRaw("GET", "/v1/dispatches/backlog", "operator-a", nil)
+	if st != 200 {
+		t.Fatalf("backlog: %d %s", st, raw)
+	}
+	requireOpenAPI(t, "DispatchBacklog", "GET /v1/dispatches/backlog", raw)
+
 	st, raw = e.callRaw("GET", "/v1/dispatches/"+p.operation+"/detail", "operator-a", nil)
 	if st != 200 {
 		t.Fatalf("detail: %d %s", st, raw)

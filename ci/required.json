@@ -7087,7 +7087,7 @@
         {
           "phase": "sdk",
           "package": "packages/sdk",
-          "test": "contract.test.ts/the OpenAPI document declares the 16 R1 dispatch, repair, recovery, approval and Module 1 read operations"
+          "test": "contract.test.ts/the OpenAPI document declares the 17 R1 dispatch, repair, recovery, approval and Module 1 read operations"
         },
         {
           "phase": "integration",

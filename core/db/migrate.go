@@ -115,6 +115,7 @@ func Migrations() ([]Migration, error) {
 		"0049_m1_recovery_holds.sql",
 		"0051_m1_qualification_envelope.sql",
 		"0056_m1_dispatch_list_index.sql",
+		"0057_m1_dispatch_backlog.sql",
 	}
 	if len(out) == 29+len(publicTail) && out[28].Name == "0031_m2_authority_boundaries.sql" {
 		matches := true
@@ -162,6 +163,7 @@ var allocated = map[int]string{
 	// dispatch list index takes 56; other lines carry the two the other way
 	// round. Ledgers are read by slug and checksum, so both are the same history.
 	56: "0056_m1_dispatch_list_index.sql",
+	57: "0057_m1_dispatch_backlog.sql",
 }
 
 // Versions 32 to 53 are held by builds that carry further modules. A build

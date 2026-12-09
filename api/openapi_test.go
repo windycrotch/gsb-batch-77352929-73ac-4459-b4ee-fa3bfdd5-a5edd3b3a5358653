@@ -97,6 +97,7 @@ var wantOperations = map[string]string{
 	"GET /v1/instructions/{instruction_id}/review": "reviewInstruction",
 	"GET /v1/dispatches/{op_ref}/detail":           "getDispatchDetail",
 	"GET /v1/dispatches":                           "listDispatches",
+	"GET /v1/dispatches/backlog":                   "getDispatchBacklog",
 	// Module 1 build §5B: policy publication and assessment ingestion.
 	"POST /v1/policies":                   "publishPolicy",
 	"GET /v1/policies/{route_id}":         "getPolicy",

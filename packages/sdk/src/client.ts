@@ -6,7 +6,7 @@ import type {
   OperationResult, OperationStatus, PermitIssued, ReconcileResult, RevokeResponse, SimulationResult,
   AdoptConflictRequest, AnchorRepairRequest, AnchorRepairResult, ConflictResolution, ApprovalRequest, ApprovalResult, DispatchResult, FindingRequest, FindingResult, GateReport, ReconcileReport,
   RepairRequest, RepairResult, RestoreReport, ReviewRequest, WriteState,
-  DispatchDetail, DispatchList, DispatchListQuery, ReviewView,
+  DispatchDetail, DispatchList, DispatchListQuery, DispatchBacklog, ReviewView,
   AssessmentReceipt, AssessmentSubmission, AssessmentView, PolicyPublishRequest, PolicyVersion,
   GrantCreateRequest, GrantLineage, GrantRevokeResponse, GrantView,
   PoolAdjustmentRequest, PoolCreateRequest, PoolView,
@@ -102,6 +102,7 @@ const E_READ_STATE = [401, 403, 429, 500, 503] as const; // getWriteState
 const E_RECOVERY_CHECK = [400, 401, 403, 429, 500, 503] as const; // checkRestore
 const E_RECOVERY = [400, 401, 403, 429, 500, 503] as const; // reconcileRestore, resumeWrites
 const E_READ_LIST = [400, 401, 403, 429, 500, 503] as const; // listDispatches
+const E_READ_BACKLOG = [400, 401, 403, 404, 429, 500, 503] as const; // getDispatchBacklog
 const E_ENVELOPE_PUBLICATION = [400, 401, 403, 409, 429, 500, 503] as const;
 const E_PUBLISH_POLICY = [400, 401, 403, 409, 422, 429, 500, 503] as const; // publishPolicy
 
@@ -390,6 +391,16 @@ export class SteelmatterClient {
   /** Module 1 §5A. Observer or operator reads the investigation view of a dispatched operation. */
   async getDispatchDetail(opRef: Identifier, opts?: RequestOptions): Promise<ApiResponse<DispatchDetail>> {
     return this.#call({ method: 'GET', path: `/v1/dispatches/${segment(opRef, 'opRef')}/detail`, expect: [200], errors: E_READ, idempotency: 'idempotent' }, opts);
+  }
+
+  /**
+   * Module 1 §5A. Observer or operator reads the tenant's settlement backlog:
+   * the dispatched operations still PENDING or UNRESOLVED, the oldest wait,
+   * the count currently backed off and whether the batch has converged.
+   * Reader kinds that may not read dispatched operations get 404 NOT_FOUND.
+   */
+  async getDispatchBacklog(opts?: RequestOptions): Promise<ApiResponse<DispatchBacklog>> {
+    return this.#call({ method: 'GET', path: '/v1/dispatches/backlog', expect: [200], errors: E_READ_BACKLOG, idempotency: 'idempotent' }, opts);
   }
 
   /**

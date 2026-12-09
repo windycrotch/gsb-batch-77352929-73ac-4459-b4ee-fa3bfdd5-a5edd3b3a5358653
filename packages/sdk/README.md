@@ -82,6 +82,7 @@ Module 1 read projections for Module 2 (engineering build §5A). Read-only; adve
 | `reviewInstruction(instructionId)` | `GET /v1/instructions/{instruction_id}/review` | 200 (entitled approver, mandate owner, entitled issuer or assigned actor; observers 403) |
 | `getDispatchDetail(opRef)` | `GET /v1/dispatches/{op_ref}/detail` | 200 (observer or operator; missing evidence is listed in `omitted_evidence`) |
 | `listDispatches(query?)` | `GET /v1/dispatches?execution=&limit=&cursor=` | 200 (newest first; pass `next_cursor` back with the same filter) |
+| `getDispatchBacklog()` | `GET /v1/dispatches/backlog` | 200 (observer or operator; open count, oldest wait, backed-off count and `converged`; others get 404) |
 
 Module 1 policy and assessments (engineering build §5B). The route is the deployment's destination audience; the producer is the `ASSESSOR` principal kind only:
 

@@ -767,6 +767,10 @@ func (e *Engine) applyConfirmedRepairTx(ctx context.Context, tx pgx.Tx, tenant, 
 		WHERE tenant_id = $1 AND op_ref = $2`, tenant, opRef, rc.ToStatus, rc.RepairID); err != nil {
 		return err
 	}
+	// The repair reached a terminal state: no settle backoff may survive it.
+	if err := resolveSettleBackoffTx(ctx, tx, tenant, opRef); err != nil {
+		return err
+	}
 	if err := e.settlePoolHolds(ctx, tx, tenant, opRef, rc.ToStatus, rc.ConfirmedBy); err != nil {
 		return err
 	}
