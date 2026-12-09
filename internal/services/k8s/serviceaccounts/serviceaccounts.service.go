@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	envsvc "github.com/froz42/kerbernetes/internal/services/env"
 	k8ssvc "github.com/froz42/kerbernetes/internal/services/k8s"
@@ -11,7 +12,7 @@ import (
 	authv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
-	"k8s.io/apimachinery/pkg/api/errors"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 )
@@ -25,13 +26,15 @@ type ServiceAccountsService interface {
 	// IssueToken creates a token for the service account
 	IssueToken(ctx context.Context, username string) (*authv1.TokenRequest, error)
 
-	// GetSAClusterRoleBindings get the cluster role bindings for an service account
+	// GetClusterRoleBindings get the cluster role bindings for an service account
 	GetClusterRoleBindings(
 		ctx context.Context,
 		username string,
 	) ([]rbacv1.ClusterRoleBinding, error)
 
-	// CreateClusterRoleBinding creates a cluster role binding for the service account
+	// CreateClusterRoleBinding creates a cluster role binding for the service account.
+	// It is convergent: an existing binding with the same deterministic name is
+	// repaired in place to the desired roleRef/subjects.
 	CreateClusterRoleBinding(
 		ctx context.Context,
 		username string,
@@ -39,6 +42,7 @@ type ServiceAccountsService interface {
 		ldapGroundBindingName string,
 	) (*rbacv1.ClusterRoleBinding, error)
 
+	// UpdateClusterRoleBinding replaces the roleRef and subjects of an existing binding.
 	UpdateClusterRoleBinding(
 		ctx context.Context,
 		username string,
@@ -55,7 +59,9 @@ type ServiceAccountsService interface {
 		username string,
 	) ([]rbacv1.RoleBinding, error)
 
-	// CreateRoleBinding creates a role binding for the service account
+	// CreateRoleBinding creates a role binding for the service account.
+	// It is convergent: an existing binding with the same deterministic name is
+	// repaired in place to the desired roleRef/subjects.
 	CreateRoleBinding(
 		ctx context.Context,
 		username string,
@@ -79,7 +85,7 @@ type ServiceAccountsService interface {
 
 type serviceAccountsService struct {
 	env       envsvc.Env
-	clientset *kubernetes.Clientset
+	clientset kubernetes.Interface
 	namespace string
 	logger    *slog.Logger
 }
@@ -99,10 +105,22 @@ func New(
 	k8sSvc k8ssvc.K8sService,
 	logger *slog.Logger,
 ) (ServiceAccountsService, error) {
+	return NewWithClientset(env, k8sSvc.GetClientset(), k8sSvc.GetNamespace(), logger)
+}
+
+// NewWithClientset builds the service against an arbitrary clientset. It allows
+// the local, in-process simulated Kubernetes API (fake clientset) to be used in
+// tests and reproducible benchmarks instead of a real cluster.
+func NewWithClientset(
+	env envsvc.Env,
+	clientset kubernetes.Interface,
+	namespace string,
+	logger *slog.Logger,
+) (ServiceAccountsService, error) {
 	return &serviceAccountsService{
 		env:       env,
-		clientset: k8sSvc.GetClientset(),
-		namespace: k8sSvc.GetNamespace(),
+		clientset: clientset,
+		namespace: namespace,
 		logger:    logger.With("service", "serviceaccounts"),
 	}, nil
 }
@@ -115,16 +133,16 @@ func (svc *serviceAccountsService) UpsertServiceAccount(
 	sa, err := svc.clientset.CoreV1().
 		ServiceAccounts(svc.namespace).
 		Get(ctx, username, metav1.GetOptions{})
-	if err != nil {
-		if errors.IsNotFound(err) {
-			return svc.createServiceAccount(ctx, username)
-		}
+	if err == nil {
+		svc.logger.Info("Found existing service account", "name", sa.Name, "namespace", sa.Namespace)
+		return sa, nil
+	}
+	if !apierrors.IsNotFound(err) {
 		svc.logger.Error("Failed to get service account", "error", err)
 		return nil, err
 	}
 
-	svc.logger.Info("Found existing service account", "name", sa.Name, "namespace", sa.Namespace)
-	return sa, nil
+	return svc.createServiceAccount(ctx, username)
 }
 
 // IssueToken creates a token for the service account.
@@ -154,7 +172,7 @@ func (svc *serviceAccountsService) IssueToken(
 	return token, nil
 }
 
-// GetClusterRoleBindings retrieves the cluster role bindings for a service account.
+// GetClusterRoleBindings retrieves the managed cluster role bindings for a service account.
 func (svc *serviceAccountsService) GetClusterRoleBindings(
 	ctx context.Context,
 	username string,
@@ -169,15 +187,19 @@ func (svc *serviceAccountsService) GetClusterRoleBindings(
 		svc.logger.Error("Failed to get cluster role bindings", "error", err)
 		return nil, err
 	}
-	// filter bindings for the specific service account
+
 	var filteredBindings []rbacv1.ClusterRoleBinding
 	for _, binding := range bindings.Items {
-		for _, subject := range binding.Subjects {
-			if subject.Kind == "ServiceAccount" && subject.Name == username &&
-				subject.Namespace == svc.namespace {
-				filteredBindings = append(filteredBindings, binding)
-				break
-			}
+		if binding.Labels[saManagedLabel] != "true" {
+			continue
+		}
+		// Select both by subject and by our deterministic name prefix. The
+		// prefix match also catches a managed binding whose subject was
+		// hand-edited away, so reconciliation can repair or delete it instead
+		// of leaving an unmanaged orphan behind.
+		if subjectsContainServiceAccount(binding.Subjects, username, svc.namespace) ||
+			hasBindingNamePrefix(binding.Name, username) {
+			filteredBindings = append(filteredBindings, binding)
 		}
 	}
 
@@ -192,6 +214,9 @@ func (svc *serviceAccountsService) GetClusterRoleBindings(
 }
 
 // CreateClusterRoleBinding creates a cluster role binding for the service account.
+// It is convergent: if an object with the same deterministic name already exists
+// it is repaired in place to the desired roleRef/subjects, so concurrent or
+// retried callers all end up at the same state.
 func (svc *serviceAccountsService) CreateClusterRoleBinding(
 	ctx context.Context,
 	username string,
@@ -205,13 +230,7 @@ func (svc *serviceAccountsService) CreateClusterRoleBinding(
 				saManagedLabel: "true",
 			},
 		},
-		Subjects: []rbacv1.Subject{
-			{
-				Kind:      "ServiceAccount",
-				Name:      username,
-				Namespace: svc.namespace,
-			},
-		},
+		Subjects: svc.serviceAccountSubjects(username),
 		RoleRef: rbacv1.RoleRef{
 			APIGroup: "rbac.authorization.k8s.io",
 			Kind:     "ClusterRole",
@@ -219,16 +238,55 @@ func (svc *serviceAccountsService) CreateClusterRoleBinding(
 		},
 	}
 
-	binding, err := svc.clientset.RbacV1().
+	created, err := svc.clientset.RbacV1().
 		ClusterRoleBindings().
 		Create(ctx, binding, metav1.CreateOptions{})
 	if err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			return svc.repairClusterRoleBinding(ctx, binding)
+		}
 		svc.logger.Error("Failed to create cluster role binding", "error", err)
 		return nil, err
 	}
 
-	svc.logger.Info("Created cluster role binding", "name", binding.Name)
-	return binding, nil
+	svc.logger.Info("Created cluster role binding", "name", created.Name)
+	return created, nil
+}
+
+// repairClusterRoleBinding brings an existing binding in line with desired.
+func (svc *serviceAccountsService) repairClusterRoleBinding(
+	ctx context.Context,
+	desired *rbacv1.ClusterRoleBinding,
+) (*rbacv1.ClusterRoleBinding, error) {
+	existing, err := svc.clientset.RbacV1().
+		ClusterRoleBindings().
+		Get(ctx, desired.Name, metav1.GetOptions{})
+	if err != nil {
+		svc.logger.Error("Failed to get existing cluster role binding", "error", err)
+		return nil, err
+	}
+	if roleRefsEqual(existing.RoleRef, desired.RoleRef) &&
+		subjectsEqual(existing.Subjects, desired.Subjects) &&
+		existing.Labels[saManagedLabel] == "true" {
+		return existing, nil
+	}
+
+	existing.RoleRef = desired.RoleRef
+	existing.Subjects = desired.Subjects
+	if existing.Labels == nil {
+		existing.Labels = map[string]string{}
+	}
+	existing.Labels[saManagedLabel] = "true"
+
+	updated, err := svc.clientset.RbacV1().
+		ClusterRoleBindings().
+		Update(ctx, existing, metav1.UpdateOptions{})
+	if err != nil {
+		svc.logger.Error("Failed to repair cluster role binding", "error", err)
+		return nil, err
+	}
+	svc.logger.Info("Repaired cluster role binding", "name", updated.Name)
+	return updated, nil
 }
 
 // UpdateClusterRoleBinding updates an existing cluster role binding for the service account.
@@ -247,7 +305,13 @@ func (svc *serviceAccountsService) UpdateClusterRoleBinding(
 		return nil, err
 	}
 
-	binding.RoleRef.Name = clusterRoleName
+	binding.RoleRef = rbacv1.RoleRef{
+		APIGroup: "rbac.authorization.k8s.io",
+		Kind:     "ClusterRole",
+		Name:     clusterRoleName,
+	}
+	binding.Subjects = svc.serviceAccountSubjects(username)
+
 	binding, err = svc.clientset.RbacV1().
 		ClusterRoleBindings().
 		Update(ctx, binding, metav1.UpdateOptions{})
@@ -269,6 +333,9 @@ func (svc *serviceAccountsService) DeleteClusterRoleBinding(
 		ClusterRoleBindings().
 		Delete(ctx, name, metav1.DeleteOptions{})
 	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
 		svc.logger.Error("Failed to delete cluster role binding", "error", err)
 		return err
 	}
@@ -277,7 +344,7 @@ func (svc *serviceAccountsService) DeleteClusterRoleBinding(
 	return nil
 }
 
-// GetRoleBindings retrieves the role bindings accross all namespaces for a service account.
+// GetRoleBindings retrieves the managed role bindings across all namespaces for a service account.
 func (svc *serviceAccountsService) GetRoleBindings(
 	ctx context.Context,
 	username string,
@@ -294,12 +361,12 @@ func (svc *serviceAccountsService) GetRoleBindings(
 
 	var filteredBindings []rbacv1.RoleBinding
 	for _, binding := range bindings.Items {
-		for _, subject := range binding.Subjects {
-			if subject.Kind == "ServiceAccount" && subject.Name == username &&
-				subject.Namespace == svc.namespace {
-				filteredBindings = append(filteredBindings, binding)
-				break
-			}
+		if binding.Labels[saManagedLabel] != "true" {
+			continue
+		}
+		if subjectsContainServiceAccount(binding.Subjects, username, svc.namespace) ||
+			hasBindingNamePrefix(binding.Name, username) {
+			filteredBindings = append(filteredBindings, binding)
 		}
 	}
 
@@ -314,6 +381,8 @@ func (svc *serviceAccountsService) GetRoleBindings(
 }
 
 // CreateRoleBinding creates a role binding for the service account.
+// It is convergent: if an object with the same deterministic name already exists
+// it is repaired in place to the desired roleRef/subjects.
 func (svc *serviceAccountsService) CreateRoleBinding(
 	ctx context.Context,
 	username string,
@@ -322,7 +391,6 @@ func (svc *serviceAccountsService) CreateRoleBinding(
 	roleRef rbacv1.RoleRef,
 ) (*rbacv1.RoleBinding, error) {
 	name := GenBindingName(username, roleRef.Name, ldapGroundBindingName)
-	saNamespace := svc.namespace
 	binding := &rbacv1.RoleBinding{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: name,
@@ -330,20 +398,17 @@ func (svc *serviceAccountsService) CreateRoleBinding(
 				saManagedLabel: "true",
 			},
 		},
-		Subjects: []rbacv1.Subject{
-			{
-				Kind:      "ServiceAccount",
-				Name:      username,
-				Namespace: saNamespace,
-			},
-		},
-		RoleRef: roleRef,
+		Subjects: svc.serviceAccountSubjects(username),
+		RoleRef:  roleRef,
 	}
 
-	binding, err := svc.clientset.RbacV1().
+	created, err := svc.clientset.RbacV1().
 		RoleBindings(roleBindingNamespace).
 		Create(ctx, binding, metav1.CreateOptions{})
 	if err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			return svc.repairRoleBinding(ctx, roleBindingNamespace, binding)
+		}
 		svc.logger.Error("Failed to create role binding", "error", err)
 		return nil, err
 	}
@@ -351,13 +416,48 @@ func (svc *serviceAccountsService) CreateRoleBinding(
 	svc.logger.Info(
 		"Created role binding",
 		"name",
-		binding.Name,
+		created.Name,
 		"roleBindingNamespace",
 		roleBindingNamespace,
-		"saNamespace",
-		saNamespace,
 	)
-	return binding, nil
+	return created, nil
+}
+
+// repairRoleBinding brings an existing role binding in line with desired.
+func (svc *serviceAccountsService) repairRoleBinding(
+	ctx context.Context,
+	namespace string,
+	desired *rbacv1.RoleBinding,
+) (*rbacv1.RoleBinding, error) {
+	existing, err := svc.clientset.RbacV1().
+		RoleBindings(namespace).
+		Get(ctx, desired.Name, metav1.GetOptions{})
+	if err != nil {
+		svc.logger.Error("Failed to get existing role binding", "error", err)
+		return nil, err
+	}
+	if roleRefsEqual(existing.RoleRef, desired.RoleRef) &&
+		subjectsEqual(existing.Subjects, desired.Subjects) &&
+		existing.Labels[saManagedLabel] == "true" {
+		return existing, nil
+	}
+
+	existing.RoleRef = desired.RoleRef
+	existing.Subjects = desired.Subjects
+	if existing.Labels == nil {
+		existing.Labels = map[string]string{}
+	}
+	existing.Labels[saManagedLabel] = "true"
+
+	updated, err := svc.clientset.RbacV1().
+		RoleBindings(namespace).
+		Update(ctx, existing, metav1.UpdateOptions{})
+	if err != nil {
+		svc.logger.Error("Failed to repair role binding", "error", err)
+		return nil, err
+	}
+	svc.logger.Info("Repaired role binding", "name", updated.Name, "namespace", namespace)
+	return updated, nil
 }
 
 // UpdateRoleBinding updates an existing role binding for the service account.
@@ -378,13 +478,9 @@ func (svc *serviceAccountsService) UpdateRoleBinding(
 	}
 
 	binding.RoleRef = roleRef
-	binding.Subjects = []rbacv1.Subject{
-		{
-			Kind:      "ServiceAccount",
-			Name:      username,
-			Namespace: svc.namespace,
-		},
-	}
+	binding.Subjects = svc.serviceAccountSubjects(username)
+	binding.Labels[saManagedLabel] = "true"
+
 	binding, err = svc.clientset.RbacV1().
 		RoleBindings(roleBindingNamespace).
 		Update(ctx, binding, metav1.UpdateOptions{})
@@ -399,8 +495,6 @@ func (svc *serviceAccountsService) UpdateRoleBinding(
 		binding.Name,
 		"roleBindingNamespace",
 		roleBindingNamespace,
-		"saNamespace",
-		svc.namespace,
 	)
 	return binding, nil
 }
@@ -415,6 +509,9 @@ func (svc *serviceAccountsService) DeleteRoleBinding(
 		RoleBindings(namespace).
 		Delete(ctx, name, metav1.DeleteOptions{})
 	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
 		svc.logger.Error("Failed to delete role binding", "error", err)
 		return err
 	}
@@ -435,12 +532,61 @@ func (svc *serviceAccountsService) createServiceAccount(
 			},
 		}, metav1.CreateOptions{})
 	if err != nil {
+		if apierrors.IsAlreadyExists(err) {
+			svc.logger.Info("Service account already exists, reusing it", "name", username)
+			return svc.clientset.CoreV1().
+				ServiceAccounts(svc.namespace).
+				Get(ctx, username, metav1.GetOptions{})
+		}
 		svc.logger.Error("Failed to create service account", "error", err)
 		return nil, err
 	}
 
 	svc.logger.Info("Created new service account", "name", sa.Name, "namespace", sa.Namespace)
 	return sa, nil
+}
+
+func (svc *serviceAccountsService) serviceAccountSubjects(username string) []rbacv1.Subject {
+	return []rbacv1.Subject{
+		{
+			Kind:      "ServiceAccount",
+			Name:      username,
+			Namespace: svc.namespace,
+		},
+	}
+}
+
+func subjectsContainServiceAccount(subjects []rbacv1.Subject, name, namespace string) bool {
+	for _, subject := range subjects {
+		if subject.Kind == "ServiceAccount" && subject.Name == name &&
+			subject.Namespace == namespace {
+			return true
+		}
+	}
+	return false
+}
+
+func roleRefsEqual(a, b rbacv1.RoleRef) bool {
+	return a.APIGroup == b.APIGroup && a.Kind == b.Kind && a.Name == b.Name
+}
+
+// hasBindingNamePrefix reports whether name carries this service account's
+// deterministic kerbernetes binding prefix.
+func hasBindingNamePrefix(name, username string) bool {
+	return strings.HasPrefix(name, "kerbernetes:"+username+":")
+}
+
+func subjectsEqual(a, b []rbacv1.Subject) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Kind != b[i].Kind || a[i].Name != b[i].Name ||
+			a[i].Namespace != b[i].Namespace || a[i].APIGroup != b[i].APIGroup {
+			return false
+		}
+	}
+	return true
 }
 
 func GenBindingName(username string, roleName string, ldapGroundBindingName string) string {

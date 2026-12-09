@@ -3,6 +3,8 @@ package authsvc
 import (
 	"context"
 	"log/slog"
+	"sync"
+	"time"
 
 	"github.com/danielgtaylor/huma/v2"
 	envsvc "github.com/froz42/kerbernetes/internal/services/env"
@@ -17,27 +19,45 @@ import (
 	rbacv1 "k8s.io/api/rbac/v1"
 )
 
+// reconcileTimeout bounds a single authorization reconciliation. Mutation
+// happens on a context detached from the request, so a client disconnect or a
+// server shutdown cannot interrupt the create/update/delete sequence and leave
+// a half-built binding set behind.
+const reconcileTimeout = 15 * time.Second
+
 type AuthService interface {
 	AuthAccount(ctx context.Context, username string) (*k8smodels.Credentials, error)
+	// BeginShutdown stops accepting new logins and waits for in-flight ones to
+	// finish. It returns once they are done or the given context expires.
+	BeginShutdown(ctx context.Context) error
 }
 
 type authService struct {
 	env                  envsvc.Env
-	k8sSvc               k8ssvc.K8sService
+	namespace            string
 	serviceAccountsSvc   serviceaccountssvc.ServiceAccountsService
 	ldapGroupBindingsSvc ldapgroupbindingssvc.LdapGroupBindingService
 	ldapSvc              ldapsvc.LDAPSvc
 	logger               *slog.Logger
+
+	// userLocks serializes logins per username so concurrent requests for the
+	// same account cannot interleave their read-modify-write reconciliation.
+	userLocks *keyedMutex
+
+	// Shutdown coordination.
+	drainMu  sync.Mutex
+	draining bool
+	inflight sync.WaitGroup
 }
 
 func NewProvider() func(i *do.Injector) (AuthService, error) {
 	return func(i *do.Injector) (AuthService, error) {
 		return New(
 			do.MustInvoke[envsvc.EnvSvc](i),
-			do.MustInvoke[k8ssvc.K8sService](i),
 			do.MustInvoke[serviceaccountssvc.ServiceAccountsService](i),
 			do.MustInvoke[ldapgroupbindingssvc.LdapGroupBindingService](i),
 			do.MustInvoke[ldapsvc.LDAPSvc](i),
+			do.MustInvoke[k8ssvc.K8sService](i).GetNamespace(),
 			do.MustInvoke[*slog.Logger](i),
 		)
 	}
@@ -45,20 +65,42 @@ func NewProvider() func(i *do.Injector) (AuthService, error) {
 
 func New(
 	configService envsvc.EnvSvc,
-	k8sSvc k8ssvc.K8sService,
 	serviceAccountsSvc serviceaccountssvc.ServiceAccountsService,
 	ldapGroupBindingsSvc ldapgroupbindingssvc.LdapGroupBindingService,
 	ldapSvc ldapsvc.LDAPSvc,
+	namespace string,
 	logger *slog.Logger,
 ) (AuthService, error) {
+	return NewWithDependencies(
+		configService.GetEnv(),
+		serviceAccountsSvc,
+		ldapGroupBindingsSvc,
+		ldapSvc,
+		namespace,
+		logger,
+	), nil
+}
+
+// NewWithDependencies assembles the auth service from explicit collaborators.
+// It lets tests drive the real login path against an in-process fake Kubernetes
+// API and a simulated LDAP directory with no cluster credentials.
+func NewWithDependencies(
+	env envsvc.Env,
+	serviceAccountsSvc serviceaccountssvc.ServiceAccountsService,
+	ldapGroupBindingsSvc ldapgroupbindingssvc.LdapGroupBindingService,
+	ldapSvc ldapsvc.LDAPSvc,
+	namespace string,
+	logger *slog.Logger,
+) AuthService {
 	return &authService{
-		env:                  configService.GetEnv(),
-		k8sSvc:               k8sSvc,
+		env:                  env,
+		namespace:            namespace,
 		serviceAccountsSvc:   serviceAccountsSvc,
 		ldapGroupBindingsSvc: ldapGroupBindingsSvc,
 		ldapSvc:              ldapSvc,
 		logger:               logger.With("service", "auth"),
-	}, nil
+		userLocks:            newKeyedMutex(),
+	}
 }
 
 func (s *authService) AuthAccount(
@@ -66,16 +108,27 @@ func (s *authService) AuthAccount(
 	username string,
 ) (*k8smodels.Credentials, error) {
 	s.logger.Info("Authenticating user", "username", username)
+
+	release, err := s.enterLogin()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
+	// Serialize concurrent logins for the same account. Requests for other
+	// accounts proceed in parallel.
+	unlock := s.userLocks.Lock(username)
+	defer unlock()
+
 	sa, err := s.serviceAccountsSvc.UpsertServiceAccount(ctx, username)
 	if err != nil {
 		s.logger.Error("Failed to upsert service account", "username", username, "error", err)
-		return nil, huma.Error500InternalServerError("Failed to upsert service account")
+		return nil, retryableError("Failed to upsert service account")
 	}
 
 	// in case of LDAP we first try to get the user from LDAP
 	if s.env.LDAPEnabled {
-		err := s.ldapReconcilate(ctx, username, sa)
-		if err != nil {
+		if err := s.ldapReconcile(ctx, username, sa); err != nil {
 			return nil, err
 		}
 	}
@@ -83,7 +136,7 @@ func (s *authService) AuthAccount(
 	token, err := s.serviceAccountsSvc.IssueToken(ctx, sa.Name)
 	if err != nil {
 		s.logger.Error("Failed to issue token", "username", username, "error", err)
-		return nil, huma.Error500InternalServerError("Failed to issue token")
+		return nil, retryableError("Failed to issue token")
 	}
 	s.logger.Info("Token issued for user", "username", username)
 
@@ -97,17 +150,60 @@ func (s *authService) AuthAccount(
 	}, nil
 }
 
-func (s *authService) ldapReconcilate(
+// enterLogin registers an in-flight login unless the service is draining.
+func (s *authService) enterLogin() (func(), error) {
+	s.drainMu.Lock()
+	defer s.drainMu.Unlock()
+
+	if s.draining {
+		return nil, huma.Error503ServiceUnavailable(
+			"service is shutting down, please retry",
+		)
+	}
+	s.inflight.Add(1)
+	return s.inflight.Done, nil
+}
+
+// BeginShutdown flips the draining flag and waits for in-flight logins.
+func (s *authService) BeginShutdown(ctx context.Context) error {
+	s.drainMu.Lock()
+	s.draining = true
+	s.drainMu.Unlock()
+
+	done := make(chan struct{})
+	go func() {
+		s.inflight.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		s.logger.Info("All in-flight logins finished")
+		return nil
+	case <-ctx.Done():
+		s.logger.Warn("Timed out waiting for in-flight logins", "error", ctx.Err())
+		return ctx.Err()
+	}
+}
+
+// retryableError marks a transient backend failure. Every concurrent login for
+// the user surfaces the same retryable class instead of a mix of success and
+// opaque 500s.
+func retryableError(msg string) error {
+	return huma.Error503ServiceUnavailable(msg + " (retryable)")
+}
+
+func (s *authService) ldapReconcile(
 	ctx context.Context,
 	username string,
 	sa *corev1.ServiceAccount,
 ) error {
-	user, err := s.ldapSvc.GetUser(username)
+	user, err := s.ldapSvc.GetUser(ctx, username)
 	if err != nil {
 		s.logger.Error("Failed to get user from LDAP", "username", username, "error", err)
 		return huma.Error401Unauthorized("failed to authenticate user on LDAP")
 	}
-	groups, err := s.ldapSvc.GetUserGroups(user.DN)
+	groups, err := s.ldapSvc.GetUserGroups(ctx, user.DN)
 	if err != nil {
 		s.logger.Error(
 			"Failed to get user groups from LDAP",
@@ -127,100 +223,129 @@ func (s *authService) ldapReconcilate(
 		"groups",
 		groups,
 	)
-	groupsMap := make(map[string]bool)
+
+	groupsMap := make(map[string]struct{}, len(groups))
 	for _, group := range groups {
-		groupsMap[group] = true
+		groupsMap[group] = struct{}{}
 	}
 
-	ldapBindings := s.ldapGroupBindingsSvc.GetBindings()
-	// Filter bindings for the user
-	var userBindings []*v1.LdapGroupBinding
-	for _, binding := range ldapBindings {
-		if _, exists := groupsMap[binding.Spec.LdapGroupDN]; exists {
-			userBindings = append(userBindings, binding)
-		}
-	}
+	// The snapshot is a deep copy, so the desired set is computed against the
+	// bindings as of this login and never mutated underneath us.
+	userBindings := s.selectUserBindings(groupsMap)
 
-	// Reconcile cluster role bindings for the service account
-	err = s.reconcileClusterAndRoleBindings(ctx, sa.Name, userBindings)
-	if err != nil {
+	// Reconciliation mutates cluster state; do it on a detached, bounded
+	// context so a request cancellation cannot stop it midway and leave a
+	// partially applied set of bindings.
+	reconcileCtx, cancel := context.WithTimeout(
+		context.WithoutCancel(ctx),
+		reconcileTimeout,
+	)
+	defer cancel()
+
+	if err := s.reconcileBindings(reconcileCtx, sa.Name, userBindings); err != nil {
 		s.logger.Error(
-			"Failed to reconcile cluster role bindings",
+			"Failed to reconcile bindings",
 			"username",
 			username,
 			"error",
 			err,
 		)
-		return huma.Error500InternalServerError(
-			"Failed to reconcile cluster role bindings",
-		)
+		return retryableError("Failed to reconcile bindings")
 	}
 	return nil
 }
 
-func (s *authService) reconcileClusterAndRoleBindings(
+// selectUserBindings returns the group bindings whose LDAP group the user is a
+// member of, as deep copies owned by this login.
+func (s *authService) selectUserBindings(
+	groups map[string]struct{},
+) []*v1.LdapGroupBinding {
+	ldapBindings := s.ldapGroupBindingsSvc.GetBindings()
+	userBindings := make([]*v1.LdapGroupBinding, 0, len(ldapBindings))
+	for _, binding := range ldapBindings {
+		if _, exists := groups[binding.Spec.LdapGroupDN]; exists {
+			userBindings = append(userBindings, binding.DeepCopy())
+		}
+	}
+	return userBindings
+}
+
+// desiredBinding is the normalized form of a managed ClusterRoleBinding or
+// RoleBinding that a login should end up with.
+type desiredBinding struct {
+	cluster   bool
+	name      string
+	namespace string
+	group     string
+	roleRef   rbacv1.RoleRef
+	subject   rbacv1.Subject
+}
+
+func (d desiredBinding) key() string {
+	if d.cluster {
+		return "cluster:" + d.name
+	}
+	return "role:" + d.namespace + "/" + d.name
+}
+
+func (s *authService) reconcileBindings(
 	ctx context.Context,
 	saName string,
 	ldapGroupBindings []*v1.LdapGroupBinding,
 ) error {
 	s.logger.Info(
 		"Starting reconciliation of ClusterRoleBindings and RoleBindings for ServiceAccount",
-		"serviceAccount",
-		saName,
+		"serviceAccount", saName,
 	)
 
-	// ------------------------------
-	// 1. Retrieve current state
-	// ------------------------------
-	clusterRoleBindingsMap, err := s.getExistingClusterRoleBindings(ctx, saName)
-	if err != nil {
-		return err
-	}
-
-	roleBindingsMap, err := s.getExistingRoleBindings(ctx, saName)
-	if err != nil {
-		return err
+	subject := rbacv1.Subject{
+		Kind:      "ServiceAccount",
+		Name:      saName,
+		Namespace: s.namespace,
 	}
 
 	// ------------------------------
-	// 2. Ensure desired bindings exist
+	// 1. Build the desired state
 	// ------------------------------
+	desired := make(map[string]desiredBinding)
 	for _, ldapGroupBinding := range ldapGroupBindings {
 		for _, binding := range ldapGroupBinding.Spec.Bindings {
-
-			bindingName := serviceaccountssvc.GenBindingName(
-				saName,
-				binding.Name,
-				ldapGroupBinding.Name,
-			)
-
+			name := serviceaccountssvc.GenBindingName(saName, binding.Name, ldapGroupBinding.Name)
 			switch binding.Kind {
 			case "ClusterRole":
-				err = s.ensureClusterRoleBinding(
-					ctx,
-					saName,
-					ldapGroupBinding.Name,
-					binding,
-					bindingName,
-					clusterRoleBindingsMap,
-				)
-				if err != nil {
-					return err
+				want := desiredBinding{
+					cluster: true,
+					name:    name,
+					group:   ldapGroupBinding.Name,
+					roleRef: rbacv1.RoleRef{
+						APIGroup: "rbac.authorization.k8s.io",
+						Kind:     "ClusterRole",
+						Name:     binding.Name,
+					},
+					subject: subject,
 				}
-
+				desired[want.key()] = want
 			case "Role":
-				err = s.ensureRoleBinding(
-					ctx,
-					saName,
-					ldapGroupBinding.Name,
-					binding,
-					bindingName,
-					roleBindingsMap,
-				)
-				if err != nil {
-					return err
+				if binding.Namespace == "" {
+					s.logger.Warn(
+						"Skipping RoleBinding due to missing namespace",
+						"serviceAccount", saName,
+						"roleName", binding.Name,
+					)
+					continue
 				}
-
+				want := desiredBinding{
+					name:      name,
+					namespace: binding.Namespace,
+					group:     ldapGroupBinding.Name,
+					roleRef: rbacv1.RoleRef{
+						APIGroup: binding.ApiGroup,
+						Kind:     binding.Kind,
+						Name:     binding.Name,
+					},
+					subject: subject,
+				}
+				desired[want.key()] = want
 			default:
 				s.logger.Warn(
 					"Skipping unsupported binding kind",
@@ -233,275 +358,149 @@ func (s *authService) reconcileClusterAndRoleBindings(
 	}
 
 	// ------------------------------
-	// 3. Remove bindings no longer needed
+	// 2. Apply the desired state
 	// ------------------------------
-	err = s.removeUnusedClusterRoleBindings(ctx, saName, clusterRoleBindingsMap)
+	existingCluster, err := s.serviceAccountsSvc.GetClusterRoleBindings(ctx, saName)
 	if err != nil {
 		return err
 	}
+	clusterByName := make(map[string]rbacv1.ClusterRoleBinding, len(existingCluster))
+	for _, b := range existingCluster {
+		clusterByName[b.Name] = b
+	}
 
-	err = s.removeUnusedRoleBindings(ctx, saName, roleBindingsMap)
+	existingRole, err := s.serviceAccountsSvc.GetRoleBindings(ctx, saName)
 	if err != nil {
+		return err
+	}
+	roleByKey := make(map[string]rbacv1.RoleBinding, len(existingRole))
+	for _, b := range existingRole {
+		roleByKey["role:"+b.Namespace+"/"+b.Name] = b
+	}
+
+	for _, want := range desired {
+		if err := s.applyBinding(ctx, saName, want, clusterByName, roleByKey); err != nil {
+			return err
+		}
+	}
+
+	// ------------------------------
+	// 3. Remove bindings no longer needed
+	// ------------------------------
+	if err := s.removeStaleBindings(ctx, saName, desired); err != nil {
 		return err
 	}
 
 	s.logger.Info(
-		"Completed reconciliation of ClusterRoleBindings and RoleBindings",
+		"Completed reconciliation of bindings",
 		"serviceAccount", saName,
-		"remainingClusterRoleBindings", len(clusterRoleBindingsMap),
-		"remainingRoleBindings", len(roleBindingsMap),
+		"desiredBindings", len(desired),
 	)
 	return nil
 }
 
-//
-// -------- Helper functions --------
-//
-
-func (s *authService) getExistingClusterRoleBindings(
+func (s *authService) applyBinding(
 	ctx context.Context,
 	saName string,
-) (map[string]rbacv1.ClusterRoleBinding, error) {
-	clusterRoleBindings, err := s.serviceAccountsSvc.GetClusterRoleBindings(ctx, saName)
-	if err != nil {
-		s.logger.Error(
-			"Unable to retrieve current ClusterRoleBindings",
-			"serviceAccount", saName,
-			"error", err,
-		)
-		return nil, huma.Error500InternalServerError("failed to get cluster role bindings")
-	}
-
-	result := make(map[string]rbacv1.ClusterRoleBinding, len(clusterRoleBindings))
-	for _, b := range clusterRoleBindings {
-		result[b.Name] = b
-	}
-	return result, nil
-}
-
-func (s *authService) getExistingRoleBindings(
-	ctx context.Context,
-	saName string,
-) (map[string]rbacv1.RoleBinding, error) {
-	roleBindings, err := s.serviceAccountsSvc.GetRoleBindings(ctx, saName)
-	if err != nil {
-		s.logger.Error(
-			"Unable to retrieve current RoleBindings",
-			"serviceAccount", saName,
-			"error", err,
-		)
-		return nil, huma.Error500InternalServerError("failed to get role bindings")
-	}
-
-	result := make(map[string]rbacv1.RoleBinding, len(roleBindings))
-	for _, b := range roleBindings {
-		result[b.Name] = b
-	}
-	return result, nil
-}
-
-func (s *authService) ensureClusterRoleBinding(
-	ctx context.Context,
-	saName, ldapGroupBindingName string,
-	binding v1.LdapGroupBindingItem,
-	bindingName string,
-	existingMap map[string]rbacv1.ClusterRoleBinding,
+	want desiredBinding,
+	clusterByName map[string]rbacv1.ClusterRoleBinding,
+	roleByKey map[string]rbacv1.RoleBinding,
 ) error {
-	existing, exists := existingMap[bindingName]
-
-	if !exists {
-		newBinding, err := s.serviceAccountsSvc.CreateClusterRoleBinding(
-			ctx,
-			saName,
-			binding.Name,
-			ldapGroupBindingName,
-		)
-		if err != nil {
-			s.logger.Error(
-				"Failed to create missing ClusterRoleBinding",
-				"serviceAccount", saName,
-				"role", binding.Name,
-				"error", err,
-			)
-			return huma.Error500InternalServerError("failed to create cluster role binding")
-		}
-		s.logger.Info(
-			"Created new ClusterRoleBinding",
-			"serviceAccount", saName,
-			"bindingName", newBinding.Name,
-		)
-	} else {
-		if existing.RoleRef.Name != binding.Name {
+	if want.cluster {
+		if current, ok := clusterByName[want.name]; ok {
+			if bindingMatchesCluster(current, want) {
+				return nil
+			}
 			_, err := s.serviceAccountsSvc.UpdateClusterRoleBinding(
-				ctx,
-				saName,
-				binding.Name,
-				ldapGroupBindingName,
+				ctx, saName, want.roleRef.Name, want.group,
 			)
-			if err != nil {
-				s.logger.Error(
-					"Failed to update ClusterRoleBinding to match desired state",
-					"serviceAccount", saName,
-					"role", binding.Name,
-					"error", err,
-				)
-				return huma.Error500InternalServerError("failed to update cluster role binding")
-			}
-			s.logger.Info(
-				"Updated ClusterRoleBinding to match desired state",
-				"serviceAccount", saName,
-				"bindingName", existing.Name,
-			)
+			return err
 		}
+		// Idempotent: an AlreadyExists from a concurrent writer converges too.
+		_, err := s.serviceAccountsSvc.CreateClusterRoleBinding(
+			ctx, saName, want.roleRef.Name, want.group,
+		)
+		return err
 	}
 
-	// delete from existing map to track unused bindings
-	delete(existingMap, bindingName)
-	return nil
+	if current, ok := roleByKey[want.key()]; ok {
+		if bindingMatchesRole(current, want) {
+			return nil
+		}
+		_, err := s.serviceAccountsSvc.UpdateRoleBinding(
+			ctx, saName, want.namespace, want.roleRef, want.group,
+		)
+		return err
+	}
+	_, err := s.serviceAccountsSvc.CreateRoleBinding(
+		ctx, saName, want.namespace, want.group, want.roleRef,
+	)
+	return err
 }
 
-func (s *authService) ensureRoleBinding(
-	ctx context.Context,
-	saName, ldapGroupBindingName string,
-	binding v1.LdapGroupBindingItem,
-	bindingName string,
-	existingMap map[string]rbacv1.RoleBinding,
-) error {
-	if binding.Namespace == "" {
-		s.logger.Warn(
-			"Skipping RoleBinding creation/update due to missing namespace",
-			"serviceAccount", saName,
-			"roleName", binding.Name,
-		)
-		return nil
-	}
-
-	existing, exists := existingMap[bindingName]
-	roleRef := rbacv1.RoleRef{
-		APIGroup: binding.ApiGroup,
-		Kind:     binding.Kind,
-		Name:     binding.Name,
-	}
-
-	saNamespace := s.k8sSvc.GetNamespace()
-
-	if !exists {
-		newBinding, err := s.serviceAccountsSvc.CreateRoleBinding(
-			ctx,
-			saName,
-			binding.Namespace,
-			ldapGroupBindingName,
-			roleRef,
-		)
-		if err != nil {
-			s.logger.Error(
-				"Failed to create missing RoleBinding",
-				"serviceAccount", saName,
-				"role", binding.Name,
-				"namespace", binding.Namespace,
-				"error", err,
-			)
-			return huma.Error500InternalServerError("failed to create role binding")
-		}
-		s.logger.Info(
-			"Created new RoleBinding",
-			"serviceAccount", saName,
-			"bindingName", newBinding.Name,
-		)
-	} else {
-		subjectDiffer := false
-		if len(existing.Subjects) != 1 {
-			subjectDiffer = true
-		} else {
-			subject := existing.Subjects[0]
-			if subject.Kind != "ServiceAccount" ||
-				subject.Name != saName ||
-				subject.Namespace != saNamespace {
-				subjectDiffer = true
-			}
-		}
-		if subjectDiffer ||
-			existing.RoleRef.Name != binding.Name ||
-			existing.RoleRef.Kind != binding.Kind ||
-			existing.RoleRef.APIGroup != binding.ApiGroup {
-			_, err := s.serviceAccountsSvc.UpdateRoleBinding(
-				ctx,
-				saName,
-				binding.Namespace,
-				roleRef,
-				ldapGroupBindingName,
-			)
-			if err != nil {
-				s.logger.Error(
-					"Failed to update RoleBinding to match desired state",
-					"serviceAccount", saName,
-					"role", binding.Name,
-					"namespace", binding.Namespace,
-					"error", err,
-				)
-				return huma.Error500InternalServerError("failed to update role binding")
-			}
-			s.logger.Info(
-				"Updated RoleBinding to match desired state",
-				"serviceAccount", saName,
-				"bindingName", existing.Name,
-			)
-		}
-	}
-
-	// delete from existing map to track unused bindings
-	delete(existingMap, bindingName)
-	return nil
-}
-
-func (s *authService) removeUnusedClusterRoleBindings(
+// removeStaleBindings deletes managed bindings for the service account that are
+// not part of the desired state (dropped groups, removed group bindings, or
+// bindings whose role drifted from the current spec).
+func (s *authService) removeStaleBindings(
 	ctx context.Context,
 	saName string,
-	bindings map[string]rbacv1.ClusterRoleBinding,
+	desired map[string]desiredBinding,
 ) error {
-	for name, binding := range bindings {
-		s.logger.Info(
-			"Removing ClusterRoleBinding not present in desired state",
-			"serviceAccount", saName,
-			"name", name,
-			"role", binding.Name,
-		)
-		err := s.serviceAccountsSvc.DeleteClusterRoleBinding(ctx, name)
-		if err != nil {
-			s.logger.Error(
-				"Failed to remove unused ClusterRoleBinding",
-				"serviceAccount", saName,
-				"name", name,
-				"error", err,
-			)
-			return huma.Error500InternalServerError("failed to delete cluster role binding")
+	existingCluster, err := s.serviceAccountsSvc.GetClusterRoleBindings(ctx, saName)
+	if err != nil {
+		return err
+	}
+	for _, binding := range existingCluster {
+		if _, ok := desired["cluster:"+binding.Name]; ok {
+			continue
+		}
+		s.logger.Info("Removing stale ClusterRoleBinding", "serviceAccount", saName,
+			"name", binding.Name, "role", binding.RoleRef.Name)
+		if err := s.serviceAccountsSvc.DeleteClusterRoleBinding(ctx, binding.Name); err != nil {
+			return err
 		}
 	}
+
+	existingRole, err := s.serviceAccountsSvc.GetRoleBindings(ctx, saName)
+	if err != nil {
+		return err
+	}
+	for _, binding := range existingRole {
+		if _, ok := desired["role:"+binding.Namespace+"/"+binding.Name]; ok {
+			continue
+		}
+		s.logger.Info("Removing stale RoleBinding", "serviceAccount", saName,
+			"name", binding.Name, "namespace", binding.Namespace, "role", binding.RoleRef.Name)
+		if err := s.serviceAccountsSvc.DeleteRoleBinding(ctx, binding.Namespace, binding.Name); err != nil {
+			return err
+		}
+	}
+
 	return nil
 }
 
-func (s *authService) removeUnusedRoleBindings(
-	ctx context.Context,
-	saName string,
-	bindings map[string]rbacv1.RoleBinding,
-) error {
-	for name, binding := range bindings {
-		s.logger.Info(
-			"Removing RoleBinding not present in desired state",
-			"serviceAccount", saName,
-			"name", name,
-			"role", binding.Name,
-		)
-		err := s.serviceAccountsSvc.DeleteRoleBinding(ctx, binding.Namespace, name)
-		if err != nil {
-			s.logger.Error(
-				"Failed to remove unused RoleBinding",
-				"serviceAccount", saName,
-				"name", name,
-				"error", err,
-			)
-			return huma.Error500InternalServerError("failed to delete role binding")
+func bindingMatchesCluster(binding rbacv1.ClusterRoleBinding, want desiredBinding) bool {
+	return roleRefMatches(binding.RoleRef, want.roleRef) &&
+		subjectsContain(binding.Subjects, want.subject)
+}
+
+func bindingMatchesRole(binding rbacv1.RoleBinding, want desiredBinding) bool {
+	return roleRefMatches(binding.RoleRef, want.roleRef) &&
+		subjectsContain(binding.Subjects, want.subject)
+}
+
+func roleRefMatches(current, want rbacv1.RoleRef) bool {
+	return current.Name == want.Name &&
+		current.Kind == want.Kind &&
+		current.APIGroup == want.APIGroup
+}
+
+func subjectsContain(subjects []rbacv1.Subject, want rbacv1.Subject) bool {
+	for _, subject := range subjects {
+		if subject.Kind == want.Kind && subject.Name == want.Name &&
+			subject.Namespace == want.Namespace {
+			return true
 		}
 	}
-	return nil
+	return false
 }

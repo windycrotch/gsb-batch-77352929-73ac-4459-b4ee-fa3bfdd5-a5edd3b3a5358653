@@ -61,6 +61,51 @@ helm repo add froz42 oci://ghcr.io/froz42/kerbernetes
 helm install kerbernetes froz42/kerbernetes
 ```
 
+## Authorization consistency under concurrent logins
+
+Each login flows through
+`SPNEGO → AuthAccount → UpsertServiceAccount → LDAP reconcile → IssueToken`.
+The reconcile step is what turns LDAP group mappings into managed
+`RoleBinding`/`ClusterRoleBinding` objects, and it is the focus of the
+correctness guarantees below:
+
+- **Per-user serialization.** Concurrent logins for the same account are
+  serialized through a reference-counted keyed mutex, so their
+  read-modify-write reconciliation cannot interleave. Concurrent logins for
+  different accounts still run in parallel.
+- **Convergent mutations.** Service-account and binding creation is idempotent
+  (`AlreadyExists` is treated as success), so a retry or a second replica
+  converges on the same objects instead of returning an opaque 500.
+- **Atomic, detached reconciliation.** The create/update/delete sequence runs on
+  a context detached from the request (`context.WithoutCancel`) with a bounded
+  timeout, so a client disconnect or shutdown cannot stop it midway and leave a
+  half-created binding set.
+- **Fresh binding snapshots.** The LDAP group bindings informer deep-copies
+  returned objects (no shared-slice mutation) and relists periodically, so a
+  CRD create/update/delete is reflected for subsequent logins well within the
+  2 second budget.
+- **Graceful drain.** On `SIGINT`/`SIGTERM` the service stops admitting new
+  logins (`503`, retryable), waits for in-flight logins to finish, drains HTTP,
+  then stops the informer.
+
+### Reproducible local verification
+
+The acceptance checks run against an in-process simulated Kubernetes API (the
+fake clientset) and a simulated LDAP directory, with no real cluster or Kerberos
+credentials:
+
+```bash
+make test        # all simulated-chain tests
+make test-race   # concurrent convergence under the race detector
+make bench       # login latency / allocation figures
+```
+
+The tests cover: 20-way concurrent login convergence (no partial 500s),
+exact desired binding sets (missing added, surplus removed), 2-second binding
+change freshness, revocation after binding/membership removal, graceful
+shutdown without half-created bindings, the P95/P99 latency budgets, and the
+informer snapshot-detachment guarantee.
+
 ## Contributing
 
 Contributions are welcome! To contribute:

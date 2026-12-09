@@ -3,6 +3,7 @@ package authctrl
 import (
 	"context"
 	"log/slog"
+	"os"
 
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/froz42/kerbernetes/internal/middlewares"
@@ -28,6 +29,11 @@ func Init(api huma.API, injector *do.Injector) {
 }
 
 func (ctrl *authController) Register(api huma.API) {
+	spnegoMiddleware, err := middlewares.SPNEGO(ctrl.logger, ctrl.env.KeytabPath)
+	if err != nil {
+		ctrl.logger.Error("Failed to initialize SPNEGO middleware", "error", err)
+		os.Exit(1)
+	}
 	huma.Register(api, huma.Operation{
 		Method:      "GET",
 		Path:        "/auth/kerberos",
@@ -35,7 +41,7 @@ func (ctrl *authController) Register(api huma.API) {
 		Description: `This endpoint is used to handle the Kerberos authentication.`,
 		Tags:        []string{"Authentification"},
 		OperationID: "getKerberosAuth",
-		Middlewares: huma.Middlewares{middlewares.SPNEGO(ctrl.logger, ctrl.env.KeytabPath)},
+		Middlewares: huma.Middlewares{spnegoMiddleware},
 	}, ctrl.getKerberosAuth)
 }
 

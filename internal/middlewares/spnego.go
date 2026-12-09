@@ -1,6 +1,7 @@
 package middlewares
 
 import (
+	"fmt"
 	"github.com/danielgtaylor/huma/v2"
 	"github.com/danielgtaylor/huma/v2/adapters/humachi"
 	"github.com/froz42/kerbernetes/internal/security"
@@ -25,10 +26,10 @@ func (w slogWriter) Write(p []byte) (n int, err error) {
 func SPNEGO(
 	logger *slog.Logger,
 	keytabPath string,
-) HumaMiddleware {
+) (HumaMiddleware, error) {
 	kt, err := keytab.Load(keytabPath)
 	if err != nil {
-		log.Fatalf("Failed to load keytab: %v", err)
+		return nil, fmt.Errorf("failed to load keytab %q: %w", keytabPath, err)
 	}
 	logger = logger.With(slog.String("middleware", "SPNEGO"))
 	logger.Info("SPNEGO middleware initialized", "keytabPath", keytabPath)
@@ -52,5 +53,11 @@ func SPNEGO(
 			service.DecodePAC(false),
 		)
 		authHandler.ServeHTTP(w, r)
-	}
+	}, nil
+}
+
+// MustLoadKeytab loads the keytab or aborts: used by wiring that treats a
+// missing keytab as a fatal configuration error.
+func MustLoadKeytab(keytabPath string) (*keytab.Keytab, error) {
+	return keytab.Load(keytabPath)
 }

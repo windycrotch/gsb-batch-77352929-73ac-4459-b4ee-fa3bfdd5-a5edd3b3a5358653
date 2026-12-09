@@ -17,7 +17,7 @@ type K8sService interface {
 	GetNamespace() string
 
 	// GetClientset returns the Kubernetes clientset
-	GetClientset() *kubernetes.Clientset
+	GetClientset() kubernetes.Interface
 
 	// GetRestConfig returns the REST configuration for the Kubernetes client
 	GetRestConfig() *rest.Config
@@ -25,7 +25,7 @@ type K8sService interface {
 
 type k8sService struct {
 	env        envsvc.Env
-	clientset  *kubernetes.Clientset
+	clientset  kubernetes.Interface
 	logger     *slog.Logger
 	namespace  string
 	restConfig *rest.Config
@@ -81,7 +81,7 @@ func (svc *k8sService) GetNamespace() string {
 }
 
 // GetClientset returns the Kubernetes clientset.
-func (svc *k8sService) GetClientset() *kubernetes.Clientset {
+func (svc *k8sService) GetClientset() kubernetes.Interface {
 	return svc.clientset
 }
 

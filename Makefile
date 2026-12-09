@@ -17,4 +17,14 @@ crd:
 generate:
 	hack/generate-code.sh
 
-.PHONY: crd generate
+test: ## Run the simulated-chain test suite (no real cluster credentials needed)
+	go test ./... -count=1 -timeout 300s
+
+test-race: ## Run the concurrent-login convergence tests under the race detector
+	go test ./internal/services/auth/... ./internal/services/k8s/ldapgroupbindings/... \
+		-race -count=2 -timeout 300s
+
+bench: ## Run the login latency/allocation benchmark
+	go test ./internal/services/auth/... -run '^$$' -bench Login -benchtime=100x -count=3
+
+.PHONY: crd generate test test-race bench
