@@ -123,6 +123,15 @@ func New(o Options) *Server {
 	return s
 }
 
+// Close 释放 Server 持有的持久化资源（audit.db 句柄等）。幂等。
+// 生产进程退出时由 main 调用；测试用 t.Cleanup 调用，避免 Windows 上
+// TempDir 清理时 SQLite 文件仍被占用。
+func (s *Server) Close() {
+	if s.audit != nil {
+		_ = s.audit.Close()
+	}
+}
+
 // newA2AServer 组装 A2A 面。
 //
 // 凭据来源与 Lume 侧一致（纯 env / .env）：

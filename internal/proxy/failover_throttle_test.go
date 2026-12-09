@@ -55,6 +55,7 @@ func newFailoverFixture(t *testing.T, badHandler, goodHandler http.HandlerFunc) 
 	}
 	t.Cleanup(func() { rec.Close() })
 	p := New(st, rt, h, rec, skills.New(""))
+	t.Cleanup(p.Close)
 	return p, httptest.NewRecorder(), h
 }
 

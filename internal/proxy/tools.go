@@ -19,7 +19,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -799,13 +798,8 @@ func systemInfo() string {
 	fmt.Fprintf(&sb, "host=%s os=%s arch=%s cpu_cores=%d goroutines=%d uptime=%s",
 		host, runtime.GOOS, runtime.GOARCH, runtime.NumCPU(), runtime.NumGoroutine(),
 		time.Since(procStart).Round(time.Second))
-	if runtime.GOOS == "darwin" || runtime.GOOS == "linux" {
-		var st syscall.Statfs_t
-		if err := syscall.Statfs(".", &st); err == nil {
-			avail := float64(st.Bavail) * float64(st.Bsize)
-			total := float64(st.Blocks) * float64(st.Bsize)
-			fmt.Fprintf(&sb, " disk_avail=%.1fGB/%.1fGB", avail/1e9, total/1e9)
-		}
+	if ds := diskStat(); ds != "" {
+		fmt.Fprintf(&sb, " %s", ds)
 	}
 	fmt.Fprintf(&sb, " mem_alloc=%.1fMB", float64(m.Alloc)/1e6)
 	return sb.String()

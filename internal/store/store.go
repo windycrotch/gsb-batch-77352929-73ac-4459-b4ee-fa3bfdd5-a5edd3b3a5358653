@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -210,10 +209,10 @@ func (s *Store) saveLocked() error {
 		return fmt.Errorf("open config lock: %w", err)
 	}
 	defer lk.Close()
-	if err := syscall.Flock(int(lk.Fd()), syscall.LOCK_EX); err != nil {
+	if err := lockFile(lk); err != nil {
 		return fmt.Errorf("lock config: %w", err)
 	}
-	defer syscall.Flock(int(lk.Fd()), syscall.LOCK_UN)
+	defer unlockFile(lk)
 	// 在临时副本上加密密钥字段后落盘，保持内存态 s.cfg 为明文（proxy 仍需明文鉴权）。
 	draft := s.cfg
 	draft.Providers = append([]Provider(nil), s.cfg.Providers...)

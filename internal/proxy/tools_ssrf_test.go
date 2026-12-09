@@ -64,7 +64,11 @@ func TestReadFileRejectsSymlinkEscape(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := os.Symlink(outside, filepath.Join(root, "link.txt")); err != nil {
-		t.Fatal(err)
+		// Windows 非开发者模式/无 SeCreateSymbolicLinkPrivilege 时创建符号链接
+		// 会被拒绝（A required privilege is not held by the client）；该用例的
+		// 安全语义在支持符号链接的平台（Linux/CI、开启开发者模式的 Windows）
+		// 上照常验证，此处跳过而非误报失败。
+		t.Skipf("symlink unsupported on this host: %v", err)
 	}
 
 	st, err := store.New(filepath.Join(t.TempDir(), "config.json"))

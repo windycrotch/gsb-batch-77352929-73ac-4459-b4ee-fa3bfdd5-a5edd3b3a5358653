@@ -85,6 +85,15 @@ func New(s *store.Store, rt *router.Router, h *router.Tracker, rec *quota.Record
 	return p
 }
 
+// Close 释放 Proxy 持有的持久化资源（memory.db 句柄）。幂等；
+// 生产进程退出时由 main 调用，测试用 t.Cleanup 调用以避免 Windows 上
+// TempDir 清理时 SQLite 文件仍被占用。
+func (p *Proxy) Close() {
+	if p.mem != nil {
+		_ = p.mem.Close()
+	}
+}
+
 // Result 描述一次转发的最终 outcome，用于记账。
 type Result struct {
 	ProviderID      string
@@ -105,6 +114,11 @@ type Result struct {
 	// ClientAbort 表示失败源于客户端断开/取消（context canceled）：
 	// 不是上游故障，不计入 provider 健康熔断，也不再 failover（客户端已走）。
 	ClientAbort bool
+	// wroteClient 表示本 attempt 是否已向客户端写出过响应字节（状态行/响应头
+	// 或任一 SSE 帧）。这是包内控制信号（不进用量流水）：为 false 时上游
+	// 故障仍可安全 failover（客户端还没看到任何响应）；为 true 后重试会把
+	// 两个上游的流拼进同一响应并可能重复记账，故 attempt 固定不再重试。
+	wroteClient bool
 	// Scene 是智能分流命中的场景（chat/reason/code/fast；非 auto 为空）。
 	Scene string
 	// FastPath 是确定性快路径命中标记（方法名/plugin:xx/codegen；未命中为空）。
@@ -723,8 +737,12 @@ func (p *Proxy) attempt(w http.ResponseWriter, r *http.Request, c router.Candida
 	if req.Stream {
 		res := p.streamResponse(w, resp, c, ad)
 		res.Latency = time.Since(started)
-		// 首帧之前就失败才允许重试；一旦写过帧就只能认了。
-		return res, false
+		// 只有「尚未向客户端写出任何响应字节」且失败确实来自上游时才允许
+		// 换下一个候选：此时客户端还没看到状态行/帧，failover 拿到的是一条
+		// 完整流。一旦写过帧（wroteClient=true），必须就地收敛——重试会把
+		// 两家的 SSE 拼进同一响应、客户端收到两段内容，且 Handle 会重复记账。
+		// 客户端取消同理：客户端已离开，换候选只是白烧上游调用。
+		return res, res.ProviderFault && !res.wroteClient && !res.ClientAbort
 	}
 
 	res := p.bufferedResponse(w, resp, c, ad)
@@ -776,6 +794,21 @@ func (p *Proxy) bufferedResponse(w http.ResponseWriter, resp *http.Response, c r
 }
 
 // streamResponse 逐帧转发 SSE，并从最后一帧里取 usage。
+//
+// 终态收敛（三种可解释结果）：
+//   - 上游正常发完 [DONE]（或 [DONE] 后 EOF）：成功，Result.Err 为空，
+//     Handle 上报 ReportSuccess 并按最后一帧 usage 记账；
+//   - 上游发出若干帧（可能已含 usage 帧）后断流（EOF 前无 [DONE]、连接
+//     重置、读超时）：丢弃残缺半行，补发标准终止帧 "data: [DONE]"，保留
+//     已收到的最后一帧 usage，Result 置 ProviderFault——Handle 据此把该
+//     上游记一次故障并进入冷却；因已向客户端写过字节，attempt 不再 failover
+//     （避免两段流拼接与重复记账）；
+//   - 客户端主动取消（下游 r.Context 取消 / 写客户端失败 / 读错误包装
+//     context.Canceled）：Result 置 ClientAbort + Status=499，不计上游故障、
+//     不补发终止帧、不 failover。
+//
+// 响应头/状态行延迟到第一个完整帧即将转发时才写出：若上游在首帧之前就
+// 断流，本请求尚未向客户端写出任何字节，attempt 可安全 failover 到下一候选。
 func (p *Proxy) streamResponse(w http.ResponseWriter, resp *http.Response, c router.Candidate, ad adapter.ProtocolAdapter) Result {
 	res := Result{
 		ProviderID:    c.ProviderID,
@@ -793,45 +826,91 @@ func (p *Proxy) streamResponse(w http.ResponseWriter, resp *http.Response, c rou
 		res.ProviderFault = true
 		return res
 	}
-	copyResponseHeaders(w.Header(), resp.Header)
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.Header().Set("X-LLM-Router-Provider", c.ProviderID)
-	w.WriteHeader(resp.StatusCode)
 
 	flusher, _ := w.(http.Flusher)
-	if flusher != nil {
-		flusher.Flush()
-	}
-
 	var prompt, completion, total int
 	br := bufio.NewReaderSize(resp.Body, 32*1024)
-	wrote := false
+	// wroteAnyLine：是否已向客户端转发过至少一个完整 SSE 行（含注释行/帧）。
+	// sawDone：上游原生 [DONE] 已出现。sentDone：本函数已补发过终止帧。
+	wroteAnyLine := false
 	sawDone := false
-	// finishStream 在上游流意外中断（EOF 前无 [DONE]、读错误、上下文超时）
-	// 时补发终止帧并告警。不补的话客户端 SSE 解析器（openai SDK 的
+	sentDone := false
+
+	// writeHeaders 幂等提交响应状态行与 SSE 响应头。首个完整帧写出前才调用，
+	// 使「首帧前断流」对客户端保持零字节、可安全 failover。
+	writeHeaders := func() {
+		if res.wroteClient {
+			return
+		}
+		res.wroteClient = true
+		copyResponseHeaders(w.Header(), resp.Header)
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.Header().Set("X-LLM-Router-Provider", c.ProviderID)
+		w.WriteHeader(resp.StatusCode)
+		if flusher != nil {
+			flusher.Flush()
+		}
+	}
+	// 上游 4xx/5xx 流：错误状态码必须立即透出给客户端（它要靠状态码决定
+	// 退避/报错），不等首帧。走到这里的 5xx 已在 attempt 前置分支处理，
+	// 此处主要覆盖漏网的 4xx SSE 形态。
+	if resp.StatusCode >= 400 {
+		writeHeaders()
+	}
+
+	// emitDone 在上游流意外中断（EOF 前无 [DONE]、读错误、上下文超时）
+	// 时补发标准终止帧并告警。不补的话客户端 SSE 解析器（openai SDK 的
 	// SSEDecoder）会把流的静默截断当成损坏帧 json.loads 崩溃——
 	// 2026-10-24 实况：deepseek 主路 failover 到 siliconflow，3 分钟
 	// context deadline exceeded，半行 data 帧已写给客户端 →
 	// JSONDecodeError → run.py exit 1，整轮 PSE 崩掉。
-	finishStream := func(reason string) {
-		if sawDone || !wrote {
+	// 仅在确实写过内容时补发；零字节时由 attempt 走 failover。
+	emitDone := func(reason string) {
+		if sentDone || sawDone || !wroteAnyLine {
 			return
 		}
+		sentDone = true
 		if _, werr := io.WriteString(w, "data: [DONE]\n\n"); werr == nil && flusher != nil {
 			flusher.Flush()
 		}
 		slog.Warn("upstream stream truncated, sent synthetic [DONE]",
 			"provider", c.ProviderID, "upstream_model", c.UpstreamModel, "reason", reason)
 	}
+
+	// clientAbort 收敛客户端取消：与上游故障严格区分（Status=499 沿用
+	// 入口 Do 失败分支与 quota 聚合的既有约定，499 不计错误率）。
+	clientAbort := func(err error) Result {
+		res.ClientAbort = true
+		res.Status = 499
+		res.Err = fmt.Sprintf("client aborted: %v", err)
+		res.PromptTokens, res.CompletionToken, res.TotalTokens = prompt, completion, total
+		return res
+	}
+
+	// downstreamCanceled 双重确认客户端已离开：除错误文本/包装链外，再看
+	// 上游请求上下文（派生自下游 r.Context()）是否已被取消。上游断连不会
+	// 取消该上下文，因此不会把上游 reset 误判成客户端取消。
+	downstreamCanceled := func(err error) bool {
+		if isClientAbort(err) {
+			return true
+		}
+		if resp.Request != nil && resp.Request.Context() != nil &&
+			resp.Request.Context().Err() == context.Canceled {
+			return true
+		}
+		return false
+	}
+
 	for {
 		line, err := br.ReadString('\n')
 		if line != "" {
 			if err != nil && !strings.HasSuffix(line, "\n") {
 				// 上游中断留下的半行帧：JSON 必残，写给客户端只会让 SSE
-				// 解析器崩。丢弃（内容损失仅最后半行），走 finishStream。
+				// 解析器崩。丢弃（内容损失仅最后半行），由下方 err 分支
+				// 统一分类并 emitDone。
 				slog.Warn("dropping partial SSE frame from upstream",
 					"provider", c.ProviderID, "upstream_model", c.UpstreamModel, "bytes", len(line))
 			} else {
@@ -843,7 +922,7 @@ func (p *Proxy) streamResponse(w http.ResponseWriter, resp *http.Response, c rou
 					}
 					if converted, skip, convErr := ad.ConvertStreamEvent([]byte(payload)); convErr == nil && !skip {
 						line = "data: " + string(converted) + "\n"
-						// 从转换后的事件里解析 usage
+						// 从转换后的事件里解析 usage（保留「已收到的最后一帧」）。
 						if pt, ct, tt, ok := parseSSEUsage(line); ok {
 							prompt, completion, total = pt, ct, tt
 						}
@@ -852,11 +931,11 @@ func (p *Proxy) streamResponse(w http.ResponseWriter, resp *http.Response, c rou
 						continue
 					}
 				}
-				wrote = true
+				writeHeaders()
+				wroteAnyLine = true
 				if _, werr := io.WriteString(w, line); werr != nil {
-					res.Err = fmt.Sprintf("write client: %v", werr)
-					res.PromptTokens, res.CompletionToken, res.TotalTokens = prompt, completion, total
-					return res
+					// 写给客户端失败：基本只能是客户端已断开，不是上游的错。
+					return clientAbort(fmt.Errorf("write client: %w", werr))
 				}
 				if flusher != nil {
 					flusher.Flush()
@@ -864,27 +943,40 @@ func (p *Proxy) streamResponse(w http.ResponseWriter, resp *http.Response, c rou
 			}
 		}
 		if err != nil {
-			if err == io.EOF {
-				finishStream("eof without [DONE]")
-				break
+			// 走到这里的 >=400 响应是 attempt 状态码分支未特判的通用 4xx
+			// （错误体已被缓冲重置）：状态码与归因已由 attempt 处理，这里
+			// 原样结束即可，不能按「流截断」再计一次 provider 故障。
+			if resp.StatusCode >= 400 {
+				res.Err = fmt.Sprintf("upstream %d in stream", resp.StatusCode)
+				res.PromptTokens, res.CompletionToken, res.TotalTokens = prompt, completion, total
+				return res
 			}
-			if !wrote {
-				// 首帧之前断流：上游问题，标记为故障。
-				// 客户端断开（context canceled）除外：不是上游的错。
-				if isClientAbort(err) {
-					res.Err = fmt.Sprintf("client aborted: %v", err)
-					res.ClientAbort = true
-				} else {
-					res.Err = fmt.Sprintf("read upstream stream: %v", err)
-					res.ProviderFault = true
+			if errors.Is(err, io.EOF) {
+				if sawDone {
+					// 原生 [DONE] 已转发：完整流，成功收敛。
+					break
 				}
-			} else if !isClientAbort(err) {
-				// 已写部分帧后断流：内容被截断，标记故障供熔断与观测
-				// （早年此分支静默 return，截断既不计故障也无日志）。
-				res.Err = fmt.Sprintf("read upstream stream after partial write: %v", err)
+				// 上游优雅关流但从未发 [DONE]：这是中途断流（截断），
+				// 旧实现这里直接 break，Result.Err 为空 → Handle 反而
+				// ReportSuccess，断流上游健康分上升、永不降级，且账目
+				// 可能停在零 token。现在显式记一次上游故障并补终止帧。
+				res.Err = "upstream stream ended without [DONE] (truncated)"
 				res.ProviderFault = true
-				finishStream(res.Err)
+				emitDone("eof without [DONE]")
+				res.PromptTokens, res.CompletionToken, res.TotalTokens = prompt, completion, total
+				return res
 			}
+			if downstreamCanceled(err) {
+				// 客户端断开/取消（context canceled）：不是上游故障，
+				// 不计健康熔断，也不值得 failover（客户端已走）。
+				return clientAbort(err)
+			}
+			// 读上游流出错（连接重置 / 超时 / 半截帧后的传输错误）：
+			// 无论是否已写帧都是上游故障，计入健康熔断。已写帧的补
+			// 终止帧；零字节的由 attempt 安全 failover。
+			res.Err = fmt.Sprintf("read upstream stream: %v", err)
+			res.ProviderFault = true
+			emitDone(res.Err)
 			res.PromptTokens, res.CompletionToken, res.TotalTokens = prompt, completion, total
 			return res
 		}

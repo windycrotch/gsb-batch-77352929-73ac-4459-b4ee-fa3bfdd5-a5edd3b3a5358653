@@ -51,6 +51,7 @@ func TestAllCandidatesThrottledPassthrough(t *testing.T) {
 	defer rec.Close()
 	sk := skills.New("")
 	p := New(st, rt, h, rec, sk)
+	t.Cleanup(p.Close)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	w := httptest.NewRecorder()
@@ -106,6 +107,7 @@ func TestQuotaExhaustedLongCooldown(t *testing.T) {
 	defer rec.Close()
 	sk := skills.New("")
 	p := New(st, rt, h, rec, sk)
+	t.Cleanup(p.Close)
 
 	body := []byte(`{"model":"m","messages":[{"role":"user","content":"hi"}]}`)
 	// 第一次：吃 403，触发长冷却。

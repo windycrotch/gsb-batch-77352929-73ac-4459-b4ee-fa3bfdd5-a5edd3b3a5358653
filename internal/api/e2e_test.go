@@ -291,11 +291,14 @@ func newEnv(t *testing.T, mode string) *env {
 	if err != nil {
 		t.Fatalf("recorder: %v", err)
 	}
+	t.Cleanup(func() { _ = rec.Close() })
 	limiter := quota.NewLimiter(rec)
 	tracker := router.NewTracker(3, 60)
 	rt := router.New(st, tracker)
 	px := proxy.New(st, rt, tracker, rec, nil)
+	t.Cleanup(px.Close)
 	srv := New(Options{Store: st, Rec: rec, Limiter: limiter, Router: rt, Health: tracker, Proxy: px})
+	t.Cleanup(srv.Close)
 
 	plaintext, hash, display, err := auth.Generate()
 	if err != nil {

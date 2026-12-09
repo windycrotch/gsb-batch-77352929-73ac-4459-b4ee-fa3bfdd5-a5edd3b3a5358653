@@ -60,6 +60,7 @@ func TestFailoverChainCollected(t *testing.T) {
 	defer rec.Close()
 	sk := skills.New("")
 	p := New(st, rt, h, rec, sk)
+	t.Cleanup(p.Close)
 
 	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
 	w := httptest.NewRecorder()

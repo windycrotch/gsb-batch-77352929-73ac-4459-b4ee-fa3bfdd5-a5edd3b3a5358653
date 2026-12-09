@@ -199,7 +199,9 @@ func newTwoCandAgentProxy(t *testing.T, first, second http.HandlerFunc) *Proxy {
 		t.Fatalf("recorder: %v", err)
 	}
 	t.Cleanup(func() { _ = rec.Close() })
-	return New(st, router.New(st, h), h, rec, skills.New(""))
+	p := New(st, router.New(st, h), h, rec, skills.New(""))
+	t.Cleanup(p.Close)
+	return p
 }
 
 // 客户端断开/取消时 agentRound 必须立即短路：归因当前候选、不再换下游

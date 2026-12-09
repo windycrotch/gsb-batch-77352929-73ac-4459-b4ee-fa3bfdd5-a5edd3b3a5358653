@@ -1,7 +1,15 @@
 // Command mockupstream 是一个假的 OpenAI 兼容服务，用于本地联调与冒烟测试。
 //
-// 用法：mockupstream -addr :8799 -mode ok|stream|500
+// 用法：mockupstream -addr :8799 -mode ok|stream|cut|cutreset|500
 // 它不调用任何真实模型，只按 OpenAI 协议返回固定内容，适合验证路由与用量统计。
+//
+// 断流脚本（用于流式中断验收）：
+//   - -mode cut：每个流式请求在发出 5 个内容帧 + 最后一帧 usage 后优雅关流
+//     （不发 [DONE]，客户端读到 EOF），模拟「上游发出若干帧后断流」；
+//   - -mode cutreset：同上，但通过 Hijack 直接关闭 TCP 连接（连接重置）；
+//   - -mode stream（或 ok）下，客户端仍可逐请求用请求头 X-Mock-Cut 控制：
+//     "1" = 该请求优雅断流，"reset" = 重置断流；不带该头则完整返回 [DONE]。
+//     这样可用一个 mock 实例复现「50 并发中 20 个断流」的混合批次。
 package main
 
 import (
@@ -14,7 +22,7 @@ import (
 
 func main() {
 	addr := flag.String("addr", ":8799", "listen address")
-	mode := flag.String("mode", "ok", "ok | stream | 500")
+	mode := flag.String("mode", "ok", "ok | stream | cut | cutreset | 500")
 	flag.Parse()
 
 	mux := http.NewServeMux()
@@ -60,23 +68,43 @@ func main() {
 			w.Header().Set("Content-Type", "text/event-stream")
 			w.WriteHeader(http.StatusOK)
 			fl := w.(http.Flusher)
+			writeChunk := func(v map[string]any) {
+				b, _ := json.Marshal(v)
+				_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
+				fl.Flush()
+			}
+			// 若干内容帧。
 			for _, word := range []string{"你", "好", "，", "世", "界"} {
-				chunk := map[string]any{
+				writeChunk(map[string]any{
 					"choices": []any{map[string]any{
 						"delta": map[string]any{"content": word},
 					}},
-				}
-				b, _ := json.Marshal(chunk)
-				_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
-				fl.Flush()
+				})
 				time.Sleep(30 * time.Millisecond)
 			}
-			last := map[string]any{
+			// 最后一帧携带 usage：断流前已收到，网关应按此结算而非记零。
+			writeChunk(map[string]any{
 				"choices": []any{},
 				"usage":   map[string]any{"prompt_tokens": 9, "completion_tokens": 5, "total_tokens": 14},
+			})
+
+			// 断流判定：模式级 cut/cutreset，或逐请求 X-Mock-Cut 头。
+			cutByHeader := r.Header.Get("X-Mock-Cut")
+			cut := *mode == "cut" || *mode == "cutreset" || cutByHeader != ""
+			reset := *mode == "cutreset" || cutByHeader == "reset"
+			if cut {
+				if reset {
+					// 模拟连接被重置：Hijack 后直接关闭底层 TCP。
+					if hj, ok := w.(http.Hijacker); ok {
+						if conn, _, err := hj.Hijack(); err == nil {
+							_ = conn.Close()
+						}
+					}
+					return
+				}
+				// 优雅断流：handler 返回，客户端读到 EOF 且无 [DONE]。
+				return
 			}
-			b, _ := json.Marshal(last)
-			_, _ = w.Write([]byte("data: " + string(b) + "\n\n"))
 			_, _ = w.Write([]byte("data: [DONE]\n\n"))
 			fl.Flush()
 			return
