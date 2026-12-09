@@ -67,6 +67,8 @@ type port struct {
 	log         zerolog.Logger
 	ctx         context.Context
 	listener    net.Listener
+	view        *detachableListener
+	acceptor    *acceptor
 	cancel      context.CancelFunc
 	httpServer  *http.Server
 	transport   *http.Transport
@@ -74,6 +76,7 @@ type port struct {
 	sem         chan struct{}
 	activeConns atomic.Int64
 	started     atomic.Bool
+	drained     atomic.Bool
 	mtx         sync.Mutex
 }
 
@@ -364,6 +367,15 @@ type portProxyParams struct {
 	// 0 means "use defaultMaxHTTPConns". Exposed for testability (small limit)
 	// — mirrors newPortTCPWithLimit. See limitedListener.
 	MaxHTTPConns int
+	// TransportIdleTimeout overrides the reverse-proxy transport's idle
+	// keep-alive timeout. 0 uses the package default (idleConnTimeout).
+	// Exposed for tests that need idle upstream connections reaped
+	// deterministically during drain.
+	TransportIdleTimeout time.Duration
+	// TransportDisableKeepAlives disables upstream connection pooling.
+	// Test-only: connections that finish during a drain are never returned
+	// to a pool, so no persistConn goroutines outlive teardown.
+	TransportDisableKeepAlives bool
 }
 
 func newPortProxy(p portProxyParams) *port {
@@ -374,10 +386,15 @@ func newPortProxy(p portProxyParams) *port {
 	if !p.PortConfig.TLSValidate {
 		log.Warn().Str("port", p.PortConfig.String()).Msg("TLS validation disabled for this port")
 	}
+	transportIdleTimeout := p.TransportIdleTimeout
+	if transportIdleTimeout <= 0 {
+		transportIdleTimeout = idleConnTimeout
+	}
 	tr := &http.Transport{
 		TLSClientConfig:     &tls.Config{InsecureSkipVerify: !p.PortConfig.TLSValidate}, //nolint:gosec // G402: config-driven TLS validation toggle
 		MaxIdleConnsPerHost: maxIdleConnsPerHost,
-		IdleConnTimeout:     idleConnTimeout,
+		IdleConnTimeout:     transportIdleTimeout,
+		DisableKeepAlives:   p.TransportDisableKeepAlives,
 	}
 
 	// Pre-compute the management HTTP port as a string. isManagementTarget
@@ -520,6 +537,15 @@ func (p *port) startWithListener(l net.Listener) error {
 		return fmt.Errorf("port closed before start: %w", err)
 	}
 
+	// Wrap an acceptor-backed listener with a fresh view so Pause can
+	// detach the serve loop while keeping the provider-owned listener
+	// open. Raw listeners (tests) are served unchanged.
+	if acc, ok := l.(*acceptor); ok {
+		p.acceptor = acc
+		p.view = acc.newView()
+		l = p.view
+	}
+
 	// p.sem is non-nil for proxy ports (bounded) and nil for redirect ports
 	// (no cap needed — redirect handlers are O(1) per request).
 	if p.sem != nil {
@@ -559,6 +585,74 @@ func (p *port) close() error {
 
 	// http.Server.Shutdown closes the listener; skip explicit Close() to
 	// avoid "use of closed network connection" double-close errors.
+
+	if p.transport != nil {
+		p.transport.CloseIdleConnections()
+	}
+
+	if p.limiter != nil {
+		p.limiter.close()
+	}
+
+	p.cancel()
+
+	return errs
+}
+
+// drain performs the ordered teardown for proxy removal / shutdown:
+//
+//  1. httpServer.Shutdown stops accepting new connections immediately and
+//     lets in-flight requests finish until ctx expires (the grace period).
+//  2. If the grace period elapses with requests still active,
+//     httpServer.Close forcibly closes them — guaranteeing return even for
+//     long-lived streams (SSE, websockets, slow clients).
+//  3. Transport (upstream keep-alive pool), limiter and context are
+//     released.
+//
+// The provider-owned listener survives Shutdown via the detachable view
+// (only the view is closed); Proxy.close() later destroys the acceptor and
+// the underlying listener. Idempotent.
+func (p *port) drain(ctx context.Context) error {
+	if !p.drained.CompareAndSwap(false, true) {
+		return nil
+	}
+
+	var errs error
+
+	// Drop any idle upstream keep-alive connections up front so they don't
+	// survive the drain. A second CloseIdleConnections after the grace
+	// window reaps conns that return to the pool while shutdown is in
+	// flight.
+	if p.transport != nil {
+		p.transport.CloseIdleConnections()
+	}
+
+	if p.httpServer != nil {
+		// Shutdown honors the caller's grace budget. A canceled/expired
+		// ctx makes Shutdown return promptly without killing active conns.
+		if err := p.httpServer.Shutdown(ctx); err != nil &&
+			!errors.Is(err, context.Canceled) &&
+			!errors.Is(err, context.DeadlineExceeded) {
+			errs = errors.Join(errs, err)
+		}
+
+		// Grace period over: forcibly close any connection still active.
+		// Close is idempotent after Shutdown and only acts on live conns.
+		if err := p.httpServer.Close(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errs = errors.Join(errs, err)
+		}
+	}
+
+	// Release the provider-owned listener and stop the acceptor feeder so
+	// the port resource is fully reclaimed. Idempotent via destroyOnce.
+	// Read under mtx: startWithListener writes acceptor while holding it,
+	// and a drain can race a still-starting serve loop.
+	p.mtx.Lock()
+	acc := p.acceptor
+	p.mtx.Unlock()
+	if acc != nil {
+		errs = errors.Join(errs, acc.destroy())
+	}
 
 	if p.transport != nil {
 		p.transport.CloseIdleConnections()

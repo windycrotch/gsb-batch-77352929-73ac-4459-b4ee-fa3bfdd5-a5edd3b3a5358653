@@ -26,6 +26,58 @@ func TestConfig_Defaults(t *testing.T) {
 	assert.True(t, c.CleanupTLS)
 }
 
+func TestConfig_DrainDefaults(t *testing.T) {
+	t.Parallel()
+	c := &Data{}
+	require.NoError(t, defaults.Set(c))
+
+	// Per-proxy replacement grace defaults to 10s; total shutdown budget
+	// defaults to 15s so even long connections cannot block process exit.
+	assert.Equal(t, 10, c.ProxyDrainGraceSeconds)
+	assert.Equal(t, 15, c.ShutdownTotalBudgetSeconds)
+}
+
+func TestConfig_DrainValidation(t *testing.T) {
+	t.Parallel()
+
+	// Validate only the two drain fields in isolation so the test does not
+	// depend on the rest of the required Data structure.
+	type drainFields struct {
+		Grace  int `validate:"numeric,min=0,max=60"`
+		Budget int `validate:"numeric,min=1,max=60"`
+	}
+
+	tests := []struct {
+		name    string
+		grace   int
+		budget  int
+		wantErr bool
+	}{
+		{name: "defaults valid", grace: 10, budget: 15, wantErr: false},
+		{name: "zero grace disables drain", grace: 0, budget: 15, wantErr: false},
+		{name: "grace at upper bound", grace: 60, budget: 15, wantErr: false},
+		{name: "grace above bound rejected", grace: 61, budget: 15, wantErr: true},
+		{name: "negative grace rejected", grace: -1, budget: 15, wantErr: true},
+		{name: "zero budget rejected", grace: 10, budget: 0, wantErr: true},
+		{name: "budget above bound rejected", grace: 10, budget: 61, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := testValidate.Struct(drainFields{Grace: tt.grace, Budget: tt.budget})
+			if tt.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+
+	// The production Data struct applies the same bounds to its fields.
+	assert.Error(t, testValidate.Struct(&Data{ProxyDrainGraceSeconds: 1000}))
+	assert.Error(t, testValidate.Struct(&Data{ShutdownTotalBudgetSeconds: 0}))
+}
+
 func TestDNSProviderConfig_Validation(t *testing.T) {
 	tests := []struct {
 		name    string

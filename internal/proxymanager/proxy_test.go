@@ -111,6 +111,7 @@ type stubPortHandler struct {
 	closeErr            error
 	startedWithListener atomic.Bool
 	closed              atomic.Bool
+	drained             atomic.Bool
 }
 
 var _ portHandler = (*stubPortHandler)(nil)
@@ -121,6 +122,12 @@ func (s *stubPortHandler) startWithListener(_ net.Listener) error {
 }
 
 func (s *stubPortHandler) close() error {
+	s.closed.Store(true)
+	return s.closeErr
+}
+
+func (s *stubPortHandler) drain(_ context.Context) error {
+	s.drained.Store(true)
 	s.closed.Store(true)
 	return s.closeErr
 }

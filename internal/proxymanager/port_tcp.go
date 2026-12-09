@@ -35,6 +35,8 @@ const (
 type tcpPort struct {
 	log         zerolog.Logger
 	listener    net.Listener
+	view        *detachableListener
+	acceptor    *acceptor
 	ctx         context.Context
 	metrics     *metrics.Metrics
 	cancel      context.CancelFunc
@@ -47,6 +49,13 @@ type tcpPort struct {
 	activeConns atomic.Int64
 	mtx         sync.Mutex
 	started     atomic.Bool
+	drained     atomic.Bool
+	// forceClose is closed when the drain grace period elapses (or an
+	// immediate teardown runs). Every in-flight connection watches it and
+	// forcibly closes both ends, guaranteeing drain() always returns even
+	// with long-lived idle connections.
+	forceClose chan struct{}
+	forceOnce  sync.Once
 }
 
 // idleTimeoutConn wraps a net.Conn, resetting read/write deadlines before
@@ -90,14 +99,15 @@ func newPortTCPWithLimit(
 	ctxPort, cancel := context.WithCancel(ctx)
 
 	tp := &tcpPort{
-		log:       log.With().Str("port", pconfig.String()).Logger(),
-		ctx:       ctxPort,
-		cancel:    cancel,
-		pconfig:   pconfig,
-		metrics:   metrics,
-		proxyName: proxyName,
-		portName:  portName,
-		sem:       make(chan struct{}, maxConns),
+		log:        log.With().Str("port", pconfig.String()).Logger(),
+		ctx:        ctxPort,
+		cancel:     cancel,
+		pconfig:    pconfig,
+		metrics:    metrics,
+		proxyName:  proxyName,
+		portName:   portName,
+		sem:        make(chan struct{}, maxConns),
+		forceClose: make(chan struct{}),
 	}
 
 	return tp
@@ -108,6 +118,14 @@ func (p *tcpPort) startWithListener(l net.Listener) error {
 		l.Close()
 		return fmt.Errorf("tcp port closed before start: %w", err)
 	}
+	// Production listeners are wrapped in an acceptor so Pause can detach
+	// the serve loop without closing the provider-owned listener. Raw
+	// listeners passed directly by tests are served unchanged.
+	if acc, ok := l.(*acceptor); ok {
+		p.acceptor = acc
+		p.view = acc.newView()
+		l = p.view
+	}
 	p.listener = l
 	p.acceptWg.Add(1)
 	p.started.Store(true)
@@ -117,7 +135,7 @@ func (p *tcpPort) startWithListener(l net.Listener) error {
 
 	go func() {
 		<-p.ctx.Done()
-		l.Close()
+		_ = l.Close()
 	}()
 
 	for retries := 0; ; retries++ {
@@ -203,7 +221,7 @@ func (p *tcpPort) handleConn(clientConn net.Conn) {
 	defer close(stop)
 	go func() {
 		select {
-		case <-p.ctx.Done():
+		case <-p.forceClose:
 			closeClient()
 			closeBackend()
 		case <-stop:
@@ -233,6 +251,11 @@ func (p *tcpPort) handleConn(clientConn net.Conn) {
 	}
 }
 
+// close stops the accept loop while keeping the provider-owned listener
+// alive (Pause semantics). For an acceptor-backed listener only the view is
+// detached; the acceptor keeps the underlying listener open for a later
+// Resume. Established connections are NOT forcibly closed here — they
+// continue until they finish on their own or a drain() runs.
 func (p *tcpPort) close() error {
 	p.mtx.Lock()
 	var errs error
@@ -245,6 +268,96 @@ func (p *tcpPort) close() error {
 
 	if p.started.Load() {
 		p.acceptWg.Wait()
+	}
+
+	return errs
+}
+
+// signalForceClose closes the forceClose channel once, causing every
+// in-flight connection goroutine to close both client and backend conns.
+func (p *tcpPort) signalForceClose() {
+	p.forceOnce.Do(func() { close(p.forceClose) })
+}
+
+// drain implements the ordered teardown:
+//  1. Stop accepting new connections (detach the view / close the listener).
+//  2. Keep established connections forwarding until ctx expires.
+//  3. Forcibly close everything still open and wait for goroutines to exit.
+//
+// Idempotent: repeated or concurrent calls converge on one teardown.
+func (p *tcpPort) drain(ctx context.Context) error {
+	if !p.drained.CompareAndSwap(false, true) {
+		// A drain is already in progress / done. Wait for it to release
+		// the accept loop so callers never observe a half-torn-down port.
+		if p.started.Load() {
+			p.acceptWg.Wait()
+		}
+		return nil
+	}
+
+	p.mtx.Lock()
+	var errs error
+	if p.listener != nil {
+		errs = errors.Join(errs, p.listener.Close())
+	}
+	acc := p.acceptor
+	p.mtx.Unlock()
+
+	// Grace period: wait for in-flight connections to finish naturally,
+	// but return as soon as the last one closes instead of burning the
+	// whole grace window when nothing is still connected.
+	//
+	// Polling activeConns (an atomic) rather than spawning a concurrent
+	// p.wg.Wait() avoids a sync.WaitGroup misuse: the accept loop may still
+	// be calling wg.Add while this drain runs, and Wait racing Add when the
+	// counter can reach zero is explicitly unsupported.
+	connsDone := make(chan struct{})
+	stopPoll := make(chan struct{})
+	var pollOnce sync.Once
+	stopPoller := func() { pollOnce.Do(func() { close(stopPoll) }) }
+	go func() {
+		ticker := time.NewTicker(2 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if p.activeConns.Load() == 0 {
+				close(connsDone)
+				return
+			}
+			select {
+			case <-ticker.C:
+			case <-stopPoll:
+				return
+			}
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		// Grace elapsed (or zero-grace): force every connection closed.
+		stopPoller()
+		p.signalForceClose()
+	case <-connsDone:
+		// All connections finished naturally; stop the poller so it does
+		// not leak a goroutine.
+		stopPoller()
+	}
+
+	p.cancel()
+
+	if p.started.Load() {
+		p.acceptWg.Wait()
+	}
+	// By now the listener is closed and no new Add can occur, so waiting
+	// on the WaitGroup here is race-free.
+	p.wg.Wait()
+
+	// Final teardown: release the provider-owned listener and stop the
+	// acceptor's feeder goroutine. Idempotent via destroyOnce.
+	if acc != nil {
+		errs = errors.Join(errs, acc.destroy())
+	}
+
+	if p.metrics != nil {
+		p.metrics.SetConnectionsActive(p.proxyName, p.portName, 0)
 	}
 
 	return errs

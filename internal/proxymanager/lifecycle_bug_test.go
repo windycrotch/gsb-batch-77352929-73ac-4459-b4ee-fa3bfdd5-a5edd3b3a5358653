@@ -73,6 +73,10 @@ func (m *mockPortHandler) close() error {
 	m.closed = true
 	return nil
 }
+func (m *mockPortHandler) drain(_ context.Context) error {
+	m.closed = true
+	return nil
+}
 
 // -----------------------------------------------------------------------------
 // M1: Pause() does not reset health / connection metrics

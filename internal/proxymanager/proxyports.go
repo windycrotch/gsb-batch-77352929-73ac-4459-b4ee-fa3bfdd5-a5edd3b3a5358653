@@ -112,11 +112,16 @@ func (proxy *Proxy) startListeners() error {
 
 func (proxy *Proxy) startPort(name string, l net.Listener) {
 	proxy.mtx.RLock()
-	defer proxy.mtx.RUnlock()
+	p, ok := proxy.ports[name]
+	proxy.mtx.RUnlock()
 
-	if p, ok := proxy.ports[name]; ok {
+	if ok {
+		// Bind the provider listener to a persistent acceptor so it
+		// survives Pause (view detach) and Resume (new view) without the
+		// provider ever recreating the listener.
+		wrapped := proxy.acceptorFor(name, l)
 		go func() {
-			if err := p.startWithListener(l); err != nil {
+			if err := p.startWithListener(wrapped); err != nil {
 				proxy.log.Error().Err(err).Msg("error starting port")
 				proxy.setStatus(model.ProxyStatusError)
 			}

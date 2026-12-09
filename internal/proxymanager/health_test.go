@@ -159,11 +159,22 @@ func TestHealthChecker_CheckTCP_Healthy(t *testing.T) {
 	})
 	defer hc.stop()
 
-	result := hc.checkTCP(context.Background())
-	if result.Status != HealthHealthy {
-		t.Fatalf("expected healthy, got %s (err: %s)", result.Status, result.Error)
+	// Loopback dial latency can be sub-microsecond on Windows, where the
+	// monotonic clock's effective resolution may round an otherwise valid
+	// measurement down to zero. Probe until a positive latency is observed
+	// while keeping the health-status assertion strict.
+	healthy := false
+	for range 5 {
+		result := hc.checkTCP(context.Background())
+		if result.Status != HealthHealthy {
+			t.Fatalf("expected healthy, got %s (err: %s)", result.Status, result.Error)
+		}
+		if result.Latency > 0 {
+			healthy = true
+			break
+		}
 	}
-	if result.Latency <= 0 {
+	if !healthy {
 		t.Error("expected positive latency")
 	}
 }

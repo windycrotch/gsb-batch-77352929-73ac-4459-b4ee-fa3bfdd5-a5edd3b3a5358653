@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: 2026 Paulo Almeida <almeidapaulopt@gmail.com>
+// SPDX-FileCopyrightText: 2026 Paulo Almeida
 // SPDX-License-Identifier: MIT
 
 package proxymanager
@@ -31,8 +31,18 @@ func portStartLock(ctx context.Context, mtx *sync.Mutex, started *atomic.Bool) e
 	return nil
 }
 
-// portHandler is the interface implemented by all port types (HTTP proxy, HTTP redirect, TCP forward).
+// portHandler is the interface implemented by all port types (HTTP proxy,
+// HTTP redirect, TCP forward, UDP forward).
 type portHandler interface {
 	startWithListener(net.Listener) error
+	// close stops the serve loop and releases per-serve resources while
+	// keeping provider-owned listeners alive where supported (used by
+	// Pause). It is idempotent.
 	close() error
+	// drain stops accepting new connections, keeps established connections
+	// forwarding until ctx expires or they finish naturally, then forcibly
+	// closes everything still open and releases ALL resources including the
+	// provider-owned listener/upstream connections. Used by proxy removal
+	// and full shutdown. It is idempotent and safe to call after close().
+	drain(ctx context.Context) error
 }

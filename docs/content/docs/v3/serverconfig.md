@@ -94,6 +94,8 @@ admins: [] # Tailscale UserProfile.IDs authorized for admin actions (optional)
             # Example: admins: ["12345" # alice@github, "67890" # bob@example.com]
 adminAllowLocalhost: false # Permit localhost to bypass admin allowlist (for bootstrapping)
 shutdownDrainSeconds: 0 # Seconds to keep listeners open after health goes not-ready before shutdown (0=disabled, max 300)
+proxyDrainGraceSeconds: 10 # Grace seconds for established connections during proxy replacement/removal (0=immediate, max 60)
+shutdownTotalBudgetSeconds: 15 # Hard cap in seconds for draining all proxies during a full shutdown (max 60)
 ```
 
 ### Configuration Sections
@@ -688,6 +690,33 @@ shutdownDrainSeconds: 30
 > [!TIP]
 > Set this when running TSDProxy behind a load balancer (e.g. Docker Swarm
 > or a reverse proxy health-checking `/health/ready/`).
+
+##### proxyDrainGraceSeconds
+
+Grace period, in seconds, given to established connections when a proxy is
+replaced (same hostname re-created) or removed. The affected proxy stops
+accepting **new** connections immediately, while connections already
+established keep being forwarded until they finish naturally or this window
+elapses; anything still open afterwards is forcibly closed. Set to `0` to
+close connections immediately with no grace window. Defaults to `10`.
+Range: 0–60 seconds.
+
+```yaml {filename="/config/tsdproxy.yaml"}
+proxyDrainGraceSeconds: 10
+```
+
+##### shutdownTotalBudgetSeconds
+
+Hard upper bound, in seconds, on the total time a full process shutdown may
+spend draining **all** proxies. Every proxy runs the same ordered drain as a
+replacement, but the whole shutdown returns within this budget even when
+long-lived connections (SSE streams, websockets, idle TCP sessions) are still
+open — the per-proxy grace is capped so the budget cannot be exceeded.
+Defaults to `15`. Range: 1–60 seconds.
+
+```yaml {filename="/config/tsdproxy.yaml"}
+shutdownTotalBudgetSeconds: 15
+```
 
 #### icons Section
 

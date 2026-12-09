@@ -34,58 +34,73 @@ type (
 	ProxyProviderList  map[string]proxyproviders.Provider
 	DNSProviderList    map[string]dnsproviders.Provider
 	TLSProviderList    map[string]tlsproviders.Provider
-
-	// ProxyManager struct stores data that is required to manage all proxies.
-	//
-	// Lock split (RF-2): three independent locks reduce contention under
-	// high container churn by allowing provider lookups and subscriber
-	// notifications to proceed concurrently with proxy map mutations.
-	//
-	//   proxyMu    — guards Proxies and targetIndex (hot path: container
-	//                 start/stop events, dashboard reads).
-	//   providerMu — guards TargetProviders, ProxyProviders, DNSProviders,
-	//                 TLSProviders (relatively static after startup).
-	//   subMu      — guards statusSubscribers (SSE dashboard subscriptions).
-	//
-	// No method acquires more than one of these locks simultaneously,
-	// eliminating the possibility of lock-ordering deadlocks.
-	//
-	// Keyed locks (hostLocks, targetLocks) are per-ID ref-counted mutexes
-	// (see locks.go). Lock hierarchy when both a keyed lock and a struct
-	// lock are needed: keyed lock FIRST, then proxyMu/providerMu/subMu.
-	// This ordering is consistent across all call sites — never reversed —
-	// so no deadlock is possible between keyed and struct locks.
-	ProxyManager struct {
-		log               zerolog.Logger
-		ctx               context.Context
-		tracerProvider    trace.TracerProvider
-		propagator        propagation.TextMapPropagator
-		tlsLifecycle      *tlsproviders.LifecycleManager
-		webhookSender     *webhook.Sender
-		cfg               *config.Data
-		assets            *web.Assets
-		TargetProviders   TargetProviderList
-		ProxyProviders    ProxyProviderList
-		DNSProviders      DNSProviderList
-		TLSProviders      TLSProviderList
-		dnsLifecycle      *dnsproviders.LifecycleManager
-		Proxies           ProxyList
-		statusSubscribers map[*statusSubscription]struct{}
-		targetIndex       map[string]string
-		metrics           *metrics.Metrics
-		hostLocks         *keyedLocks
-		cancel            context.CancelFunc
-		targetLocks       *keyedLocks
-		proxyAuthToken    string
-		eventsWg          sync.WaitGroup
-		eventHandlerWg    sync.WaitGroup
-		certExpiryRefresh time.Duration
-		proxyMu           sync.RWMutex
-		providerMu        sync.RWMutex
-		subMu             sync.RWMutex
-		stopping          atomic.Bool
-	}
 )
+
+const (
+	// shutdownBudget bounds the total wall-clock time StopAllProxies may
+	// spend, including draining every proxy. The process MUST exit within
+	// this budget even when long-lived connections are open.
+	shutdownBudget = 15 * time.Second
+	// shutdownTeardownHeadroom reserves time after the drain window for
+	// DNS/TLS cleanup, provider close and acceptor destruction, so the
+	// configured total budget cannot be consumed entirely by draining.
+	shutdownTeardownHeadroom = 3 * time.Second
+)
+
+// ProxyManager struct stores data that is required to manage all proxies.
+//
+// Lock split (RF-2): three independent locks reduce contention under
+// high container churn by allowing provider lookups and subscriber
+// notifications to proceed concurrently with proxy map mutations.
+//
+//	proxyMu    — guards Proxies and targetIndex (hot path: container
+//	              start/stop events, dashboard reads).
+//	providerMu — guards TargetProviders, ProxyProviders, DNSProviders,
+//	              TLSProviders (relatively static after startup).
+//	subMu      — guards statusSubscribers (SSE dashboard subscriptions).
+//
+// No method acquires more than one of these locks simultaneously,
+// eliminating the possibility of lock-ordering deadlocks.
+//
+// Keyed locks (hostLocks, targetLocks) are per-ID ref-counted mutexes
+// (see locks.go). Lock hierarchy when both a keyed lock and a struct
+// lock are needed: keyed lock FIRST, then proxyMu/providerMu/subMu.
+// This ordering is consistent across all call sites — never reversed —
+// so no deadlock is possible between keyed and struct locks.
+type ProxyManager struct {
+	log               zerolog.Logger
+	ctx               context.Context
+	tracerProvider    trace.TracerProvider
+	propagator        propagation.TextMapPropagator
+	tlsLifecycle      *tlsproviders.LifecycleManager
+	webhookSender     *webhook.Sender
+	cfg               *config.Data
+	assets            *web.Assets
+	TargetProviders   TargetProviderList
+	ProxyProviders    ProxyProviderList
+	DNSProviders      DNSProviderList
+	TLSProviders      TLSProviderList
+	dnsLifecycle      *dnsproviders.LifecycleManager
+	Proxies           ProxyList
+	statusSubscribers map[*statusSubscription]struct{}
+	targetIndex       map[string]string
+	metrics           *metrics.Metrics
+	hostLocks         *keyedLocks
+	cancel            context.CancelFunc
+	targetLocks       *keyedLocks
+	proxyAuthToken    string
+	eventsWg          sync.WaitGroup
+	eventHandlerWg    sync.WaitGroup
+	certExpiryRefresh time.Duration
+	proxyMu           sync.RWMutex
+	providerMu        sync.RWMutex
+	subMu             sync.RWMutex
+	stopping          atomic.Bool
+	// shutdownGraceNanos, when non-zero, overrides the configured
+	// per-proxy grace during a full shutdown so the total budget is
+	// honored. 0 means "use the configured grace" (replacement path).
+	shutdownGraceNanos atomic.Int64
+}
 
 var (
 	ErrProxyProviderNotFound  = errors.New("proxyProvider not found")
@@ -160,7 +175,11 @@ func (pm *ProxyManager) Start() error {
 	return nil
 }
 
-// StopAllProxies method shuts down all proxies.
+// StopAllProxies method shuts down all proxies. Every proxy runs the same
+// ordered drain as a replacement: stop accepting new connections, drain
+// established ones within a grace period, then force-close the remainder.
+// The whole procedure is bounded by the configured total shutdown budget
+// (default 15s) regardless of how long individual connections live.
 func (pm *ProxyManager) StopAllProxies() {
 	pm.log.Info().Msg("Shutdown all proxies")
 
@@ -169,12 +188,26 @@ func (pm *ProxyManager) StopAllProxies() {
 	pm.eventsWg.Wait()
 	pm.eventHandlerWg.Wait()
 
+	// Cap the per-proxy grace so the parallel drains fit inside the total
+	// shutdown budget even after DNS/TLS cleanup and provider close.
+	budget := pm.shutdownBudget()
+	grace := pm.drainGrace()
+	if maxGrace := budget - shutdownTeardownHeadroom; grace > maxGrace {
+		grace = maxGrace
+	}
+	if grace < 0 {
+		grace = 0
+	}
+	pm.shutdownGraceNanos.Store(grace.Nanoseconds())
+
 	pm.proxyMu.RLock()
 	ids := make([]string, 0, len(pm.Proxies))
 	for id := range pm.Proxies {
 		ids = append(ids, id)
 	}
 	pm.proxyMu.RUnlock()
+
+	deadline := time.Now().Add(budget)
 
 	var wg sync.WaitGroup
 	for _, id := range ids {
@@ -184,11 +217,51 @@ func (pm *ProxyManager) StopAllProxies() {
 			pm.removeProxy(id)
 		}(id)
 	}
-	wg.Wait()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(time.Until(deadline)):
+		pm.log.Error().
+			Dur("budget", budget).
+			Int("proxies", len(ids)).
+			Msg("shutdown budget elapsed before all proxies drained; forcing return")
+	}
 
 	if pm.webhookSender != nil {
 		pm.webhookSender.Close()
 	}
+}
+
+// drainGrace returns the configured per-proxy grace period for the
+// replacement path. A zero configuration means "close immediately".
+func (pm *ProxyManager) drainGrace() time.Duration {
+	if override := pm.shutdownGraceNanos.Load(); override > 0 {
+		return time.Duration(override)
+	}
+	seconds := pm.cfg.ProxyDrainGraceSeconds
+	if seconds <= 0 {
+		return 0
+	}
+	return time.Duration(seconds) * time.Second
+}
+
+// shutdownBudget returns the configured total shutdown budget, falling back
+// to the documented 15s default when the configuration is missing or
+// non-positive.
+func (pm *ProxyManager) shutdownBudget() time.Duration {
+	if pm.cfg.ShutdownTotalBudgetSeconds > 0 {
+		budget := time.Duration(pm.cfg.ShutdownTotalBudgetSeconds) * time.Second
+		if budget > 0 {
+			return budget
+		}
+	}
+	return shutdownBudget
 }
 
 func (pm *ProxyManager) GetProxies() ProxyList {
@@ -264,14 +337,18 @@ func (pm *ProxyManager) MetricsHandler() http.Handler {
 
 // teardownProxy performs the full teardown sequence for a proxy:
 // cancel context → wait for setup goroutines → stop cert tracker →
-// cleanup DNS/TLS domains → close the proxy → close TLS provider resources →
-// cleanup metrics.
+// cleanup DNS/TLS domains → gracefully drain and close the proxy
+// (stop accepting, drain established connections within the grace period,
+// then force-close) → close TLS provider resources → cleanup metrics.
+//
+// The drain is ordered so in-flight connections survive the grace window
+// but the call always returns once it elapses.
 func (pm *ProxyManager) teardownProxy(p *Proxy) {
 	p.cancelCtx()
 	p.setupWg.Wait()
 	pm.stopCertTracker(p)
 	pm.cleanupDomainForProxy(p)
-	p.Close()
+	p.DrainAndClose(pm.drainGrace())
 	pm.closeTLSProvider(p)
 	pm.cleanupProxyMetrics(p.Config.Hostname)
 }

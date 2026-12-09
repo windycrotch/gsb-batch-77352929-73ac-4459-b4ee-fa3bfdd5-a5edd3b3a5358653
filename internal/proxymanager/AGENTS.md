@@ -15,6 +15,7 @@ Central orchestrator. Wires target, proxy, DNS, and TLS providers per container 
 | `port_http.go` | 440 | HTTP/HTTPS reverse proxy and redirect handler. Rate-limit and whois middleware, access log buffer. Header stripping for GHSA-pqg7-v6wh-3pfp. |
 | `port_tcp.go` | 251 | TCP forwarder. Uses `portStartLock` for start-vs-close atomicity. |
 | `port_udp.go` | 369 | UDP forwarder. Backend dial outside the client-map lock. |
+| `detachable_listener.go` | 266 | `acceptor` + `detachableListener`: one feeder goroutine per provider listener, per-serve-loop views. Pause gates Accept (listener kept open); Resume attaches a fresh view on the SAME listener (no stale listener); `destroy` releases the port. |
 | `proxyports.go` | 167 | `initPorts` factory dispatching on `IsRedirect`/`ProxyProtocol`. `startProvider` + `startListeners`. |
 | `proxytls.go` | 78 | Custom-domain TLS listener via `RawTCPListener`. Cert lookup with Tailscale fallback when custom cert unavailable. |
 | `locks.go` | 94 | `keyedLocks`: ref-counted per-key mutex with auto-cleanup, pointer-identity unlock check, `sync.Once`-wrapped unlock closure. Replaces `sync.Map` of `*sync.Mutex`. |
@@ -78,11 +79,13 @@ Tailscale TLS provider is NOT globally registered. Created inline per proxy.
 
 `Start()` is two-phase. Phase 1 under `opMu`: `startProvider` (tsnet server + watch-status goroutine), `startHealthChecker`, event watcher goroutine, then `opMu` released. Phase 2: `startListeners` may block on interactive Tailscale login (tsnet `Up`). Releasing `opMu` between phases lets `Close()` proceed while login is pending.
 
-`Close()` is `closeOnce`-guarded. It does NOT clean DNS/TLS or stop the cert tracker. That is `teardownProxy`'s job. All production removal paths go through `teardownProxy` or `removeAndTeardown`.
+`Close()` is `closeOnce`-guarded. It does NOT clean DNS/TLS or stop the cert tracker. That is `teardownProxy`'s job. All production removal paths go through `teardownProxy` or `removeAndTeardown`. `DrainAndClose(grace)` shares the same `closeOnce` and performs the ordered drain (stop accepting → grace window → force close → release listeners/upstreams).
 
-`teardownProxy` sequence (order matters): `cancelCtx` then `setupWg.Wait` then `stopCertTracker` then `cleanupDomainForProxy` then `p.Close` then `closeTLSProvider` then `cleanupProxyMetrics`. Each step gates the next: setupWg.Wait guarantees the cert-tracker channels are initialized before stopCertTracker reads them; stopCertTracker gates cleanupDomainForProxy so no concurrent `GetCertificate` races TLS teardown.
+`teardownProxy` sequence (order matters): `cancelCtx` then `setupWg.Wait` then `stopCertTracker` then `cleanupDomainForProxy` then `p.DrainAndClose(grace)` then `closeTLSProvider` then `cleanupProxyMetrics`. The drain grace comes from `cfg.ProxyDrainGraceSeconds` (default 10s; 0 = immediate). `DrainAndClose` builds its timeout from `context.Background()`, NOT `proxy.ctx`, because `cancelCtx` already canceled the latter — deriving from it would zero out the grace window.
 
-`Pause()` stops port listeners and health checker, keeps the provider proxy (tsnet) alive, sets status Paused. `Resume()` rebuilds port handlers and restarts listeners. If all listeners error on resume, the proxy re-pauses to avoid a zombie state (paused false + no listeners + no health).
+DRAIN semantics per port (`portHandler.drain(ctx)`): stop accepting new connections immediately, let established ones finish until `ctx` expires, then forcibly close the rest. `tcpPort` signals force-close via `forceClose` and uses an atomic `activeConns` poll (never a concurrent `wg.Wait` racing `wg.Add`). `port` (HTTP) uses `http.Server.Shutdown` then `Close`. `StopAllProxies` runs all drains in parallel bounded by `cfg.ShutdownTotalBudgetSeconds` (default 15s); the per-proxy grace is capped to `budget - shutdownTeardownHeadroom`.
+
+`Pause()` stops port listeners and health checker, keeps the provider proxy (tsnet) alive, sets status Paused. `Resume()` rebuilds port handlers and restarts listeners. If all listeners error on resume, the proxy re-pauses to avoid a zombie state (paused false + no listeners + no health). Pause/Resume reuse the same per-port `acceptor` (provider listener) — Pause detaches the view and gates Accept, Resume attaches a fresh view, so no stale/duplicate listener is ever created.
 
 `setStatus()` appends to a ring buffer capped at 5 transitions. While paused, it blocks status updates from provider events except the internal Paused/Running transitions.
 

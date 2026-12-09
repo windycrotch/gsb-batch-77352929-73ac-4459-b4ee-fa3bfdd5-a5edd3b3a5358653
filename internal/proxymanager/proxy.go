@@ -108,6 +108,10 @@ type (
 		httpPort            uint16
 		paused              bool
 		metricsReady        bool
+		// acceptors owns the long-lived accept loop for each TCP/HTTP
+		// port's provider listener. They survive Pause/Resume (views are
+		// detached/re-attached) and are destroyed on final Close.
+		acceptors map[string]*acceptor
 	}
 )
 
@@ -160,6 +164,7 @@ func NewProxy(params ProxyParams) (*Proxy, error) {
 		cancel:         cancel,
 		providerProxy:  pProvider,
 		ports:          make(map[string]portHandler),
+		acceptors:      make(map[string]*acceptor),
 		metrics:        params.Metrics,
 		statusHistory:  make([]StatusTransition, 0, maxStatusHistory),
 		startedAt:      time.Now(),
@@ -235,6 +240,92 @@ func (proxy *Proxy) Close() {
 	})
 }
 
+// DrainAndClose performs an ordered, graceful teardown:
+//
+//  1. Every port stops accepting NEW connections immediately.
+//  2. Established connections keep being forwarded for at most grace.
+//  3. Connections still open after grace are forcibly closed.
+//  4. Listeners (including provider-owned ones), upstream connections and
+//     all goroutines are released.
+//
+// grace <= 0 skips the grace window and closes immediately. The overall
+// closeOnce guarantee means whichever of DrainAndClose/Close runs first
+// owns the single teardown; a later Close() is a no-op.
+func (proxy *Proxy) DrainAndClose(grace time.Duration) {
+	proxy.closeOnce.Do(func() {
+		proxy.drainAndCloseInternal(grace)
+	})
+}
+
+func (proxy *Proxy) drainAndCloseInternal(grace time.Duration) {
+	proxy.opMu.Lock()
+	defer proxy.opMu.Unlock()
+
+	proxy.mtx.Lock()
+	proxy.paused = false
+	proxy.mtx.Unlock()
+
+	proxy.setStatus(model.ProxyStatusStopping)
+	proxy.stopHealthChecker()
+
+	if proxy.logBuffer != nil {
+		proxy.logBuffer.Close()
+	}
+
+	// Bound the grace period with a fresh context. teardownProxy cancels
+	// proxy.ctx BEFORE calling DrainAndClose (to unblock setup goroutines),
+	// so deriving from proxy.ctx here would inherit an already-canceled
+	// context and silently zero out the grace window. A background-derived
+	// timeout keeps the configured grace intact while every drain() still
+	// returns when it elapses.
+	ctx, cancel := context.WithTimeout(context.Background(), grace)
+	defer cancel()
+
+	proxy.drainPorts(ctx)
+
+	// Ports are fully drained; release the provider proxy (tsnet server,
+	// Tailscale listeners/upstreams) and the persistent acceptors.
+	if proxy.providerProxy != nil {
+		if err := proxy.providerProxy.Close(); err != nil &&
+			!errors.Is(err, context.Canceled) &&
+			!errors.Is(err, net.ErrClosed) {
+			proxy.log.Error().Err(err).Msg("Error stopping proxy provider")
+		}
+	}
+	proxy.destroyAcceptors()
+
+	proxy.cancel()
+	proxy.eventsWg.Wait()
+
+	proxy.setStatus(model.ProxyStatusStopped)
+}
+
+// drainPorts runs the ordered drain on every port handler concurrently and
+// waits for all of them. Each handler enforces the same shared grace
+// deadline internally.
+func (proxy *Proxy) drainPorts(ctx context.Context) {
+	proxy.mtx.RLock()
+	handlers := make([]portHandler, 0, len(proxy.ports))
+	for _, h := range proxy.ports {
+		handlers = append(handlers, h)
+	}
+	proxy.mtx.RUnlock()
+
+	var wg sync.WaitGroup
+	for _, h := range handlers {
+		wg.Add(1)
+		go func(h portHandler) {
+			defer wg.Done()
+			if err := h.drain(ctx); err != nil &&
+				!errors.Is(err, context.Canceled) &&
+				!errors.Is(err, net.ErrClosed) {
+				proxy.log.Error().Err(err).Msg("error draining port")
+			}
+		}(h)
+	}
+	wg.Wait()
+}
+
 func (proxy *Proxy) closeInternal() {
 	proxy.opMu.Lock()
 	defer proxy.opMu.Unlock()
@@ -254,10 +345,45 @@ func (proxy *Proxy) closeInternal() {
 	}
 
 	proxy.close()
+	proxy.destroyAcceptors()
 
 	proxy.eventsWg.Wait()
 
 	proxy.setStatus(model.ProxyStatusStopped)
+}
+
+// destroyAcceptors closes every long-lived accept loop and its underlying
+// provider listener, releasing the Tailscale/OS port resources. Called once
+// during final Close; Pause never reaches here.
+func (proxy *Proxy) destroyAcceptors() {
+	proxy.mtx.Lock()
+	acceptors := proxy.acceptors
+	proxy.acceptors = make(map[string]*acceptor)
+	proxy.mtx.Unlock()
+
+	for _, acc := range acceptors {
+		if err := acc.destroy(); err != nil {
+			proxy.log.Error().Err(err).Msg("error destroying listener acceptor")
+		}
+	}
+}
+
+// acceptorFor returns the persistent acceptor for portName, creating it
+// around inner on first use. The same acceptor is reused across
+// Pause/Resume cycles so the provider listener is never recreated.
+func (proxy *Proxy) acceptorFor(portName string, inner net.Listener) *acceptor {
+	proxy.mtx.Lock()
+	defer proxy.mtx.Unlock()
+
+	if proxy.acceptors == nil {
+		proxy.acceptors = make(map[string]*acceptor)
+	}
+	if acc, ok := proxy.acceptors[portName]; ok {
+		return acc
+	}
+	acc := newAcceptor(inner)
+	proxy.acceptors[portName] = acc
+	return acc
 }
 
 // cancelCtx cancels the proxy's context without closing listeners.

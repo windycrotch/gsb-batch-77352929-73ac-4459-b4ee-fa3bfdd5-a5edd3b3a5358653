@@ -46,6 +46,7 @@ type udpPort struct {
 	clientMapMtx sync.Mutex
 	mtx          sync.Mutex
 	started      atomic.Bool
+	drained      atomic.Bool
 }
 
 func newPortUDP(ctx context.Context, pconfig model.PortConfig, log zerolog.Logger, metrics *metrics.Metrics, proxyName, portName string) *udpPort {
@@ -366,4 +367,17 @@ func (p *udpPort) close() error {
 	}
 
 	return errs
+}
+
+// drain tears down a UDP port. UDP is connectionless, so there is no
+// long-lived stream to preserve: the packet conn and per-client backend
+// sockets are closed immediately and the grace budget is simply observed
+// before returning. Idempotent.
+func (p *udpPort) drain(ctx context.Context) error {
+	if !p.drained.CompareAndSwap(false, true) {
+		return nil
+	}
+	err := p.close()
+	<-ctx.Done()
+	return err
 }

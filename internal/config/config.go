@@ -69,10 +69,20 @@ type (
 		Telemetry            TelemetryConfig                         `yaml:"telemetry"`
 		Admins               []string                                `yaml:"admins,omitempty"`
 		ShutdownDrainSeconds int                                     `validate:"numeric,min=0,max=300" default:"0" yaml:"shutdownDrainSeconds"`
-		ProxyAccessLog       bool                                    `validate:"boolean" default:"true" yaml:"proxyAccessLog"`
-		AdminAllowLocalhost  bool                                    `default:"false" validate:"boolean" yaml:"adminAllowLocalhost"`
-		CleanupDNS           bool                                    `default:"true" yaml:"cleanupDNS"`
-		CleanupTLS           bool                                    `default:"true" yaml:"cleanupTLS"`
+		// ProxyDrainGraceSeconds bounds how long established connections keep
+		// being forwarded after a proxy stops accepting new connections
+		// (proxy replacement or full shutdown). Connections still open when
+		// the grace period elapses are forcibly closed. 0 disables draining
+		// (connections are closed immediately). Default: 10s.
+		ProxyDrainGraceSeconds int `validate:"numeric,min=0,max=60" default:"10" yaml:"proxyDrainGraceSeconds"`
+		// ShutdownTotalBudgetSeconds bounds the total time StopAllProxies may
+		// take, including connection draining across every proxy. The bound
+		// is enforced even when long-lived connections are still open.
+		ShutdownTotalBudgetSeconds int  `validate:"numeric,min=1,max=60" default:"15" yaml:"shutdownTotalBudgetSeconds"`
+		ProxyAccessLog             bool `validate:"boolean" default:"true" yaml:"proxyAccessLog"`
+		AdminAllowLocalhost        bool `default:"false" validate:"boolean" yaml:"adminAllowLocalhost"`
+		CleanupDNS                 bool `default:"true" yaml:"cleanupDNS"`
+		CleanupTLS                 bool `default:"true" yaml:"cleanupTLS"`
 	}
 
 	WebhookConfig struct {
