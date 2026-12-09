@@ -127,12 +127,17 @@ func TestMySpaceMissingShareIsPlaceholderButDatabaseFailurePropagates(t *testing
 			mock := sharedPageDB(t)
 			mock.ExpectQuery("SELECT .* FROM `user` ").WithArgs(int64(42), 1).WillReturnRows(sqlmock.NewRows([]string{"id", "display_name"}).AddRow(42, "B"))
 			mock.ExpectQuery("SELECT .* FROM `user_page` .*ORDER BY").WithArgs(int64(42)).WillReturnRows(sqlmock.NewRows([]string{"pid"}).AddRow("Eabc").AddRow("Rabc"))
-			first := mock.ExpectQuery("SELECT .* FROM `page` ").WithArgs("Eabc", 1)
+			// Both entries are resolved through one batched page query.
+			batch := mock.ExpectQuery("SELECT .* FROM `page` ").
+				WithArgs(sqlmock.AnyArg(), sqlmock.AnyArg())
 			if brokenDB {
-				first.WillReturnError(errors.New("database offline"))
+				batch.WillReturnError(errors.New("database offline"))
 			} else {
-				first.WillReturnRows(sqlmock.NewRows([]string{"pid"}))
-				mock.ExpectQuery("SELECT .* FROM `page` ").WithArgs("Rabc", 1).WillReturnRows(sharedRow(7))
+				// Only the R link still exists; E was revoked, so it must
+				// render as a non-editable placeholder while R keeps rights.
+				batch.WillReturnRows(sqlmock.NewRows(
+					[]string{"uid", "pid", "readonly_pid", "title", "created_at", "updated_at"},
+				).AddRow(7, "Oabc", "Rabc", "Original", time.Unix(100, 0), time.Unix(100, 0)))
 			}
 			resp, err := getMySpace(context.Background(), 42)
 			if brokenDB {
@@ -144,7 +149,7 @@ func TestMySpaceMissingShareIsPlaceholderButDatabaseFailurePropagates(t *testing
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(resp.PageBriefs) != 2 || !resp.PageBriefs[0].IsNotFound || resp.PageBriefs[0].PageConf.CanEdit || resp.PageBriefs[1].Title != "Original" {
+			if len(resp.PageBriefs) != 2 || !resp.PageBriefs[0].IsNotFound || resp.PageBriefs[0].PageConf.CanEdit || resp.PageBriefs[1].Title != "Original" || !resp.PageBriefs[1].PageConf.ReadOnly {
 				t.Fatalf("got %+v", resp)
 			}
 		})

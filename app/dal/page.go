@@ -135,6 +135,93 @@ func (*pageImpl) MustBeYourPage(ctx context.Context, uid int64, pageIds []string
 	return nil
 }
 
+// GetPageBriefsByIds resolves many space entry ids in a single query instead of
+// one lookup per member, keeping getMySpace within its read latency budget at
+// 200 entries. Entry ids are grouped by their prefix and matched against the
+// corresponding pid/readonly_pid/edit_pid/admin_pid column. The returned map is
+// keyed by the exact entry id from pageIds; a revoked link simply does not
+// resolve and is therefore absent, letting the caller render an explicit
+// non-editable placeholder. Owner (O) entries are uid-scoped exactly like
+// GetPageBrief; shared R/E/A entries carry no owner scope by design.
+func (*pageImpl) GetPageBriefsByIds(ctx context.Context, uid int64, pageIds []string, tx ...*query.Query) (map[string]*model.Page, error) {
+	result := make(map[string]*model.Page, len(pageIds))
+	if len(pageIds) == 0 {
+		return result, nil
+	}
+	u := Q.Page
+	if len(tx) > 0 {
+		u = tx[0].Page
+	}
+
+	var ownerIds, readonlyIds, editIds, adminIds []string
+	for _, id := range pageIds {
+		switch conf.ParseIdType(id) {
+		case conf.OwnerPage:
+			ownerIds = append(ownerIds, id)
+		case conf.ReadOnlyPage:
+			readonlyIds = append(readonlyIds, id)
+		case conf.EditPage:
+			editIds = append(editIds, id)
+		case conf.AdminPage:
+			adminIds = append(adminIds, id)
+		default:
+			// Unknown prefixes cannot resolve; leave them out so the caller
+			// renders an invalid placeholder instead of failing the whole read.
+		}
+	}
+
+	// Build one OR group per share type. The owner group keeps its uid
+	// constraint inside the same AND expression, so it never bleeds into the
+	// OR branches for shared links.
+	groups := make([]field.Expr, 0, 4)
+	if len(ownerIds) > 0 {
+		groups = append(groups, field.And(u.Pid.In(ownerIds...), u.UID.Eq(uid)))
+	}
+	if len(readonlyIds) > 0 {
+		groups = append(groups, u.ReadonlyPid.In(readonlyIds...))
+	}
+	if len(editIds) > 0 {
+		groups = append(groups, u.EditPid.In(editIds...))
+	}
+	if len(adminIds) > 0 {
+		groups = append(groups, u.AdminPid.In(adminIds...))
+	}
+	if len(groups) == 0 {
+		return result, nil
+	}
+
+	pages, err := u.WithContext(ctx).Omit(u.Content).Where(field.Or(groups...)).Find()
+	if err != nil {
+		return nil, transGormErr(err)
+	}
+
+	wanted := make(map[string]struct{}, len(pageIds))
+	for _, id := range pageIds {
+		wanted[id] = struct{}{}
+	}
+	for _, page := range pages {
+		// One page row backs its O/R/E/A ids; map every requested entry id
+		// that points at this row.
+		for _, id := range []string{page.Pid, page.ReadonlyPid, page.EditPid, page.AdminPid} {
+			if id == "" {
+				continue
+			}
+			if _, ok := wanted[id]; !ok {
+				continue
+			}
+			// Owner entries must only resolve for their own user; share
+			// entries are matched as-is through their link column.
+			if conf.ParseIdType(id) == conf.OwnerPage && page.UID != uid {
+				continue
+			}
+			if _, exists := result[id]; !exists {
+				result[id] = page
+			}
+		}
+	}
+	return result, nil
+}
+
 const (
 	MaskTitle = 1 << iota // 1
 	MaskBrief             // 2
@@ -295,8 +382,12 @@ func (*pageImpl) UnlinkPageByType(ctx context.Context, uid int64, ownerPid strin
 		u = tx[0].Page
 	}
 
-	// 首先验证所有权并获取页面
-	page, err := u.WithContext(ctx).Where(u.UID.Eq(uid), u.Pid.Eq(ownerPid)).First()
+	// First verify ownership and load the current link pids. Lock the page
+	// row so revocation is mutually exclusive with membership joins/order
+	// validation that lock the same row via GetPageBrief(FOR UPDATE). The
+	// caller wraps this in WithUserPageLock for the owner's user dimension.
+	page, err := u.WithContext(ctx).Where(u.UID.Eq(uid), u.Pid.Eq(ownerPid)).
+		Clauses(clause.Locking{Strength: "UPDATE"}).First()
 	if err != nil {
 		return "", transGormErr(err)
 	}

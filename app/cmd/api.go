@@ -1,16 +1,22 @@
 package cmd
 
 import (
+	"context"
+	"errors"
+	"net/http"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"forgeturl-server/pkg/middleware"
 	"forgeturl-server/route"
 
-	"github.com/fvbock/endless"
 	"github.com/gin-contrib/cors"
 	"github.com/gin-gonic/gin"
 	"github.com/sunmi-OS/gocore-contrib/smartgzip"
 	"github.com/sunmi-OS/gocore/v2/conf/viper"
+	"github.com/sunmi-OS/gocore/v2/glog"
 	"github.com/sunmi-OS/gocore/v2/utils"
 	"github.com/urfave/cli/v2"
 )
@@ -52,9 +58,39 @@ func RunApi(c *cli.Context) error {
 	// init route
 	route.Routes(newG)
 	address := viper.C.GetString("network.ApiServiceHost") + ":" + viper.C.GetString("network.ApiServicePort")
-	err := endless.ListenAndServe(address, newG)
-	if err != nil {
+
+	// Plain net/http server with signal-driven graceful shutdown. This keeps
+	// the entrypoint compilable on every platform (the previous endless
+	// dependency referenced Unix-only syscalls and broke Windows builds/tests)
+	// while preserving the container behavior: SIGTERM/SIGINT stops accepting
+	// new connections and drains in-flight requests before exit.
+	srv := &http.Server{
+		Addr:              address,
+		Handler:           newG,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	serverErr := make(chan error, 1)
+	go func() {
+		glog.InfoF("api server listening on %s", address)
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serverErr <- err
+		}
+	}()
+
+	quit := make(chan os.Signal, 1)
+	signal.Notify(quit, os.Interrupt, syscall.SIGTERM)
+	select {
+	case err := <-serverErr:
 		return err
+	case <-quit:
+		glog.InfoF("api server received shutdown signal, draining")
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := srv.Shutdown(ctx); err != nil {
+			glog.ErrorF("graceful shutdown failed: %v", err)
+			return err
+		}
+		glog.InfoF("api server stopped")
 	}
 	return nil
 }

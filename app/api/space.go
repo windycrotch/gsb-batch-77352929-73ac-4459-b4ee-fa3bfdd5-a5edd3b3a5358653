@@ -88,12 +88,20 @@ func savePageIds(ctx context.Context, uid int64, req *space.SavePageIdsReq) (*sp
 		if err0 != nil {
 			return err0
 		}
-		// Existing invalid entries may still be reordered. Newly supplied IDs
-		// must resolve using the actual link's current access and ownership.
+		// Existing entries (including revoked placeholders) may still be
+		// reordered. Newly supplied IDs must resolve against the link's
+		// current access and ownership while the page row lock is held, so a
+		// concurrent revocation cannot slip through. Validate them in a
+		// canonical order to keep page-row lock acquisition ordered across
+		// transactions and avoid cross-user lock cycles.
+		newIds := make([]string, 0)
 		for _, id := range req.PageIds {
-			if slices.Contains(current, id) {
-				continue
+			if !slices.Contains(current, id) {
+				newIds = append(newIds, id)
 			}
+		}
+		slices.Sort(newIds)
+		for _, id := range newIds {
 			if _, err0 = dal.Page.GetPageBrief(ctx, uid, id, tx); err0 != nil {
 				return err0
 			}
@@ -129,21 +137,30 @@ func getMySpace(ctx context.Context, uid int64) (*space.GetMySpaceResp, error) {
 		return nil, err
 	}
 
+	// Resolve every member entry in a single batched query so a 200-entry
+	// space stays within the read latency budget even under concurrent
+	// writes. The member list itself remains the authoritative ordering and
+	// membership state; the page rows only supply current permissions.
+	pageMap, err := dal.Page.GetPageBriefsByIds(ctx, uid, pageIds)
+	if err != nil {
+		return nil, err
+	}
+
 	for _, pageId := range pageIds {
-		page, err0 := dal.Page.GetPageBrief(ctx, uid, pageId)
-		if err0 != nil {
-			if common.IsErrNotFound(err0) {
-				resp.PageBriefs = append(resp.PageBriefs, &space.PageBrief{
-					PageId:     pageId,
-					IsNotFound: true,
-					PageConf:   &space.PageConf{},
-				})
-				continue
-			}
-			return nil, err0
+		page, ok := pageMap[pageId]
+		if !ok {
+			// The link was revoked (or the entry otherwise no longer
+			// resolves): keep the member row as an explicit, non-editable
+			// invalid placeholder. It must not silently disappear and must
+			// never carry stale edit/delete permissions.
+			resp.PageBriefs = append(resp.PageBriefs, &space.PageBrief{
+				PageId:     pageId,
+				IsNotFound: true,
+				PageConf:   &space.PageConf{},
+			})
+			continue
 		}
-		pageResp := toPageBrief(uid, pageId, page)
-		resp.PageBriefs = append(resp.PageBriefs, pageResp)
+		resp.PageBriefs = append(resp.PageBriefs, toPageBrief(uid, pageId, page))
 	}
 
 	return resp, nil
@@ -407,35 +424,38 @@ func (s spaceServiceImpl) DeletePage(context *api.Context, req *space.DeletePage
 }
 
 func (s spaceServiceImpl) RemovePageLink(context *api.Context, req *space.RemovePageLinkReq) (*space.RemovePageLinkResp, error) {
-	ctx := context.Request.Context()
-	uid := middleware.GetLoginUid(context)
+	return removePageLink(context.Request.Context(), middleware.GetLoginUid(context), req)
+}
+
+// removePageLink revokes one category of share link (readonly/edit/admin) for
+// the page owner. Revocation only clears the link column on the page row; the
+// user_page membership associations are intentionally kept so joined entries
+// become inert is_not_found placeholders instead of vanishing. The whole
+// operation runs in the same per-user serialized transaction as membership
+// writes and takes the page row lock, coordinating with concurrent joins.
+func removePageLink(ctx context.Context, uid int64, req *space.RemovePageLinkReq) (*space.RemovePageLinkResp, error) {
 	if uid == 0 {
 		return nil, common.ErrNeedLogin("")
 	}
+	if req == nil || req.PageId == "" {
+		return nil, common.ErrBadRequest("page_id required")
+	}
+	if req.PageType != conf.ReadOnlyStr && req.PageType != conf.EditStr && req.PageType != conf.AdminStr {
+		return nil, common.ErrBadRequest("invalid page type")
+	}
 
-	err := dal.Q.Transaction(func(tx *query.Query) error {
-		// 只有创建者可以移除该页面链接，其他人移除会报错
-		// 根据page_type清除对应的链接字段，并返回被移除的链接pid
-		linkPid, err0 := dal.Page.UnlinkPageByType(ctx, uid, req.PageId, req.PageType, tx)
-		if err0 != nil {
-			return err0
-		}
-
-		// 如果linkPid为空，说明链接已经不存在，直接返回成功
-		if linkPid == "" {
-			return nil
-		}
-
-		// Keep entries as invalid placeholders; revocation removes access,
-		// while each user decides when to remove their own space shortcut.
-
-		return nil
+	resp := &space.RemovePageLinkResp{}
+	err := dal.WithUserPageLock(ctx, uid, func(tx *query.Query) error {
+		// UnlinkPageByType verifies ownership, locks the page row and clears
+		// exactly the requested link column. An already-empty link is a
+		// successful no-op (linkPid == "").
+		_, err0 := dal.Page.UnlinkPageByType(ctx, uid, req.PageId, req.PageType, tx)
+		return err0
 	})
 	if err != nil {
 		return nil, err
 	}
-
-	return &space.RemovePageLinkResp{}, nil
+	return resp, nil
 }
 
 func (s spaceServiceImpl) AddPageLink(context *api.Context, req *space.AddPageLinkReq) (*space.AddPageLinkResp, error) {
