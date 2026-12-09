@@ -1,19 +1,16 @@
 package main
 
 import (
-	"errors"
 	"flag"
 	"fmt"
-	"io"
 	"net"
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"github.com/esrrhs/gohome/common"
 	"github.com/esrrhs/gohome/loggo"
-	"github.com/esrrhs/gohome/network"
+	"github.com/esrrhs/socksserver/internal/sockd"
 )
 
 var (
@@ -30,6 +27,10 @@ func main() {
 	loglevel := flag.String("loglevel", "info", "log level")
 	user := flag.String("u", "", "username")
 	password := flag.String("p", "", "password")
+	drainTimeout := flag.Duration("drain-timeout", sockd.DefaultDrainTimeout,
+		"maximum time to wait for authenticated sessions to finish after a stop signal before force-closing them")
+	// -drain is a short alias kept for compatibility with earlier deployments.
+	flag.DurationVar(drainTimeout, "drain", sockd.DefaultDrainTimeout, "alias of -drain-timeout")
 	showVersion := flag.Bool("v", false, "show version")
 
 	flag.Parse()
@@ -68,82 +69,36 @@ func main() {
 		loggo.Error("Error listening for tcp packets: %s", err)
 		return
 	}
-	loggo.Info("listen ok %s", tcpaddr.String())
+	loggo.Info("listen ok %s (drain timeout=%s, auth=%v)", tcpaddr.String(), *drainTimeout, *user != "" || *password != "")
 
-	// Graceful shutdown on SIGINT / SIGTERM
+	srv := sockd.New(tcplistenConn, *user, *password, sockd.Config{
+		DrainTimeout: *drainTimeout,
+	})
+
+	// Stop signals start the observable drain. A second signal skips the rest
+	// of the budget and force-closes every connection immediately, matching
+	// the operator escape hatch used by rolling-release orchestrators.
 	sigChan := make(chan os.Signal, 1)
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 	go func() {
 		sig := <-sigChan
-		loggo.Info("received signal %s, shutting down listener...", sig)
-		_ = tcplistenConn.Close()
+		loggo.Info("received signal %s, beginning graceful drain", sig)
+		go srv.Shutdown()
+
+		sig2 := <-sigChan
+		loggo.Warn("received second signal %s, force-closing all sessions", sig2)
+		srv.CloseNow()
 	}()
 
-	for {
-		conn, err := tcplistenConn.AcceptTCP()
-		if err != nil {
-			if errors.Is(err, net.ErrClosed) {
-				loggo.Info("listener closed, exiting accept loop")
-				break
-			}
-			loggo.Info("Error accept tcp %s", err)
-			continue
-		}
-
-		go process(conn, *user, *password)
-	}
-	loggo.Info("socksserver stopped")
-}
-
-func process(conn *net.TCPConn, user string, password string) {
-	defer common.CrashLog()
-
-	var err error
-	if err = network.Sock5HandshakeBy(conn, user, password); err != nil {
-		loggo.Error("socks handshake: %s", err)
-		_ = conn.Close()
-		return
-	}
-	_, targetAddr, err := network.Sock5GetRequest(conn)
-	if err != nil {
-		loggo.Error("error getting request: %s", err)
-		_ = conn.Close()
-		return
-	}
-	// Sending connection established message immediately to client.
-	// This saves some round trip time for creating socks connection with the client.
-	// But if connection failed, the client will get connection reset error.
-	_, err = conn.Write([]byte{0x05, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x08, 0x43})
-	if err != nil {
-		loggo.Error("send connection confirmation: %s", err)
-		_ = conn.Close()
-		return
+	// Serve blocks until the listener is closed by the shutdown path.
+	if err := srv.Serve(); err != nil {
+		loggo.Error("serve stopped with error: %s", err)
 	}
 
-	loggo.Info("accept new sock5 conn: %s", targetAddr)
+	// Trigger (or join) the drain when Serve returned for any reason and wait
+	// until the listening port and every connection resource are released.
+	srv.Shutdown()
+	<-srv.Done()
 
-	tcpsrcaddr := conn.RemoteAddr().String()
-	loggo.Info("client accept new direct local tcp %s -> %s", tcpsrcaddr, targetAddr)
-
-	targetconn, err := net.DialTimeout("tcp", targetAddr, 10*time.Second)
-	if err != nil {
-		loggo.Info("direct local tcp dial fail: %s %s", targetAddr, err.Error())
-		_ = conn.Close()
-		return
-	}
-
-	go transfer(conn, targetconn, tcpsrcaddr, targetconn.RemoteAddr().String())
-	go transfer(targetconn, conn, targetconn.RemoteAddr().String(), tcpsrcaddr)
-
-	loggo.Info("client accept new direct local tcp ok %s -> %s", tcpsrcaddr, targetAddr)
-}
-
-func transfer(destination io.WriteCloser, source io.ReadCloser, dst string, src string) {
-	defer common.CrashLog()
-
-	defer destination.Close()
-	defer source.Close()
-	loggo.Info("client begin transfer from %s -> %s", src, dst)
-	_, _ = io.Copy(destination, source)
-	loggo.Info("client end transfer from %s -> %s", src, dst)
+	loggo.Info("socksserver stopped, stats={%s}", srv.Stats())
 }
