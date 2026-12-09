@@ -11,16 +11,22 @@ rules:
   verbs:
   - get
   - list
+  - patch
+  - update
   - watch
 - apiGroups:
-  - resourcemanager.datumapis.com
+  - iam.datumapis.com
   resources:
-  - organizations
+  - users/status
   verbs:
-  - create
+  - get
+  - patch
+  - update
 - apiGroups:
   - resourcemanager.datumapis.com
   resources:
+  - organizationmemberships
+  - organizations
   - projects
   verbs:
   - create

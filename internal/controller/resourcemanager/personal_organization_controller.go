@@ -7,19 +7,18 @@ import (
 	"encoding/hex"
 	"fmt"
 	"hash/fnv"
+	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/controller"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
 	iamv1alpha1 "go.miloapis.com/milo/pkg/apis/iam/v1alpha1"
-	resourcemanagerv1alpha1 "go.miloapis.com/milo/pkg/apis/resourcemanager/v1alpha1"
 )
 
 type PersonalOrganizationControllerConfig struct {
@@ -34,7 +33,17 @@ type PersonalOrganizationControllerConfig struct {
 	RoleNamespace string `json:"roleNamespace"`
 }
 
-// PersonalOrganizationController reconciles a User object
+// PersonalOrganizationController reconciles a User object and drives the
+// reentrant personal-organization provisioning state machine implemented in
+// provisioning.go.
+//
+// The controller is safe to run with duplicate triggers (and, in production,
+// with leader election across replicas): every resource is addressed by a
+// deterministic name derived from the user UID, every step is idempotent,
+// same-user reconciliations are serialized in-process, and failed steps are
+// retried with exponential backoff so a half-provisioned user converges to
+// exactly one organization, one membership and — only after platform approval —
+// one personal project.
 type PersonalOrganizationController struct {
 	Client client.Client
 
@@ -45,18 +54,52 @@ type PersonalOrganizationController struct {
 	Scheme *runtime.Scheme
 
 	// RestConfig is used to create an impersonated client for project creation.
+	// When empty (e.g. fake-client unit tests) the controller's own client is
+	// used for project creation.
 	RestConfig *rest.Config
+
+	// ProjectCreator optionally overrides the default project creation
+	// transport (impersonated user client in production, controller client
+	// when RestConfig is unset). It is primarily intended for tests and
+	// alternative transports.
+	ProjectCreator ProjectCreator
+
+	// Now is the clock used for condition transition timestamps. It defaults to
+	// time.Now and may be overridden in tests.
+	Now func() time.Time
+
+	// PendingRequeueInterval is the polling interval for users that are not yet
+	// platform-approved. Defaults to 5s.
+	PendingRequeueInterval time.Duration
+
+	// BackoffBaseInterval is the first retry delay after a provisioning
+	// failure. Defaults to 250ms.
+	BackoffBaseInterval time.Duration
+
+	// BackoffMaxInterval caps the exponential retry delay. Defaults to 30s.
+	BackoffMaxInterval time.Duration
+
+	// MaxConcurrentReconciles bounds parallel User reconciliations. The
+	// per-user striped lock already makes same-user triggers safe; the bound
+	// keeps the controller's API pressure and memory footprint predictable
+	// during large registration bursts. Defaults to 16.
+	MaxConcurrentReconciles int
+
+	engineOnce sync.Once
+	engine     *personalOrgEngine
 }
 
-// +kubebuilder:rbac:groups=iam.datumapis.com,resources=users,verbs=get;list;watch
-// +kubebuilder:rbac:groups=resourcemanager.datumapis.com,resources=organizations,verbs=create
+// +kubebuilder:rbac:groups=iam.datumapis.com,resources=users,verbs=get;list;watch;update;patch
+// +kubebuilder:rbac:groups=iam.datumapis.com,resources=users/status,verbs=get;update;patch
+// +kubebuilder:rbac:groups=resourcemanager.datumapis.com,resources=organizations,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups=resourcemanager.datumapis.com,resources=organizationmemberships,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=resourcemanager.datumapis.com,resources=projects,verbs=create;get;list;watch;update;patch
 
 // Reconcile is part of the main kubernetes reconciliation loop which aims to
 // move the current state of the cluster closer to the desired state.
 //
 // For more details, check Reconcile and its Result here:
-// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.20.4/pkg/reconcile
+// - https://pkg.go.dev/sigs.k8s.io/controller-runtime@v0.25.3/pkg/reconcile
 func (r *PersonalOrganizationController) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	logger := logf.FromContext(ctx)
 
@@ -65,6 +108,9 @@ func (r *PersonalOrganizationController) Reconcile(ctx context.Context, req ctrl
 	if err := r.Client.Get(ctx, req.NamespacedName, user); err != nil {
 		if apierrors.IsNotFound(err) {
 			logger.Info("User not found, skipping reconciliation", "user", req.NamespacedName)
+			// Drop any per-user backoff state so the bookkeeping table cannot
+			// grow with churned/deleted users.
+			r.provisioningEngine().backoff.reset(req.NamespacedName.String())
 			return ctrl.Result{}, nil
 		}
 		return ctrl.Result{}, fmt.Errorf("failed to get user: %w", err)
@@ -72,143 +118,44 @@ func (r *PersonalOrganizationController) Reconcile(ctx context.Context, req ctrl
 
 	if !user.DeletionTimestamp.IsZero() {
 		logger.Info("User is being deleted, skipping reconciliation", "user", user.Name)
+		r.provisioningEngine().backoff.reset(req.NamespacedName.String())
 		return ctrl.Result{}, nil
 	}
 
-	// Automatically create a personal organization for the user. They should not
-	// be able to modify or delete the organization.
-	personalOrg := &resourcemanagerv1alpha1.Organization{
-		ObjectMeta: metav1.ObjectMeta{
-			// Create a unique name for the personal organization.
-			Name: fmt.Sprintf("personal-org-%s", hashPersonalOrgName(string(user.UID))),
-		},
-	}
+	return r.provisioningEngine().reconcileUser(ctx, user)
+}
 
-	_, err := controllerutil.CreateOrUpdate(ctx, r.Client, personalOrg, func() error {
-		logger.Info("Creating or updating personal organization", "organization", personalOrg.Name)
-		// TODO: Remove once portal uses the description annotation
-		metav1.SetMetaDataAnnotation(&personalOrg.ObjectMeta, "kubernetes.io/display-name", fmt.Sprintf("%s %s's Personal Org", user.Spec.GivenName, user.Spec.FamilyName))
-		metav1.SetMetaDataAnnotation(&personalOrg.ObjectMeta, "kubernetes.io/description", fmt.Sprintf("%s %s's Personal Org", user.Spec.GivenName, user.Spec.FamilyName))
-		if err := controllerutil.SetControllerReference(user, personalOrg, r.Scheme); err != nil {
-			return fmt.Errorf("failed to set controller reference: %w", err)
-		}
-		personalOrg.Spec.Type = "Personal" //nolint:staticcheck
-		return nil
+// provisioningEngine lazily builds the shared state machine so that the striped
+// locks and per-user backoff table survive across Reconcile calls on the same
+// controller instance.
+func (r *PersonalOrganizationController) provisioningEngine() *personalOrgEngine {
+	r.engineOnce.Do(func() {
+		r.engine = newPersonalOrgEngine(r)
 	})
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to create or update personal organization: %w", err)
-	}
-
-	// Now we need to create the OrganizationMembership for the user to grant them
-	// access to the personal organization.
-	membership := &resourcemanagerv1alpha1.OrganizationMembership{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      fmt.Sprintf("membership-%s", user.Name),
-			Namespace: fmt.Sprintf("organization-%s", personalOrg.Name),
-		},
-	}
-
-	_, err = controllerutil.CreateOrUpdate(ctx, r.Client, membership, func() error {
-		logger.Info("Creating or updating personal organization membership", "organization", personalOrg.Name)
-		membership.Spec = resourcemanagerv1alpha1.OrganizationMembershipSpec{
-			OrganizationRef: resourcemanagerv1alpha1.OrganizationReference{
-				Name: personalOrg.Name,
-			},
-			UserRef: resourcemanagerv1alpha1.MemberReference{
-				Name: user.Name,
-			},
-			Roles: []resourcemanagerv1alpha1.RoleReference{
-				{
-					Name:      r.Config.RoleName,
-					Namespace: r.Config.RoleNamespace,
-				},
-			},
-		}
-		return nil
-	})
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("failed to create or update organization membership: %w", err)
-	}
-
-	// If the user is not active, we should not create a personal project,
-	// as the impersonated client will not have the correct permissions.
-	if user.Status.PlatformAccess != iamv1alpha1.PlatformAccessStateApproved {
-		logger.Info("User is not active, skipping personal project creation", "user", user.Name, "state", user.Status.State)
-		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
-	}
-
-	// Create a default personal project in the personal organization.
-	personalProjectID := hashPersonalOrgName(string(user.UID))
-	personalProject := &resourcemanagerv1alpha1.Project{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: fmt.Sprintf("personal-project-%s", personalProjectID),
-		},
-	}
-
-	// Use the controller's own client (cluster-scope RBAC) to check whether
-	// the project already exists. The impersonated user only has org-scoped
-	// permissions and cannot GET projects at the cluster scope.
-	existingProject := &resourcemanagerv1alpha1.Project{}
-	err = r.Client.Get(ctx, client.ObjectKeyFromObject(personalProject), existingProject)
-	if err != nil {
-		if !apierrors.IsNotFound(err) {
-			return ctrl.Result{}, fmt.Errorf("failed to check for existing personal project: %w", err)
-		}
-
-		// The project webhook requires parent context in UserInfo.Extra fields,
-		// and also looks up the requesting user by UID to create a PolicyBinding
-		// granting them ownership. We impersonate the actual user so the webhook
-		// sees the correct identity and creates the right PolicyBinding.
-		impersonatedConfig := rest.CopyConfig(r.RestConfig)
-		impersonatedConfig.Impersonate = rest.ImpersonationConfig{
-			UserName: user.Spec.Email,
-			UID:      user.Name,
-			Groups:   []string{"system:authenticated"},
-			Extra: map[string][]string{
-				"iam.miloapis.com/parent-name":      {personalOrg.Name},
-				"iam.miloapis.com/parent-type":      {"Organization"},
-				"iam.miloapis.com/parent-api-group": {"resourcemanager.miloapis.com"},
-			},
-		}
-
-		impersonatedClient, err := client.New(impersonatedConfig, client.Options{Scheme: r.Scheme})
-		if err != nil {
-			return ctrl.Result{}, fmt.Errorf("failed to create impersonated client: %w", err)
-		}
-
-		// Project does not exist — create it via the impersonated client so
-		// the webhook sees the actual user's identity.
-		logger.Info("Creating personal project", "organization", personalOrg.Name, "project", personalProject.Name)
-		metav1.SetMetaDataAnnotation(&personalProject.ObjectMeta, "kubernetes.io/display-name", "Personal Project")
-		metav1.SetMetaDataAnnotation(&personalProject.ObjectMeta, "kubernetes.io/description", fmt.Sprintf("%s %s's Personal Project", user.Spec.GivenName, user.Spec.FamilyName))
-
-		if err := impersonatedClient.Create(ctx, personalProject); err != nil {
-			if apierrors.IsAlreadyExists(err) {
-				logger.Info("Personal project already exists (race)", "project", personalProject.Name)
-			} else {
-				logger.Error(err, "Failed to create personal project")
-				return ctrl.Result{}, fmt.Errorf("failed to create personal project: %w", err)
-			}
-		}
-	}
-
-	logger.Info("Successfully created or updated personal organization resources", "organization", personalOrg.Name)
-
-	return ctrl.Result{}, nil
+	return r.engine
 }
 
 // SetupWithManager sets up the controller with the Manager.
 func (r *PersonalOrganizationController) SetupWithManager(mgr ctrl.Manager) error {
+	maxConcurrent := r.MaxConcurrentReconciles
+	if maxConcurrent <= 0 {
+		maxConcurrent = 16
+	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&iamv1alpha1.User{}).
 		Named("personal-organization").
+		WithOptions(controller.Options{MaxConcurrentReconciles: maxConcurrent}).
 		Complete(r)
 }
 
+// hashPersonalOrgName derives the stable 8-byte hex identifier used in the
+// deterministic personal organization, membership and project names. It is
+// stable for a given identity and distributes different identities across the
+// name space.
 func hashPersonalOrgName(name string) string {
 	hasher := fnv.New32a()
 	//revive:disable-next-line:unhandled-error a
-	hasher.Write([]byte(name))
+	_, _ = hasher.Write([]byte(name))
 
 	return hex.EncodeToString(hasher.Sum(nil))
 }
