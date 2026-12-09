@@ -47,6 +47,9 @@ var (
 	testEnv        *envtest.Environment
 	testEnvExt     *utilsenvtest.EnvironmentExtensions
 	schedulerCache *scheduler.Cache
+	// schedulerEventRecorder captures scheduler events so specs can assert on
+	// observable conditions such as OutOfCapacity.
+	schedulerEventRecorder *events.FakeRecorder
 )
 
 const (
@@ -179,9 +182,12 @@ var _ = BeforeSuite(func() {
 	schedulerCache = scheduler.NewCache(k8sManager.GetLogger(), scheduler.DefaultCacheStrategy)
 	Expect(k8sManager.Add(schedulerCache)).To(Succeed())
 
+	schedulerEventRecorder = events.NewFakeRecorder(1024)
+
 	Expect((&SchedulerReconciler{
 		Client:        k8sManager.GetClient(),
-		EventRecorder: &events.FakeRecorder{},
+		APIReader:     k8sManager.GetAPIReader(),
+		EventRecorder: schedulerEventRecorder,
 		Cache:         schedulerCache,
 	}).SetupWithManager(k8sManager)).To(Succeed())
 

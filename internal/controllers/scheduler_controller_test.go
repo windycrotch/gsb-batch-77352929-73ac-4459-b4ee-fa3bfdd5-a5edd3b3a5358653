@@ -4,6 +4,8 @@
 package controllers
 
 import (
+	"context"
+
 	"github.com/ironcore-dev/ironcore-net/api/core/v1alpha1"
 	"github.com/ironcore-dev/ironcore-net/apimachinery/api/net"
 	cclient "sigs.k8s.io/controller-runtime/pkg/client"
@@ -208,6 +210,165 @@ var _ = Describe("Scheduler", func() {
 
 			By("waiting for the load balancer instance to be scheduled")
 			Consistently(Object(loadBalancerInstance)).Should(HaveField("Spec.NodeRef", BeNil()))
+		})
+	})
+
+	Context("when a node declares a scheduling capacity", func() {
+		capacityNode := SetupNodeWithAnnotations(map[string]string{
+			scheduler.CapacityAnnotation: "2",
+		})
+
+		newCapacityInstance := func(prefix string) *v1alpha1.Instance {
+			return &v1alpha1.Instance{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:    ns.Name,
+					GenerateName: prefix,
+				},
+				Spec: v1alpha1.InstanceSpec{
+					Type:             v1alpha1.InstanceTypeLoadBalancer,
+					LoadBalancerType: v1alpha1.LoadBalancerTypePublic,
+					IPs:              []net.IP{net.MustParseIP("10.0.0.2")},
+				},
+			}
+		}
+
+		drainSchedulerEvents := func() []string {
+			var msgs []string
+			for {
+				select {
+				case msg := <-schedulerEventRecorder.Events:
+					msgs = append(msgs, msg)
+				default:
+					return msgs
+				}
+			}
+		}
+
+		countBoundAndUnbound := func(g Gomega, ctx context.Context) (boundToCapacity, unbound int) {
+			list := &v1alpha1.InstanceList{}
+			g.Expect(k8sClient.List(ctx, list, cclient.InNamespace(ns.Name))).To(Succeed())
+			for i := range list.Items {
+				inst := &list.Items[i]
+				switch {
+				case inst.Spec.NodeRef != nil && inst.Spec.NodeRef.Name == capacityNode.Name:
+					boundToCapacity++
+				case inst.Spec.NodeRef == nil:
+					unbound++
+				}
+			}
+			return boundToCapacity, unbound
+		}
+
+		It("binds at most the declared capacity under batch creation and emits an OutOfCapacity event", func(ctx SpecContext) {
+			// Clear events produced by earlier specs so the assertion below only
+			// observes this spec's capacity exhaustion.
+			drainSchedulerEvents()
+
+			By("creating five instances against a node with capacity two")
+			for i := 0; i < 5; i++ {
+				Expect(k8sClient.Create(ctx, newCapacityInstance("cap-inst-"))).To(Succeed())
+			}
+
+			By("waiting for exactly two bindings and three unscheduled instances")
+			Eventually(func(g Gomega) {
+				bound, unbound := countBoundAndUnbound(g, ctx)
+				g.Expect(bound).To(Equal(2))
+				g.Expect(unbound).To(Equal(3))
+			}).Should(Succeed())
+
+			By("asserting an observable OutOfCapacity event")
+			Eventually(drainSchedulerEvents).Should(ContainElement(ContainSubstring(outOfCapacity)))
+
+			By("asserting the capacity invariant stays stable")
+			Consistently(func(g Gomega) {
+				bound, _ := countBoundAndUnbound(g, ctx)
+				g.Expect(bound).To(BeNumerically("<=", 2))
+			}).Should(Succeed())
+		})
+
+		It("schedules waiting instances after bound instances are deleted and capacity is released", func(ctx SpecContext) {
+			drainSchedulerEvents()
+
+			By("creating three instances against a node with capacity two")
+			for i := 0; i < 3; i++ {
+				Expect(k8sClient.Create(ctx, newCapacityInstance("release-inst-"))).To(Succeed())
+			}
+
+			By("waiting for two bindings and one waiting instance")
+			Eventually(func(g Gomega) {
+				bound, unbound := countBoundAndUnbound(g, ctx)
+				g.Expect(bound).To(Equal(2))
+				g.Expect(unbound).To(Equal(1))
+			}).Should(Succeed())
+
+			By("deleting one bound instance to release a slot")
+			list := &v1alpha1.InstanceList{}
+			Expect(k8sClient.List(ctx, list, cclient.InNamespace(ns.Name))).To(Succeed())
+			var victim *v1alpha1.Instance
+			for i := range list.Items {
+				inst := &list.Items[i]
+				if inst.Spec.NodeRef != nil && inst.Spec.NodeRef.Name == capacityNode.Name {
+					victim = inst.DeepCopy()
+					break
+				}
+			}
+			Expect(victim).NotTo(BeNil())
+			Expect(k8sClient.Delete(ctx, victim)).To(Succeed())
+
+			By("waiting for the remaining instances to all be bound to the node")
+			Eventually(func(g Gomega) {
+				bound, unbound := countBoundAndUnbound(g, ctx)
+				// The deleted instance is gone from the list: two remaining
+				// instances, both bound after the waiter is retried/woken.
+				g.Expect(bound).To(Equal(2))
+				g.Expect(unbound).To(Equal(0))
+			}).Should(Succeed())
+		})
+	})
+
+	Context("when a node carrying instances is deleted", func() {
+		doomedNode := SetupNodeWithAnnotations(map[string]string{
+			scheduler.CapacityAnnotation: "1",
+		})
+		survivorNode := SetupNode()
+
+		It("releases the deleted node occupancy and places new instances on remaining nodes", func(ctx SpecContext) {
+			By("creating an instance bound to the doomed node")
+			first := &v1alpha1.Instance{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:    ns.Name,
+					GenerateName: "node-del-first-",
+				},
+				Spec: v1alpha1.InstanceSpec{
+					Type:             v1alpha1.InstanceTypeLoadBalancer,
+					LoadBalancerType: v1alpha1.LoadBalancerTypePublic,
+					IPs:              []net.IP{net.MustParseIP("10.0.0.3")},
+				},
+			}
+			Expect(k8sClient.Create(ctx, first)).To(Succeed())
+			Eventually(Object(first)).Should(HaveField("Spec.NodeRef", &corev1.LocalObjectReference{
+				Name: doomedNode.Name,
+			}))
+
+			By("deleting the node")
+			Expect(k8sClient.Delete(ctx, doomedNode)).To(Succeed())
+
+			By("creating a new instance that must land on the surviving node")
+			second := &v1alpha1.Instance{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace:    ns.Name,
+					GenerateName: "node-del-second-",
+				},
+				Spec: v1alpha1.InstanceSpec{
+					Type:             v1alpha1.InstanceTypeLoadBalancer,
+					LoadBalancerType: v1alpha1.LoadBalancerTypePublic,
+					IPs:              []net.IP{net.MustParseIP("10.0.0.4")},
+				},
+			}
+			Expect(k8sClient.Create(ctx, second)).To(Succeed())
+			Eventually(Object(second)).Should(HaveField("Spec.NodeRef", &corev1.LocalObjectReference{
+				Name: survivorNode.Name,
+			}))
 		})
 	})
 })

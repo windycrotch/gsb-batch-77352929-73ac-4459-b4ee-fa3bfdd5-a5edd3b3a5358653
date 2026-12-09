@@ -43,3 +43,15 @@ func SetupNodeWithLabels(labels map[string]string) *v1alpha1.Node {
 		}
 	})
 }
+
+func SetupNodeWithAnnotations(annotations map[string]string) *v1alpha1.Node {
+	return SetupObjectStruct[*v1alpha1.Node](&k8sClient, func(node *v1alpha1.Node) {
+		*node = v1alpha1.Node{
+			ObjectMeta: metav1.ObjectMeta{
+				GenerateName: "node-",
+				Annotations:  annotations,
+				Labels:       map[string]string{},
+			},
+		}
+	})
+}

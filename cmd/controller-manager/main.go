@@ -57,6 +57,7 @@ func main() {
 	var enableLeaderElection bool
 	var probeAddr string
 	var tlsOpts []func(*tls.Config)
+	var defaultNodeCapacity int
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", "0", "The address the metrics endpoint binds to. "+
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
@@ -71,6 +72,9 @@ func main() {
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
+	flag.IntVar(&defaultNodeCapacity, "default-node-capacity", 0,
+		"Default maximum number of Instances the scheduler may bind to a Node without the "+
+			scheduler.CapacityAnnotation+" annotation. 0 disables a global limit; the annotation takes precedence.")
 
 	opts := zap.Options{
 		Development: true,
@@ -248,6 +252,9 @@ func main() {
 		mgr.GetLogger().WithName("scheduler").WithName("cache"),
 		scheduler.DefaultCacheStrategy,
 	)
+	if defaultNodeCapacity > 0 {
+		schedulerCache.SetDefaultCapacity(defaultNodeCapacity)
+	}
 	if err = mgr.Add(schedulerCache); err != nil {
 		setupLog.Error(err, "unable to create controller", "controller", "SchedulerCache")
 		os.Exit(1)
@@ -255,6 +262,7 @@ func main() {
 
 	if err = (&controllers.SchedulerReconciler{
 		Client:        mgr.GetClient(),
+		APIReader:     mgr.GetAPIReader(),
 		EventRecorder: mgr.GetEventRecorder("scheduler"),
 		Cache:         schedulerCache,
 	}).SetupWithManager(mgr); err != nil {

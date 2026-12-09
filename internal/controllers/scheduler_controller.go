@@ -5,7 +5,9 @@ package controllers
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"sort"
 
 	"github.com/go-logr/logr"
 	"github.com/ironcore-dev/ironcore-net/api/core/v1alpha1"
@@ -30,6 +32,10 @@ import (
 
 const (
 	outOfCapacity = "OutOfCapacity"
+
+	// bindFailedReason is recorded on pending entries when the persistent
+	// NodeRef write fails and the reservation has been released.
+	bindFailedReason = "BindFailed"
 )
 
 type SchedulerReconciler struct {
@@ -37,7 +43,11 @@ type SchedulerReconciler struct {
 	events.EventRecorder
 	Cache *scheduler.Cache
 
-	snapshot *scheduler.Snapshot
+	// APIReader reads directly from the API server (bypassing the informer
+	// cache). It is used to re-read an instance after a binding conflict so
+	// that a concurrently committed NodeRef is observed even if the cache has
+	// not converged yet. When nil the embedded client is used.
+	APIReader client.Reader
 }
 
 //+kubebuilder:rbac:groups=core.apinet.ironcore.dev,resources=instances,verbs=get;list;watch;update;patch
@@ -50,33 +60,221 @@ func (r *SchedulerReconciler) Reconcile(ctx context.Context, req ctrl.Request) (
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	if r.skipSchedule(log, instance) {
-		log.V(1).Info("Skipping scheduling for instance")
+	if !instance.DeletionTimestamp.IsZero() {
+		// The delete event handler normally performs cleanup; reconcile here
+		// makes the path idempotent for direct calls and restart races.
+		if err := r.Cache.RemoveInstance(instance); err != nil {
+			log.Error(err, "Error removing deleting instance from cache")
+		}
 		return ctrl.Result{}, nil
 	}
 
-	return r.reconcileExists(ctx, log, instance)
-}
-
-func (r *SchedulerReconciler) skipSchedule(log logr.Logger, instance *v1alpha1.Instance) bool {
-	if !instance.DeletionTimestamp.IsZero() {
-		return true
+	// A committed NodeRef is authoritative: bound instances are never
+	// rescheduled to another node (A2/A7). Converge the cache with the
+	// cluster state and stop.
+	if instance.Spec.NodeRef != nil && instance.Spec.NodeRef.Name != "" {
+		if err := r.Cache.ApplyInstance(instance); err != nil {
+			log.Error(err, "Error applying assigned instance to cache")
+		}
+		return ctrl.Result{}, nil
 	}
 
-	isAssumed, err := r.Cache.IsAssumedInstance(instance)
+	return r.scheduleAndBind(ctx, log, instance)
+}
+
+// scheduleAndBind runs the atomic scheduling decision, persists the chosen
+// NodeRef with an optimistic concurrency check and drives bounded retries for
+// every unresolved instance.
+func (r *SchedulerReconciler) scheduleAndBind(
+	ctx context.Context,
+	log logr.Logger,
+	inst *v1alpha1.Instance,
+) (ctrl.Result, error) {
+	decision, err := r.Cache.Schedule(ctx, log, inst, r.planForInstance)
 	if err != nil {
-		log.Error(err, "Error checking whether instance has been assumed")
-		return false
+		var noCapacityErr *scheduler.NoCapacityError
+		if errors.As(err, &noCapacityErr) {
+			r.emitOutOfCapacity(inst, noCapacityErr)
+			// Re-queue with exponential backoff so a full cluster or a
+			// temporarily unsatisfiable constraint is retried within a
+			// bounded, observable time instead of hanging forever.
+			delay, backoffErr := r.Cache.BackoffDelay(inst)
+			if backoffErr != nil {
+				return ctrl.Result{}, backoffErr
+			}
+			log.V(1).Info("Instance cannot be scheduled yet; will retry",
+				"Reason", noCapacityErr.Reason, "RequeueAfter", delay,
+				"Candidates", noCapacityErr.Candidates, "Feasible", noCapacityErr.Feasible)
+			return ctrl.Result{RequeueAfter: delay}, nil
+		}
+
+		var alreadyBoundErr *scheduler.AlreadyBoundError
+		if errors.As(err, &alreadyBoundErr) {
+			// The cache remembers a committed binding that the freshly read
+			// object did not show. Re-read through the API reader and converge.
+			latest := &v1alpha1.Instance{}
+			reader := r.apiReader()
+			if getErr := reader.Get(ctx, client.ObjectKeyFromObject(inst), latest); getErr == nil {
+				if latest.Spec.NodeRef != nil && latest.Spec.NodeRef.Name != "" {
+					if applyErr := r.Cache.ApplyInstance(latest); applyErr != nil {
+						log.Error(applyErr, "Error adopting already-bound instance")
+					}
+				}
+			} else {
+				log.Error(getErr, "Error re-reading already-bound instance")
+			}
+			return ctrl.Result{}, nil
+		}
+
+		// A planning error (e.g. an invalid label selector) is returned so the
+		// controller-runtime rate limiter retries the reconcile. No capacity was
+		// claimed.
+		return ctrl.Result{}, fmt.Errorf("error scheduling instance: %w", err)
 	}
-	return isAssumed
+
+	log.Info("Determined node to schedule on",
+		"NodeName", decision.NodeName(),
+		"Token", decision.Token(),
+	)
+
+	if err := r.bindDecision(ctx, log, inst, decision); err != nil {
+		log.Error(err, "Binding failed; releasing capacity reservation and scheduling retry")
+		// Release the claimed slot immediately so other instances can use it.
+		r.Cache.Rollback(decision, bindFailedReason)
+		delay, backoffErr := r.Cache.BackoffDelay(inst)
+		if backoffErr != nil {
+			return ctrl.Result{}, backoffErr
+		}
+		return ctrl.Result{RequeueAfter: delay}, nil
+	}
+
+	return ctrl.Result{}, nil
 }
 
-func (r *SchedulerReconciler) updateSnapshot() {
-	if r.snapshot == nil {
-		r.snapshot = r.Cache.Snapshot()
-	} else {
-		r.snapshot.Update()
+func (r *SchedulerReconciler) emitOutOfCapacity(inst *v1alpha1.Instance, nc *scheduler.NoCapacityError) {
+	reason := outOfCapacity
+	note := fmt.Sprintf("No nodes available to schedule %s/%s (reason=%s)", inst.Namespace, inst.Name, nc.Reason)
+	if nc.Reason == scheduler.NoCapacityFull {
+		note = fmt.Sprintf("All %d candidate node(s) are at capacity for %s/%s", nc.Candidates, inst.Namespace, inst.Name)
 	}
+	r.Eventf(inst, nil, corev1.EventTypeNormal, reason, "Scheduling", note)
+}
+
+func (r *SchedulerReconciler) apiReader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
+	}
+	return r.Client
+}
+
+// bindDecision persists the NodeRef. The merge patch carries the instance's
+// resourceVersion as an optimistic lock so a concurrent committed binding is
+// rejected as a conflict instead of overwritten. On any failure the instance
+// is re-read from the API server: if a NodeRef was committed (by this write
+// after a transport error or by another scheduler path), that committed value
+// wins and the reservation is reconciled to it.
+func (r *SchedulerReconciler) bindDecision(
+	ctx context.Context,
+	log logr.Logger,
+	inst *v1alpha1.Instance,
+	decision *scheduler.Decision,
+) error {
+	targetNode := decision.NodeName()
+
+	base := inst.DeepCopy()
+	desired := inst.DeepCopy()
+	desired.Spec.NodeRef = &corev1.LocalObjectReference{Name: targetNode}
+
+	patch := client.MergeFromWithOptions(base, client.MergeFromWithOptimisticLock{})
+	patchErr := r.Patch(ctx, desired, patch)
+	if patchErr == nil {
+		// The patch succeeded; `desired` now reflects the persisted object.
+		r.Cache.Confirm(decision, desired)
+		log.Info("Successfully bound instance to node", "NodeName", targetNode)
+		return nil
+	}
+
+	// The write failed or conflicted. The cluster's committed NodeRef is the
+	// final arbiter.
+	latest := &v1alpha1.Instance{}
+	if getErr := r.apiReader().Get(ctx, client.ObjectKeyFromObject(inst), latest); getErr != nil {
+		return fmt.Errorf("error patching instance %s/%s to node %s: %w; re-get failed: %v",
+			inst.Namespace, inst.Name, targetNode, patchErr, getErr)
+	}
+
+	if latest.Spec.NodeRef != nil && latest.Spec.NodeRef.Name != "" {
+		committedNode := latest.Spec.NodeRef.Name
+		switch {
+		case committedNode == targetNode:
+			// The binding to our chosen node is committed (the patch error may
+			// have been a response/transport failure). Adopt it as committed.
+			r.Cache.Confirm(decision, latest)
+			log.Info("Binding to decided node is committed despite patch error; adopting",
+				"NodeName", committedNode)
+		default:
+			// Another path committed the instance to a different node. The
+			// committed NodeRef wins: ApplyInstance removes our reservation
+			// and accounts the authoritative binding; discard the decision.
+			if err := r.Cache.ApplyInstance(latest); err != nil {
+				log.Error(err, "Error adopting committed NodeRef")
+			}
+			r.Cache.Discard(decision)
+			log.Info("Committed NodeRef wins over scheduling decision",
+				"Instance", klog.KObj(latest),
+				"DecidedNode", targetNode,
+				"CommittedNode", committedNode,
+			)
+		}
+		return nil
+	}
+
+	// The instance is still unassigned: propagate the patch error so the
+	// caller releases the reservation and retries.
+	return fmt.Errorf("error patching instance %s/%s: %w", inst.Namespace, inst.Name, patchErr)
+}
+
+// planForInstance runs the affinity / anti-affinity / topology filters against
+// the consistent cache view and ranks surviving nodes by least used (ties by
+// name for deterministic decisions). The Cache performs the atomic capacity
+// claim over the returned order.
+func (r *SchedulerReconciler) planForInstance(
+	ctx context.Context,
+	log logr.Logger,
+	inst *v1alpha1.Instance,
+	nodes []*scheduler.ContainerInfo,
+) ([]*scheduler.ContainerInfo, error) {
+	_ = ctx
+
+	filters := []func(logr.Logger, *v1alpha1.Instance, []*scheduler.ContainerInfo) ([]*scheduler.ContainerInfo, error){
+		r.filterNodesByAffinity,
+		r.filterNodesByInstanceAntiAffinity,
+		r.filterNodesByTopology,
+	}
+
+	// Each filter is evaluated against the full view (its counting semantics
+	// depend on all nodes) and results are intersected, matching the original
+	// pipeline.
+	matching := sets.New(nodes...)
+	for _, filter := range filters {
+		res, err := filter(log, inst, nodes)
+		if err != nil {
+			return nil, err
+		}
+		matching = matching.Intersection(sets.New(res...))
+		if matching.Len() == 0 {
+			return nil, nil
+		}
+	}
+
+	ordered := matching.UnsortedList()
+	sort.SliceStable(ordered, func(i, j int) bool {
+		a, b := ordered[i], ordered[j]
+		if a.NumInstances() != b.NumInstances() {
+			return a.NumInstances() < b.NumInstances()
+		}
+		return a.Node().Name < b.Node().Name
+	})
+	return ordered, nil
 }
 
 func (r *SchedulerReconciler) filterNodesByAffinity(
@@ -412,129 +610,20 @@ func countInstancesMatchSelector(instInfos []*scheduler.InstanceInfo, selector l
 	return count
 }
 
-func (r *SchedulerReconciler) getNodesForInstance(
-	ctx context.Context,
-	log logr.Logger,
-	inst *v1alpha1.Instance,
-) ([]*scheduler.ContainerInfo, error) {
-	_ = ctx
-	nodes := r.snapshot.ListNodes()
-
-	var instCt int
-	for _, node := range nodes {
-		for _, i := range node.Instances() {
-			if i.Instance().Namespace != inst.Namespace {
-				continue
-			}
-			instCt++
-		}
-	}
-
-	filters := []func(logr.Logger, *v1alpha1.Instance, []*scheduler.ContainerInfo) ([]*scheduler.ContainerInfo, error){
-		r.filterNodesByAffinity,
-		r.filterNodesByInstanceAntiAffinity,
-		r.filterNodesByTopology,
-	}
-
-	// Initialize matching nodes with all available nodes.
-	matchingNodes := sets.New(nodes...)
-	for _, filter := range filters {
-		res, err := filter(log, inst, nodes)
-		if err != nil {
-			return nil, err
-		}
-
-		// Intersect with the intermediate result to see what nodes are
-		// still matching.
-		matchingNodes = matchingNodes.Intersection(sets.New(res...))
-		if matchingNodes.Len() == 0 {
-			// Short circuit in case no node matches.
-			return nil, nil
-		}
-	}
-
-	return matchingNodes.UnsortedList(), nil
-}
-
-func (r *SchedulerReconciler) reconcileExists(
-	ctx context.Context,
-	log logr.Logger,
-	inst *v1alpha1.Instance,
-) (ctrl.Result, error) {
-	r.updateSnapshot()
-
-	nodes, err := r.getNodesForInstance(ctx, log, inst)
-	if err != nil {
-		return ctrl.Result{}, fmt.Errorf("error getting nodes for instance: %w", err)
-	}
-	if len(nodes) == 0 {
-		r.Eventf(inst, nil, corev1.EventTypeNormal, outOfCapacity, "Scheduling", "No nodes available to schedule %s/%s on", inst.Namespace, inst.Name)
-		return ctrl.Result{}, nil
-	}
-
-	minUsedNode := nodes[0]
-	for _, node := range nodes[1:] {
-		if node.NumInstances() < minUsedNode.NumInstances() {
-			minUsedNode = node
-		}
-	}
-	log.Info("Determined node to schedule on",
-		"NodeName", minUsedNode.Node().Name,
-		"Usage", minUsedNode.NumInstances(),
-	)
-
-	log.V(1).Info("Assuming instance to be on node")
-	if err := r.assume(inst, minUsedNode.Node().Name); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	log.V(1).Info("Running binding asynchronously")
-	go func() {
-		if err := r.bindingCycle(ctx, log, inst); err != nil {
-			if err := r.Cache.ForgetInstance(inst); err != nil {
-				log.Error(err, "Error forgetting instance")
-			}
-		}
-	}()
-	return ctrl.Result{}, nil
-}
-
-func (r *SchedulerReconciler) assume(assumed *v1alpha1.Instance, nodeName string) error {
-	assumed.Spec.NodeRef = &corev1.LocalObjectReference{Name: nodeName}
-	if err := r.Cache.AssumeInstance(assumed.DeepCopy()); err != nil {
-		return err
-	}
-	return nil
-}
-
-func (r *SchedulerReconciler) bindingCycle(ctx context.Context, log logr.Logger, assumedInstance *v1alpha1.Instance) error {
-	if err := r.bind(ctx, log, assumedInstance); err != nil {
-		return fmt.Errorf("error binding: %w", err)
-	}
-	return nil
-}
-
-func (r *SchedulerReconciler) bind(ctx context.Context, log logr.Logger, assumed *v1alpha1.Instance) error {
-	defer func() {
-		if err := r.Cache.FinishBinding(assumed); err != nil {
-			log.Error(err, "Error finishing cache binding")
-		}
-	}()
-
-	nonAssumed := assumed.DeepCopy()
-	nonAssumed.Spec.NodeRef = nil
-
-	if err := r.Patch(ctx, assumed, client.MergeFrom(nonAssumed)); err != nil {
-		return fmt.Errorf("error patching instance: %w", err)
-	}
-	return nil
-}
-
 func (r *SchedulerReconciler) instanceNotAssignedPredicate() predicate.Predicate {
 	return predicate.NewPredicateFuncs(func(obj client.Object) bool {
 		instance := obj.(*v1alpha1.Instance)
 		return instance.Spec.NodeRef == nil
 	})
+}
+
+// enqueuePending re-queues every instance currently waiting for a retry so that
+// cluster events (node recovery, capacity release) trigger immediate
+// rescheduling instead of waiting for the backoff timer.
+func (r *SchedulerReconciler) enqueuePending(queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+	for _, nn := range r.Cache.PendingNames() {
+		queue.Add(ctrl.Request{NamespacedName: nn})
+	}
 }
 
 func (r *SchedulerReconciler) handleNode() handler.EventHandler {
@@ -545,10 +634,13 @@ func (r *SchedulerReconciler) handleNode() handler.EventHandler {
 
 			r.Cache.AddContainer(node)
 
-			// TODO: Setup an index for listing unscheduled load balancer instances for the target partition.
+			// A new node may provide the capacity waiting instances need.
+			// List all unassigned instances and enqueue them; the pending set
+			// is the precise wake list for later updates/deletes.
 			instanceList := &v1alpha1.InstanceList{}
 			if err := r.List(ctx, instanceList); err != nil {
-				log.Error(err, "Error listing load balancer instances")
+				log.Error(err, "Error listing instances for new node")
+				r.enqueuePending(queue)
 				return
 			}
 
@@ -567,14 +659,23 @@ func (r *SchedulerReconciler) handleNode() handler.EventHandler {
 			oldNode := evt.ObjectOld.(*v1alpha1.Node)
 			newNode := evt.ObjectNew.(*v1alpha1.Node)
 			r.Cache.UpdateContainer(oldNode, newNode)
+
+			// Node status/labels/capacity changes (e.g. recovery or a capacity
+			// annotation update) must wake waiting instances promptly.
+			r.enqueuePending(queue)
 		},
 		DeleteFunc: func(ctx context.Context, evt event.DeleteEvent, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			node := evt.Object.(*v1alpha1.Node)
 			log := ctrl.LoggerFrom(ctx)
 
+			// Removing the node drops all occupancy accounted to it, releasing
+			// its capacity so later instances land on remaining nodes.
 			if err := r.Cache.RemoveContainer(node); err != nil {
 				log.Error(err, "Error removing container from cache")
 			}
+
+			// Wake instances that may now fit on the remaining nodes.
+			r.enqueuePending(queue)
 		},
 	}
 }
@@ -601,28 +702,27 @@ func (r *SchedulerReconciler) handleAssignedInstances() handler.EventHandler {
 			newInstance := evt.ObjectNew.(*v1alpha1.Instance)
 			log := ctrl.LoggerFrom(ctx)
 
-			// Only add or update are possible - node updates are not allowed by admission.
-			oldInstanceAssigned := oldInstance.Spec.NodeRef != nil
-			newInstanceAssigned := newInstance.Spec.NodeRef != nil
+			if oldInstance.ResourceVersion == newInstance.ResourceVersion {
+				return
+			}
 
-			switch {
-			case oldInstanceAssigned && newInstanceAssigned:
-				if err := r.Cache.UpdateInstance(oldInstance, newInstance); err != nil {
-					log.Error(err, "Error updating instance in cache")
-				}
-			case !oldInstanceAssigned && newInstanceAssigned:
-				if err := r.Cache.AddInstance(newInstance); err != nil {
-					log.Error(err, "Error adding instance to cache")
-				}
+			// The committed NodeRef is immutable by admission; ApplyInstance
+			// reconciles the cache to the cluster value (cluster wins).
+			if err := r.Cache.UpdateInstance(oldInstance, newInstance); err != nil {
+				log.Error(err, "Error updating instance in cache")
 			}
 		},
 		DeleteFunc: func(ctx context.Context, evt event.DeleteEvent, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
 			instance := evt.Object.(*v1alpha1.Instance)
 			log := ctrl.LoggerFrom(ctx)
 
+			// Deleting a bound instance releases its node occupancy (A6).
 			if err := r.Cache.RemoveInstance(instance); err != nil {
-				log.Error(err, "Error adding instance to cache")
+				log.Error(err, "Error removing instance from cache")
 			}
+
+			// Capacity was released: wake every waiting instance immediately.
+			r.enqueuePending(queue)
 		},
 	}
 }
@@ -652,13 +752,25 @@ func (r *SchedulerReconciler) handleUnassignedInstance() handler.EventHandler {
 
 			queue.Add(ctrl.Request{NamespacedName: client.ObjectKeyFromObject(newInstance)})
 		},
+		DeleteFunc: func(ctx context.Context, evt event.DeleteEvent, queue workqueue.TypedRateLimitingInterface[reconcile.Request]) {
+			instance := evt.Object.(*v1alpha1.Instance)
+			log := ctrl.LoggerFrom(ctx)
+
+			// An unscheduled instance disappearing must not leave pending or
+			// record state behind (cache-entry leak guard).
+			if err := r.Cache.RemoveInstance(instance); err != nil {
+				log.Error(err, "Error removing deleted unassigned instance from cache")
+			}
+		},
 	}
 }
 
 func (r *SchedulerReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		WithOptions(controller.Options{
-			// Only a single concurrent reconcile since it is serialized on the scheduling algorithm's node fitting.
+			// A single reconcile worker serializes the scheduling algorithm;
+			// the cache mutex additionally makes the atomic claim safe for
+			// direct/concurrent use.
 			MaxConcurrentReconciles: 1,
 		}).
 		Named("instance-scheduler").
