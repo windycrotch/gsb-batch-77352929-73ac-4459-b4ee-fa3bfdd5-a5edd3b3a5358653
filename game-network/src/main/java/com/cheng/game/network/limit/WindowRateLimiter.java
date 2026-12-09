@@ -39,6 +39,10 @@ public class WindowRateLimiter {
         }
     }
 
+    public void forget(String key) {
+        windows.remove(key);
+    }
+
     private static void evict(ArrayDeque<Long> hits, long cutoff) {
         Iterator<Long> iterator = hits.iterator();
         while (iterator.hasNext()) {

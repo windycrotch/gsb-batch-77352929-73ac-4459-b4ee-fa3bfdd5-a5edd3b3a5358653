@@ -55,11 +55,11 @@ game:
     websocket-port: ${GAME_WS_PORT:9001}
     websocket-path: /ws
     reader-idle-seconds: 90
-    business-threads: 8
-    business-queue-capacity: 1024
+    business-threads: 16
+    business-queue-capacity: 8192
     rate-limit-window-seconds: 1
     heartbeat-limit-per-window: 5
-    chat-limit-per-window: 3
+    chat-limit-per-window: 10
     login-limit-per-window: 10
     login-window-seconds: 60
   protect:

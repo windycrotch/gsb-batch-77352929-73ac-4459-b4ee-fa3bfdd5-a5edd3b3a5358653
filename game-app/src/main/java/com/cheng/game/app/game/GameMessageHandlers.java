@@ -46,8 +46,10 @@ public class GameMessageHandlers {
     public GamePacket login(ChannelHandlerContext ctx, LoginRequest request) {
         try {
             JwtService.TokenPayload token = jwtService.parse(request.getToken());
-            sessionManager.bind(token.userId(), token.nickname(), ctx.channel());
-            userAuthService.markOnline(token.userId());
+            boolean replaced = sessionManager.bind(token.userId(), token.nickname(), ctx.channel());
+            if (replaced) {
+                log.info("Player replaced older connection playerId={}", token.userId());
+            }
             LoginResponse response = LoginResponse.newBuilder()
                     .setCode(ErrorCode.OK.code())
                     .setMessage("login ok")
@@ -92,7 +94,12 @@ public class GameMessageHandlers {
                 .setContent(request.getContent())
                 .setTimestamp(System.currentTimeMillis())
                 .build();
-        sessionManager.broadcast(new GamePacket(MsgIds.CHAT_MSG, message.toByteArray()));
+        // Ownership is re-checked atomically with the fan-out: a channel that was replaced
+        // by a newer login meanwhile can no longer inject content into the broadcast.
+        if (!sessionManager.broadcastFromPlayer(playerId, ctx.channel(),
+                new GamePacket(MsgIds.CHAT_MSG, message.toByteArray()))) {
+            log.debug("Dropping chat from channel that no longer owns the binding playerId={}", playerId);
+        }
         return null;
     }
 

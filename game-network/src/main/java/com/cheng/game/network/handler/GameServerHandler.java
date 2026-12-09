@@ -1,7 +1,7 @@
 package com.cheng.game.network.handler;
 
 import com.cheng.game.network.codec.GamePacket;
-import com.cheng.game.network.session.PlayerDisconnectedEvent;
+import com.cheng.game.network.limit.GameRateLimiter;
 import com.cheng.game.network.session.SessionManager;
 import io.netty.channel.ChannelHandler;
 import io.netty.channel.ChannelHandlerContext;
@@ -10,7 +10,6 @@ import io.netty.handler.timeout.IdleState;
 import io.netty.handler.timeout.IdleStateEvent;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.stereotype.Component;
 
 @ChannelHandler.Sharable
@@ -21,14 +20,14 @@ public class GameServerHandler extends SimpleChannelInboundHandler<GamePacket> {
 
     private final MessageDispatcher dispatcher;
     private final SessionManager sessionManager;
-    private final ApplicationEventPublisher eventPublisher;
+    private final GameRateLimiter rateLimiter;
 
     public GameServerHandler(MessageDispatcher dispatcher,
                              SessionManager sessionManager,
-                             ApplicationEventPublisher eventPublisher) {
+                             GameRateLimiter rateLimiter) {
         this.dispatcher = dispatcher;
         this.sessionManager = sessionManager;
-        this.eventPublisher = eventPublisher;
+        this.rateLimiter = rateLimiter;
     }
 
     @Override
@@ -44,11 +43,10 @@ public class GameServerHandler extends SimpleChannelInboundHandler<GamePacket> {
 
     @Override
     public void channelInactive(ChannelHandlerContext ctx) {
-        Long playerId = ctx.channel().attr(SessionManager.PLAYER_ID).get();
+        // unbind only publishes offline when this channel still owns the binding, so a
+        // replaced/closed stale connection cannot remove the new one from the online view.
         sessionManager.unbind(ctx.channel());
-        if (playerId != null) {
-            eventPublisher.publishEvent(new PlayerDisconnectedEvent(playerId));
-        }
+        rateLimiter.forget(ctx.channel());
         log.info("Channel inactive: {}", ctx.channel().remoteAddress());
     }
 

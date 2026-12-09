@@ -15,6 +15,14 @@ import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
+/**
+ * Bounded pool for game business callbacks.
+ *
+ * <p>The handler is invoked on a pool thread instead of the Netty I/O thread so a slow
+ * callback never stalls reader/writer loops. Administrative work (login, kick, broadcast)
+ * mostly waits on a shared state lock, so a modest thread count plus a deep queue keeps
+ * per-connection latency stable while 200+ connections chat concurrently.
+ */
 @Component
 public class GameBusinessExecutor implements Executor {
 
@@ -25,8 +33,8 @@ public class GameBusinessExecutor implements Executor {
     public GameBusinessExecutor(NettyServerProperties properties) {
         int threads = properties.getBusinessThreads() > 0
                 ? properties.getBusinessThreads()
-                : Math.max(4, Runtime.getRuntime().availableProcessors());
-        int queueCapacity = Math.max(16, properties.getBusinessQueueCapacity());
+                : Math.max(8, Runtime.getRuntime().availableProcessors() * 2);
+        int queueCapacity = Math.max(64, properties.getBusinessQueueCapacity());
         this.delegate = new ThreadPoolExecutor(
                 threads,
                 threads,

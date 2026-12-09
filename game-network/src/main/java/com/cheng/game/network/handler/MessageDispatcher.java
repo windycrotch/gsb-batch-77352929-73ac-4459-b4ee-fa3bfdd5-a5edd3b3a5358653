@@ -2,6 +2,7 @@ package com.cheng.game.network.handler;
 
 import com.cheng.game.common.error.ErrorCode;
 import com.cheng.game.common.log.LogMdc;
+import com.cheng.game.common.protocol.MsgIds;
 import com.cheng.game.network.codec.GamePacket;
 import com.cheng.game.network.codec.MessageRegistry;
 import com.cheng.game.network.codec.SystemNotifies;
@@ -108,7 +109,14 @@ public class MessageDispatcher {
             }
             Object result = handler.invoke(ctx, packet, parsed);
             if (result instanceof GamePacket response) {
-                ctx.writeAndFlush(response);
+                if (packet.msgId() == MsgIds.LOGIN_REQ) {
+                    // Join the broadcast set and flush the login response atomically: the
+                    // new connection is reachable/visible exactly when the client sees
+                    // "login ok", and can never receive a broadcast before that frame.
+                    sessionManager.completeLogin(ctx.channel(), response);
+                } else {
+                    ctx.writeAndFlush(response);
+                }
             } else if (result instanceof MessageLite messageLite) {
                 log.warn("Handler returned MessageLite without msgId wrapper: {}", messageLite.getClass().getSimpleName());
             }

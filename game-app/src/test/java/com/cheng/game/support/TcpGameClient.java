@@ -7,9 +7,11 @@ import com.cheng.game.protocol.HeartbeatRequest;
 import com.cheng.game.protocol.HeartbeatResponse;
 import com.cheng.game.protocol.LoginRequest;
 import com.cheng.game.protocol.LoginResponse;
+import com.cheng.game.protocol.SystemNotify;
 
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.EOFException;
 import java.io.IOException;
 import java.net.InetSocketAddress;
 import java.net.Socket;
@@ -20,11 +22,13 @@ public final class TcpGameClient implements AutoCloseable {
     private final Socket socket;
     private final DataOutputStream out;
     private final DataInputStream in;
+    private volatile boolean closed;
 
     public TcpGameClient(String host, int port) throws IOException {
         this.socket = new Socket();
         this.socket.connect(new InetSocketAddress(host, port), (int) Duration.ofSeconds(5).toMillis());
         this.socket.setSoTimeout((int) Duration.ofSeconds(5).toMillis());
+        this.socket.setTcpNoDelay(true);
         this.out = new DataOutputStream(socket.getOutputStream());
         this.in = new DataInputStream(socket.getInputStream());
     }
@@ -60,6 +64,48 @@ public final class TcpGameClient implements AutoCloseable {
         return ChatMessage.parseFrom(packet.payload);
     }
 
+    /** Reads the next chat frame's content, tolerating unrelated frames in between. */
+    public String readChat(long timeoutMs) throws IOException {
+        socket.setSoTimeout((int) timeoutMs);
+        while (true) {
+            Packet packet = read();
+            if (packet.msgId == MsgIds.CHAT_MSG) {
+                return ChatMessage.parseFrom(packet.payload).getContent();
+            }
+        }
+    }
+
+    /** Reads the next SYSTEM_NOTIFY frame, tolerating unrelated frames in between. */
+    public SystemNotify readNotify(long timeoutMs) throws IOException {
+        socket.setSoTimeout((int) timeoutMs);
+        while (true) {
+            Packet packet = read();
+            if (packet.msgId == MsgIds.SYSTEM_NOTIFY) {
+                return SystemNotify.parseFrom(packet.payload);
+            }
+        }
+    }
+
+    /** Waits for the peer to close; returns {@code false} on timeout. */
+    public boolean isClosed(long timeoutMs) {
+        try {
+            socket.setSoTimeout((int) timeoutMs);
+        } catch (java.net.SocketException ignored) {
+            return true;
+        }
+        try {
+            while (true) {
+                read();
+            }
+        } catch (EOFException e) {
+            closed = true;
+            return true;
+        } catch (IOException e) {
+            closed = true;
+            return true;
+        }
+    }
+
     private void write(short msgId, byte[] payload) throws IOException {
         out.writeInt(2 + payload.length);
         out.writeShort(msgId);
@@ -76,7 +122,12 @@ public final class TcpGameClient implements AutoCloseable {
 
     @Override
     public void close() throws IOException {
+        closed = true;
         socket.close();
+    }
+
+    public boolean isClosed() {
+        return closed;
     }
 
     private record Packet(short msgId, byte[] payload) {

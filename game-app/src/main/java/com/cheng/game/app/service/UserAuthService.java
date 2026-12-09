@@ -100,6 +100,11 @@ public class UserAuthService {
         redisTemplate.opsForSet().remove(ONLINE_KEY, String.valueOf(playerId));
     }
 
+    /** Drops every online marker; used on startup and shutdown so a restart starts from 0. */
+    public void clearOnline() {
+        redisTemplate.delete(ONLINE_KEY);
+    }
+
     public long redisOnlineCount() {
         Long size = redisTemplate.opsForSet().size(ONLINE_KEY);
         return size == null ? 0 : size;

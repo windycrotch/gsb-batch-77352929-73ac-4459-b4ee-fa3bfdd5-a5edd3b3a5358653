@@ -37,10 +37,13 @@ public class OpsController {
     @GetMapping("/online")
     @Operation(summary = "Online player count and list")
     public ApiResponse<OnlineView> online() {
-        List<OnlinePlayer> players = sessionManager.allSessions().stream()
+        // The in-memory sessions are authoritative and include only live connections, so
+        // sessionCount always matches the returned player list. redisCount is the same
+        // population projected into shared storage for cross-process visibility.
+        List<OnlinePlayer> players = sessionManager.activeSessions().stream()
                 .map(s -> new OnlinePlayer(s.getPlayerId(), s.getNickname()))
                 .toList();
-        return ApiResponse.ok(new OnlineView(sessionManager.onlineCount(), userAuthService.redisOnlineCount(), players));
+        return ApiResponse.ok(new OnlineView(players.size(), userAuthService.redisOnlineCount(), players));
     }
 
     @PostMapping("/kick/{playerId}")
@@ -50,7 +53,6 @@ public class OpsController {
         if (!kicked) {
             throw new BusinessException(ErrorCode.PLAYER_OFFLINE);
         }
-        userAuthService.markOffline(playerId);
         return ApiResponse.ok();
     }
 

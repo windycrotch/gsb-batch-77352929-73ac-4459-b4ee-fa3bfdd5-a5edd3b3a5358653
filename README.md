@@ -101,6 +101,22 @@ HTTP 登录成功后下发 JWT。客户端连上 TCP/WS 后，发 `LoginRequest.
 
 **重点**：长连接本身不认「Cookie 会话」。身份必须显式绑定。同一账号再次登录会先给旧连接推 `SYSTEM_NOTIFY(REPLACED)` 再断开（顶号）。运营踢人先推 `KICKED` 再关连接。Token 可在过期前续期：`POST /api/auth/refresh` 或长连接 `TOKEN_REFRESH_REQ`。
 
+### 第 4.5 步：验证连接生命周期与延迟预算
+
+不依赖 MySQL / Redis 也能跑的两层验证：
+
+```bash
+# 全栈契约测试（真实 Spring + Netty + JWT + X-Ops-Token，DB/Redis 用内存替身）
+./mvnw -pl game-app -am test -Dtest=ConnectionLifecycleContractTest
+
+# 多连接时序/压测 harness：顶号、踢人、并发登录、关闭、200 连接广播延迟
+./mvnw -pl game-network -am test -Dtest=MultiConnectionHarness -DrunHarness=true
+./mvnw -pl game-network -am test -Dtest=MultiConnectionHarness \
+  -DrunHarness=true -DrunPerfHarness=true
+```
+
+`MultiConnectionHarness` 直接打真实 Netty pipeline（编解码、分发、业务线程池、限流、会话），覆盖：顶号先通知后断开、旧连接消息不进广播、踢人后不再出现在线列表/不再收广播、重复踢返回 `1002`、异常断开与主动断开清理在线视图、并发登录只留一条绑定、停机 10 秒内关闭所有连接并在重启后从 0 计数，以及 200 连接 × 每秒 5 条消息下广播 P95/P99 与登录可见延迟预算。
+
 ### 第 5 步：用 Netty 接住长连接
 
 [`game-network`](game-network) 做三件事：
@@ -111,7 +127,9 @@ HTTP 登录成功后下发 JWT。客户端连上 TCP/WS 后，发 `LoginRequest.
 
 TCP 和 WebSocket **共用同一套 Handler**，浏览器和游戏客户端走同一协议。
 
-**重点**：拆包在 I/O 线程，业务丢到有界队列的 `GameBusinessExecutor`，避免堵死 Netty。空闲超时用 `IdleStateHandler`；连接断开要解绑会话，并同步 Redis 在线集合。心跳/聊天按 IP 和玩家限流，聊天还有长度和敏感词校验。指标走 Actuator：`game.online.players`、`game.connections`、`game.messages.received`（看 QPS）、`game.kicks`。
+**重点**：拆包在 I/O 线程，业务丢到有界队列的 `GameBusinessExecutor`，避免堵死 Netty。空闲超时用 `IdleStateHandler`；连接断开要解绑会话，并同步 Redis 在线集合。心跳/聊天按连接限流（不按 IP，避免同 NAT 或压测时互伤），登录按 IP 限流，聊天还有长度和敏感词校验。指标走 Actuator：`game.online.players`、`game.connections`、`game.messages.received`（看 QPS）、`game.kicks`。
+
+**会话规则（可依赖）**：一个账号同一时刻只有一条有效连接。新登录顶掉旧连接时，先给旧连接推 `SYSTEM_NOTIFY(REPLACED)` 再关闭；新连接从收到 `LOGIN_RESP` 起即可收发，且只有当前持有绑定的连接发出的聊天才会进入广播——被顶掉/被踢的连接后续消息一律丢弃。在线视图（`GET /api/ops/online` 的 `sessionCount` 与 `players`）只统计已登录且连接仍活跃的会话，踢人、异常断开、客户端主动断开、服务重启都会让它回到与实际连接一致；重复踢同一玩家返回业务码 `1002`（player offline）而不是 HTTP 报错。
 
 ### 第 6 步：用注解写游戏逻辑（像写 Controller）
 
