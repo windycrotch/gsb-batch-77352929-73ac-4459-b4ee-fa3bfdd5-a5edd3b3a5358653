@@ -655,6 +655,12 @@ definitions:
     type: object
   models.ErrorResponse:
     properties:
+      code:
+        description: |-
+          Code is a stable, machine-readable reason for lifecycle failures. It is
+          optional, so responses that predate it leave it out.
+        example: lab_busy
+        type: string
       error:
         example: Invalid credentials or user not in allowed group
         type: string
@@ -4832,9 +4838,12 @@ paths:
         Restarts all nodes in a deployed lab while preserving containerlab dataplane links.
 
         **Notes**
-        - `stream=true` returns `application/x-ndjson` lifecycle events.
+        - One lifecycle write runs per lab at a time. A request that finds the lab busy waits briefly, then answers 409 with `code=lab_busy` and `Retry-After`; it never hangs.
+        - `stream=true` returns `application/x-ndjson` lifecycle events and always ends with a terminal event: `done` on success, or `error` with `code`, `status` and `error` on failure.
+        - A non-streaming failure returns the same `code` and message as the stream's terminal `error` event, so both shapes are decidable the same way.
         - `includeLogs=true` includes captured lifecycle logs in the JSON response.
-        - `nodeFilter` limits the action to the listed topology nodes; unknown nodes return 404.
+        - `nodeFilter` limits the action to the listed topology nodes; unknown nodes return 404 `node_filter_unknown` before anything runs.
+        - A disconnect or timeout releases the lab within two seconds.
       parameters:
       - description: Lab Name
         in: path
@@ -4871,6 +4880,10 @@ paths:
             $ref: '#/definitions/models.ErrorResponse'
         "404":
           description: Not Found
+          schema:
+            $ref: '#/definitions/models.ErrorResponse'
+        "409":
+          description: Lab busy with another lifecycle operation
           schema:
             $ref: '#/definitions/models.ErrorResponse'
         "500":
@@ -5047,9 +5060,12 @@ paths:
         Starts all nodes in a deployed lab while preserving containerlab dataplane links.
 
         **Notes**
-        - `stream=true` returns `application/x-ndjson` lifecycle events.
+        - One lifecycle write runs per lab at a time. A request that finds the lab busy waits briefly, then answers 409 with `code=lab_busy` and `Retry-After`; it never hangs.
+        - `stream=true` returns `application/x-ndjson` lifecycle events and always ends with a terminal event: `done` on success, or `error` with `code`, `status` and `error` on failure.
+        - A non-streaming failure returns the same `code` and message as the stream's terminal `error` event, so both shapes are decidable the same way.
         - `includeLogs=true` includes captured lifecycle logs in the JSON response.
-        - `nodeFilter` limits the action to the listed topology nodes; unknown nodes return 404.
+        - `nodeFilter` limits the action to the listed topology nodes; unknown nodes return 404 `node_filter_unknown` before anything runs.
+        - A disconnect or timeout releases the lab within two seconds.
       parameters:
       - description: Lab Name
         in: path
@@ -5086,6 +5102,10 @@ paths:
             $ref: '#/definitions/models.ErrorResponse'
         "404":
           description: Not Found
+          schema:
+            $ref: '#/definitions/models.ErrorResponse'
+        "409":
+          description: Lab busy with another lifecycle operation
           schema:
             $ref: '#/definitions/models.ErrorResponse'
         "500":
@@ -5152,9 +5172,12 @@ paths:
         Stops all nodes in a deployed lab while preserving containerlab dataplane links.
 
         **Notes**
-        - `stream=true` returns `application/x-ndjson` lifecycle events.
+        - One lifecycle write runs per lab at a time. A request that finds the lab busy waits briefly, then answers 409 with `code=lab_busy` and `Retry-After`; it never hangs.
+        - `stream=true` returns `application/x-ndjson` lifecycle events and always ends with a terminal event: `done` on success, or `error` with `code`, `status` and `error` on failure.
+        - A non-streaming failure returns the same `code` and message as the stream's terminal `error` event, so both shapes are decidable the same way.
         - `includeLogs=true` includes captured lifecycle logs in the JSON response.
-        - `nodeFilter` limits the action to the listed topology nodes; unknown nodes return 404.
+        - `nodeFilter` limits the action to the listed topology nodes; unknown nodes return 404 `node_filter_unknown` before anything runs.
+        - A disconnect or timeout releases the lab within two seconds.
       parameters:
       - description: Lab Name
         in: path
@@ -5191,6 +5214,10 @@ paths:
             $ref: '#/definitions/models.ErrorResponse'
         "404":
           description: Not Found
+          schema:
+            $ref: '#/definitions/models.ErrorResponse'
+        "409":
+          description: Lab busy with another lifecycle operation
           schema:
             $ref: '#/definitions/models.ErrorResponse'
         "500":

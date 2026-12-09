@@ -24,6 +24,10 @@ var ErrNoMatchingContainers = errors.New("no lab containers match the filters")
 // names that are not part of the topology.
 var ErrIncorrectInput = claberrors.ErrIncorrectInput
 
+// ErrNodeFilterUnknown marks a lifecycle request whose node filter names nodes
+// that are not in the lab. Nothing was executed when it is returned.
+var ErrNodeFilterUnknown = errors.New("node filter names unknown nodes")
+
 // LabelFilter matches a container label exactly, like `containerlab exec --label key=value`.
 type LabelFilter struct {
 	Key   string

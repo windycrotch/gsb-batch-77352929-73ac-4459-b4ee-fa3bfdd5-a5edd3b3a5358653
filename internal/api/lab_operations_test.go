@@ -3,7 +3,7 @@ package api
 import "testing"
 
 func TestLabOperationRegistryRejectsConcurrentOperation(t *testing.T) {
-	registry := &labOperationRegistry{active: make(map[string]string)}
+	registry := &labOperationRegistry{active: make(map[string]string), waiters: make(map[string]chan struct{})}
 
 	release, active, ok := registry.begin("demo", "deploy")
 	if !ok {
@@ -27,7 +27,7 @@ func TestLabOperationRegistryRejectsConcurrentOperation(t *testing.T) {
 }
 
 func TestLabOperationRegistryAllowsDifferentLabs(t *testing.T) {
-	registry := &labOperationRegistry{active: make(map[string]string)}
+	registry := &labOperationRegistry{active: make(map[string]string), waiters: make(map[string]chan struct{})}
 
 	release, active, ok := registry.begin("demo-a", "deploy")
 	if !ok {

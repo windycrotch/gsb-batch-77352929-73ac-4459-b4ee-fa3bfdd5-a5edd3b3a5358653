@@ -115,11 +115,11 @@ func handleNodeLifecycle(c *gin.Context, action clab.NodeLifecycleAction) {
 	nodeName := strings.TrimSpace(c.Param("nodeName"))
 
 	if !isValidLabName(labName) {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "Invalid lab name format."})
+		c.JSON(http.StatusBadRequest, models.ErrorResponse{Code: lifecycleCodeBadInput, Error: "Invalid lab name format."})
 		return
 	}
 	if nodeName == "" {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "Node name is required."})
+		c.JSON(http.StatusBadRequest, models.ErrorResponse{Code: lifecycleCodeBadInput, Error: "Node name is required."})
 		return
 	}
 
@@ -140,12 +140,12 @@ func handleNodeLifecycle(c *gin.Context, action clab.NodeLifecycleAction) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Minute)
 	defer cancel()
 
 	containerInfo, err := resolveLabNodeContainer(ctx, svc, username, labName, nodeName)
 	if err != nil {
-		c.JSON(http.StatusNotFound, models.ErrorResponse{Error: err.Error()})
+		c.JSON(http.StatusNotFound, models.ErrorResponse{Code: lifecycleCodeNodeUnknown, Error: err.Error()})
 		return
 	}
 
@@ -163,7 +163,8 @@ func handleNodeLifecycle(c *gin.Context, action clab.NodeLifecycleAction) {
 		NodeNames:     []string{resolveTopologyNodeName(labName, containerInfo)},
 		Action:        action,
 	}); err != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{Error: err.Error()})
+		status, code := classifyLifecycleError(err)
+		c.JSON(status, models.ErrorResponse{Code: code, Error: err.Error()})
 		return
 	}
 
@@ -176,9 +177,12 @@ func handleNodeLifecycle(c *gin.Context, action clab.NodeLifecycleAction) {
 // @Description Starts all nodes in a deployed lab while preserving containerlab dataplane links.
 // @Description
 // @Description **Notes**
-// @Description - `stream=true` returns `application/x-ndjson` lifecycle events.
+// @Description - One lifecycle write runs per lab at a time. A request that finds the lab busy waits briefly, then answers 409 with `code=lab_busy` and `Retry-After`; it never hangs.
+// @Description - `stream=true` returns `application/x-ndjson` lifecycle events and always ends with a terminal event: `done` on success, or `error` with `code`, `status` and `error` on failure.
+// @Description - A non-streaming failure returns the same `code` and message as the stream's terminal `error` event, so both shapes are decidable the same way.
 // @Description - `includeLogs=true` includes captured lifecycle logs in the JSON response.
-// @Description - `nodeFilter` limits the action to the listed topology nodes; unknown nodes return 404.
+// @Description - `nodeFilter` limits the action to the listed topology nodes; unknown nodes return 404 `node_filter_unknown` before anything runs.
+// @Description - A disconnect or timeout releases the lab within two seconds.
 // @Tags Labs
 // @Security BearerAuth
 // @Produce json
@@ -190,6 +194,7 @@ func handleNodeLifecycle(c *gin.Context, action clab.NodeLifecycleAction) {
 // @Failure 400 {object} models.ErrorResponse
 // @Failure 401 {object} models.ErrorResponse
 // @Failure 404 {object} models.ErrorResponse
+// @Failure 409 {object} models.ErrorResponse "Lab busy with another lifecycle operation"
 // @Failure 500 {object} models.ErrorResponse
 // @Router /api/v1/labs/{labName}/start [post]
 func StartLabNodesHandler(c *gin.Context) {
@@ -200,9 +205,12 @@ func StartLabNodesHandler(c *gin.Context) {
 // @Description Stops all nodes in a deployed lab while preserving containerlab dataplane links.
 // @Description
 // @Description **Notes**
-// @Description - `stream=true` returns `application/x-ndjson` lifecycle events.
+// @Description - One lifecycle write runs per lab at a time. A request that finds the lab busy waits briefly, then answers 409 with `code=lab_busy` and `Retry-After`; it never hangs.
+// @Description - `stream=true` returns `application/x-ndjson` lifecycle events and always ends with a terminal event: `done` on success, or `error` with `code`, `status` and `error` on failure.
+// @Description - A non-streaming failure returns the same `code` and message as the stream's terminal `error` event, so both shapes are decidable the same way.
 // @Description - `includeLogs=true` includes captured lifecycle logs in the JSON response.
-// @Description - `nodeFilter` limits the action to the listed topology nodes; unknown nodes return 404.
+// @Description - `nodeFilter` limits the action to the listed topology nodes; unknown nodes return 404 `node_filter_unknown` before anything runs.
+// @Description - A disconnect or timeout releases the lab within two seconds.
 // @Tags Labs
 // @Security BearerAuth
 // @Produce json
@@ -214,6 +222,7 @@ func StartLabNodesHandler(c *gin.Context) {
 // @Failure 400 {object} models.ErrorResponse
 // @Failure 401 {object} models.ErrorResponse
 // @Failure 404 {object} models.ErrorResponse
+// @Failure 409 {object} models.ErrorResponse "Lab busy with another lifecycle operation"
 // @Failure 500 {object} models.ErrorResponse
 // @Router /api/v1/labs/{labName}/stop [post]
 func StopLabNodesHandler(c *gin.Context) {
@@ -224,9 +233,12 @@ func StopLabNodesHandler(c *gin.Context) {
 // @Description Restarts all nodes in a deployed lab while preserving containerlab dataplane links.
 // @Description
 // @Description **Notes**
-// @Description - `stream=true` returns `application/x-ndjson` lifecycle events.
+// @Description - One lifecycle write runs per lab at a time. A request that finds the lab busy waits briefly, then answers 409 with `code=lab_busy` and `Retry-After`; it never hangs.
+// @Description - `stream=true` returns `application/x-ndjson` lifecycle events and always ends with a terminal event: `done` on success, or `error` with `code`, `status` and `error` on failure.
+// @Description - A non-streaming failure returns the same `code` and message as the stream's terminal `error` event, so both shapes are decidable the same way.
 // @Description - `includeLogs=true` includes captured lifecycle logs in the JSON response.
-// @Description - `nodeFilter` limits the action to the listed topology nodes; unknown nodes return 404.
+// @Description - `nodeFilter` limits the action to the listed topology nodes; unknown nodes return 404 `node_filter_unknown` before anything runs.
+// @Description - A disconnect or timeout releases the lab within two seconds.
 // @Tags Labs
 // @Security BearerAuth
 // @Produce json
@@ -238,6 +250,7 @@ func StopLabNodesHandler(c *gin.Context) {
 // @Failure 400 {object} models.ErrorResponse
 // @Failure 401 {object} models.ErrorResponse
 // @Failure 404 {object} models.ErrorResponse
+// @Failure 409 {object} models.ErrorResponse "Lab busy with another lifecycle operation"
 // @Failure 500 {object} models.ErrorResponse
 // @Router /api/v1/labs/{labName}/restart [post]
 func RestartLabNodesHandler(c *gin.Context) {
@@ -251,7 +264,7 @@ func handleLabNodeLifecycle(c *gin.Context, action clab.NodeLifecycleAction) {
 	includeLogs := c.Query("includeLogs") == "true"
 
 	if !isValidLabName(labName) {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "Invalid lab name format."})
+		c.JSON(http.StatusBadRequest, models.ErrorResponse{Code: lifecycleCodeBadInput, Error: "Invalid lab name format."})
 		return
 	}
 	nodeNames, ok := parseLifecycleNodeFilter(c)
@@ -259,6 +272,8 @@ func handleLabNodeLifecycle(c *gin.Context, action clab.NodeLifecycleAction) {
 		return
 	}
 
+	// The lab is acquired first, so a concurrent write gets its prompt conflict
+	// response without paying for the checks below.
 	releaseLabOperation, ok := beginLabOperationOrConflict(c, labName, string(action))
 	if !ok {
 		return
@@ -275,10 +290,15 @@ func handleLabNodeLifecycle(c *gin.Context, action clab.NodeLifecycleAction) {
 		c.JSON(http.StatusInternalServerError, models.ErrorResponse{Error: "Containerlab service not initialized"})
 		return
 	}
+	// The node filter is validated before anything runs, so a typo never lets
+	// some nodes start or stop while the missing ones stay untouched.
 	if !verifyLifecycleNodesExist(c, svc, username, labName, nodeNames) {
 		return
 	}
 
+	// The request context ends when the client disconnects or the deadline
+	// passes; running under it lets containerlab stop early and lets the lab's
+	// operation be released promptly in both cases.
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 10*time.Minute)
 	defer cancel()
 
@@ -299,32 +319,13 @@ func handleLabNodeLifecycle(c *gin.Context, action clab.NodeLifecycleAction) {
 
 	successMessage := lifecycleSuccessMessage(labName, action, nodeNames)
 	if streamLogs {
-		streamLifecycleCommand(c, runLifecycle, successMessage)
-		return
-	}
-
-	if includeLogs {
-		logs, lifecycleErr := captureLifecycleLogs(runLifecycle)
-		if lifecycleErr != nil {
-			c.JSON(lifecycleErrorStatus(lifecycleErr), gin.H{
-				"error": lifecycleErr.Error(),
-				"logs":  logs,
-			})
-			return
-		}
-		c.JSON(http.StatusOK, gin.H{
-			"message": successMessage,
-			"logs":    logs,
+		streamLifecycleCommandWithOptions(c, runLifecycle, successMessage, &lifecycleStreamOptions{
+			Classify: classifyLifecycleError,
 		})
 		return
 	}
 
-	if err := runLifecycle(); err != nil {
-		c.JSON(lifecycleErrorStatus(err), models.ErrorResponse{Error: err.Error()})
-		return
-	}
-
-	c.JSON(http.StatusOK, models.GenericSuccessResponse{Message: successMessage})
+	respondLifecycleJSON(c, runLifecycle, successMessage, includeLogs)
 }
 
 // @Summary Get node browser ports
@@ -730,13 +731,13 @@ func handleLabGraphExport(c *gin.Context, format string) {
 	ctx, cancel := context.WithTimeout(c.Request.Context(), 2*time.Minute)
 	defer cancel()
 
-	topoPath, owner, ok := resolveLabTopologyFile(ctx, c, username, labName)
+	topoPath, owner, ok := resolveLabTopologyFileReadOnly(ctx, c, username, labName)
 	if !ok {
 		return
 	}
 
 	var result *clab.GraphExportResult
-	logs, generateErr := captureLifecycleLogs(func() error {
+	logs, generateErr := captureLifecycleLogsBestEffort(func() error {
 		var err error
 		result, err = svc.GenerateGraphExport(ctx, clab.GraphExportOptions{
 			TopoPath:  topoPath,
@@ -747,11 +748,8 @@ func handleLabGraphExport(c *gin.Context, format string) {
 		return err
 	})
 	if generateErr != nil {
-		status := http.StatusInternalServerError
-		if errors.Is(generateErr, clab.ErrInvalidTopology) {
-			status = http.StatusBadRequest
-		}
-		c.JSON(status, models.ErrorResponse{Error: generateErr.Error()})
+		status, code := classifyLifecycleError(generateErr)
+		c.JSON(status, models.ErrorResponse{Code: code, Error: generateErr.Error()})
 		return
 	}
 

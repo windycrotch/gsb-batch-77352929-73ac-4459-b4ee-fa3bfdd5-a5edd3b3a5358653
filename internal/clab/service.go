@@ -80,6 +80,16 @@ func NewService() *Service {
 // through completion; constructors used by read-only requests take the same lock.
 var containerlabMu sync.Mutex
 
+// containerlabLockWait is how long a read-only path waits for containerlabMu
+// before it gives up. Graph exports and listings must not be stalled behind a
+// long write operation, so they answer before their caller's budget expires.
+const containerlabLockWait = 300 * time.Millisecond
+
+// ErrContainerlabBusy reports that a read-only containerlab path could not get
+// the process-wide lock within containerlabLockWait because a write operation
+// of another lab holds it.
+var ErrContainerlabBusy = errors.New("containerlab is busy with another operation")
+
 // lockContainerlabOperation gives one operation exclusive use of the host and
 // mgmt-net pseudo nodes. Clear stale endpoints before link resolution and release
 // references afterwards, including when an operation fails. This only forgets
@@ -90,6 +100,32 @@ func lockContainerlabOperation() func() {
 	return func() {
 		drainSpecialLinkNodes()
 		containerlabMu.Unlock()
+	}
+}
+
+// tryLockContainerlabOperation acquires the same lock as
+// lockContainerlabOperation but gives up after containerlabLockWait.
+// Read-only paths use it so a running write cannot block them for longer.
+func tryLockContainerlabOperation() (func(), error) {
+	return tryLockContainerlabOperationWithin(containerlabLockWait)
+}
+
+// tryLockContainerlabOperationWithin is tryLockContainerlabOperation with a
+// caller-chosen bound.
+func tryLockContainerlabOperationWithin(wait time.Duration) (func(), error) {
+	deadline := time.Now().Add(wait)
+	for {
+		if containerlabMu.TryLock() {
+			drainSpecialLinkNodes()
+			return func() {
+				drainSpecialLinkNodes()
+				containerlabMu.Unlock()
+			}, nil
+		}
+		if time.Now().After(deadline) {
+			return nil, ErrContainerlabBusy
+		}
+		time.Sleep(2 * time.Millisecond)
 	}
 }
 
@@ -113,6 +149,19 @@ func drainSpecialLinkNodes() {
 func newContainerLab(opts ...clabcore.ClabOption) (*clabcore.CLab, error) {
 	containerlabMu.Lock()
 	defer containerlabMu.Unlock()
+
+	return clabcore.NewContainerLab(opts...)
+}
+
+// newContainerLabWithin builds a containerlab instance but gives up after wait
+// when the process-wide lock is held. Read-only paths use it so a running write
+// cannot stall them.
+func newContainerLabWithin(wait time.Duration, opts ...clabcore.ClabOption) (*clabcore.CLab, error) {
+	unlock, err := tryLockContainerlabOperationWithin(wait)
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
 
 	return clabcore.NewContainerLab(opts...)
 }
@@ -368,6 +417,10 @@ type ListOptions struct {
 	// IncludeInternal also returns helper containers containerlab creates for a
 	// node (e.g. the SR-SIM netns holder), which `clab inspect` hides by default.
 	IncludeInternal bool
+	// ReadOnly makes the listing give up with ErrContainerlabBusy when another
+	// operation holds the containerlab lock for longer than containerlabLockWait.
+	// Read-only endpoints set it so a running write cannot stall them.
+	ReadOnly bool
 }
 
 // ExecOptions contains options for executing commands.
@@ -1088,7 +1141,13 @@ func (s *Service) ListContainers(ctx context.Context, opts ListOptions) ([]clabr
 		clabcore.WithTimeout(defaultTimeout),
 	}, runtimeOptions(nil, defaultTimeout)...)
 
-	clab, err := newContainerLab(clabOpts...)
+	var clab *clabcore.CLab
+	var err error
+	if opts.ReadOnly {
+		clab, err = newContainerLabWithin(containerlabLockWait, clabOpts...)
+	} else {
+		clab, err = newContainerLab(clabOpts...)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("failed to create containerlab instance: %w", err)
 	}
@@ -1627,7 +1686,10 @@ func (s *Service) GenerateGraphExport(ctx context.Context, opts GraphExportOptio
 		return nil, fmt.Errorf("failed to prepare working directory: %w", err)
 	}
 
-	unlock := lockContainerlabOperation()
+	unlock, lockErr := tryLockContainerlabOperation()
+	if lockErr != nil {
+		return nil, fmt.Errorf("failed to generate %s graph: %w", opts.Format, lockErr)
+	}
 	defer unlock()
 
 	restoreOwnerEnv := setProcessOwnerEnv(opts.Username)

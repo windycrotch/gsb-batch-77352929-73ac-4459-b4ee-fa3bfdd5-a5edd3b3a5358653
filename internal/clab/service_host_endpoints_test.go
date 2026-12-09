@@ -94,3 +94,25 @@ func TestContainerlabOperationKeepsEndpointsUntilCompletion(t *testing.T) {
 		t.Fatal("constructor remained blocked after the operation completed")
 	}
 }
+
+func TestTryLockContainerlabOperationGivesUpForReadOnlyPaths(t *testing.T) {
+	unlock := lockContainerlabOperation()
+	defer unlock()
+
+	started := time.Now()
+	second, err := tryLockContainerlabOperation()
+	require.ErrorIs(t, err, ErrContainerlabBusy, "a read-only path must not wait for the whole write")
+	require.Nil(t, second)
+	require.Less(t, time.Since(started), 2*time.Second, "it gives up within its own bound")
+}
+
+func TestTryLockContainerlabOperationAcquiresAFreeLock(t *testing.T) {
+	unlock, err := tryLockContainerlabOperation()
+	require.NoError(t, err)
+	require.NotNil(t, unlock)
+	unlock()
+
+	// The lock is free again for a write.
+	writeUnlock := lockContainerlabOperation()
+	writeUnlock()
+}

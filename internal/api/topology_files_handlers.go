@@ -600,11 +600,12 @@ func DeployTopologyHandler(c *gin.Context) {
 		streamLifecycleCommandWithOptions(c, func() error {
 			containers, err := svc.Deploy(deployCtx, deployOptions)
 			if err != nil {
-				return fmt.Errorf("Failed to deploy lab '%s': %s", labName, err.Error())
+				return fmt.Errorf("Failed to deploy lab '%s': %w", labName, err)
 			}
 			inspectResult = clab.ContainersToClabInspectOutput(containers)
 			return nil
 		}, "", &lifecycleStreamOptions{
+			Classify: classifyLifecycleError,
 			Preamble: buildDeployPreambleLines(),
 			OnSuccess: func() []string {
 				lines := make([]string, 0, 32)
@@ -627,8 +628,10 @@ func DeployTopologyHandler(c *gin.Context) {
 			return nil
 		})
 		if deployErr != nil {
-			c.JSON(deployErrorStatus(deployErr), gin.H{
+			status, code := classifyLifecycleError(deployErr)
+			c.JSON(status, gin.H{
 				"error": fmt.Sprintf("Failed to deploy lab '%s': %s", labName, deployErr.Error()),
+				"code":  code,
 				"logs":  logs,
 			})
 			return
@@ -642,7 +645,8 @@ func DeployTopologyHandler(c *gin.Context) {
 
 	containers, deployErr := svc.Deploy(deployCtx, deployOptions)
 	if deployErr != nil {
-		c.JSON(deployErrorStatus(deployErr), models.ErrorResponse{Error: fmt.Sprintf("Failed to deploy lab '%s': %s", labName, deployErr.Error())})
+		status, code := classifyLifecycleError(deployErr)
+		c.JSON(status, models.ErrorResponse{Code: code, Error: fmt.Sprintf("Failed to deploy lab '%s': %s", labName, deployErr.Error())})
 		return
 	}
 
@@ -796,7 +800,7 @@ func ApplyTopologyHandler(c *gin.Context) {
 	runApply := func() (models.ApplyLabResponse, error) {
 		result, applyErr := svc.Apply(applyCtx, applyOptions)
 		if applyErr != nil {
-			return models.ApplyLabResponse{}, fmt.Errorf("Failed to apply lab '%s': %s", labName, applyErr.Error())
+			return models.ApplyLabResponse{}, fmt.Errorf("Failed to apply lab '%s': %w", labName, applyErr)
 		}
 		response := clab.ApplyOutcomeToResponse(result)
 		// fcling reads the lab's nodes at start, so its engine would miss the new ones.
@@ -813,6 +817,7 @@ func ApplyTopologyHandler(c *gin.Context) {
 			result, runErr = runApply()
 			return runErr
 		}, "", &lifecycleStreamOptions{
+			Classify: classifyLifecycleError,
 			Preamble: buildDeployPreambleLines(),
 			OnSuccess: func() []string {
 				return buildApplySummaryTableLines(result)
@@ -924,9 +929,25 @@ func ValidateTopologyHandler(c *gin.Context) {
 // owner's lab directory, and returns the lab owner that operations run as.
 // On failure it writes the error response and returns ok=false.
 func resolveLabTopologyFile(ctx context.Context, c *gin.Context, username, labName string) (topologyPath, targetOwner string, ok bool) {
-	labInfo, exists, checkErr := getLabInfo(ctx, username, labName)
+	return resolveLabTopologyFileWith(ctx, c, username, labName, getLabInfo)
+}
+
+// resolveLabTopologyFileReadOnly is resolveLabTopologyFile for read-only
+// endpoints: its lab lookup gives up instead of waiting for a long write.
+func resolveLabTopologyFileReadOnly(ctx context.Context, c *gin.Context, username, labName string) (topologyPath, targetOwner string, ok bool) {
+	return resolveLabTopologyFileWith(ctx, c, username, labName, getLabInfoReadOnly)
+}
+
+func resolveLabTopologyFileWith(
+	ctx context.Context,
+	c *gin.Context,
+	username, labName string,
+	getInfo func(context.Context, string, string) (*models.ClabContainerInfo, bool, error),
+) (topologyPath, targetOwner string, ok bool) {
+	labInfo, exists, checkErr := getInfo(ctx, username, labName)
 	if checkErr != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{Error: fmt.Sprintf("Error checking lab '%s' status: %s", labName, checkErr.Error())})
+		status, code := classifyLifecycleError(checkErr)
+		c.JSON(status, models.ErrorResponse{Code: code, Error: fmt.Sprintf("Error checking lab '%s' status: %s", labName, checkErr.Error())})
 		return "", "", false
 	}
 

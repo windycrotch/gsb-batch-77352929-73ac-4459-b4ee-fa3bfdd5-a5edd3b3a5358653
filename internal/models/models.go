@@ -124,6 +124,9 @@ type RenderedTopologyResponse struct {
 // ErrorResponse represents a standard error message format
 type ErrorResponse struct {
 	Error string `json:"error" example:"Invalid credentials or user not in allowed group"`
+	// Code is a stable, machine-readable reason for lifecycle failures. It is
+	// optional, so responses that predate it leave it out.
+	Code string `json:"code,omitempty" example:"lab_busy"`
 }
 
 // GenericSuccessResponse for simple success messages

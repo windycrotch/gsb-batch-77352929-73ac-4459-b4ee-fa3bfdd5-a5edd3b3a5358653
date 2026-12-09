@@ -4436,7 +4436,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Restarts all nodes in a deployed lab while preserving containerlab dataplane links.\n\n**Notes**\n- ` + "`" + `stream=true` + "`" + ` returns ` + "`" + `application/x-ndjson` + "`" + ` lifecycle events.\n- ` + "`" + `includeLogs=true` + "`" + ` includes captured lifecycle logs in the JSON response.\n- ` + "`" + `nodeFilter` + "`" + ` limits the action to the listed topology nodes; unknown nodes return 404.",
+                "description": "Restarts all nodes in a deployed lab while preserving containerlab dataplane links.\n\n**Notes**\n- One lifecycle write runs per lab at a time. A request that finds the lab busy waits briefly, then answers 409 with ` + "`" + `code=lab_busy` + "`" + ` and ` + "`" + `Retry-After` + "`" + `; it never hangs.\n- ` + "`" + `stream=true` + "`" + ` returns ` + "`" + `application/x-ndjson` + "`" + ` lifecycle events and always ends with a terminal event: ` + "`" + `done` + "`" + ` on success, or ` + "`" + `error` + "`" + ` with ` + "`" + `code` + "`" + `, ` + "`" + `status` + "`" + ` and ` + "`" + `error` + "`" + ` on failure.\n- A non-streaming failure returns the same ` + "`" + `code` + "`" + ` and message as the stream's terminal ` + "`" + `error` + "`" + ` event, so both shapes are decidable the same way.\n- ` + "`" + `includeLogs=true` + "`" + ` includes captured lifecycle logs in the JSON response.\n- ` + "`" + `nodeFilter` + "`" + ` limits the action to the listed topology nodes; unknown nodes return 404 ` + "`" + `node_filter_unknown` + "`" + ` before anything runs.\n- A disconnect or timeout releases the lab within two seconds.",
                 "produces": [
                     "application/json"
                 ],
@@ -4492,6 +4492,12 @@ const docTemplate = `{
                     },
                     "404": {
                         "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/models.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Lab busy with another lifecycle operation",
                         "schema": {
                             "$ref": "#/definitions/models.ErrorResponse"
                         }
@@ -4733,7 +4739,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Starts all nodes in a deployed lab while preserving containerlab dataplane links.\n\n**Notes**\n- ` + "`" + `stream=true` + "`" + ` returns ` + "`" + `application/x-ndjson` + "`" + ` lifecycle events.\n- ` + "`" + `includeLogs=true` + "`" + ` includes captured lifecycle logs in the JSON response.\n- ` + "`" + `nodeFilter` + "`" + ` limits the action to the listed topology nodes; unknown nodes return 404.",
+                "description": "Starts all nodes in a deployed lab while preserving containerlab dataplane links.\n\n**Notes**\n- One lifecycle write runs per lab at a time. A request that finds the lab busy waits briefly, then answers 409 with ` + "`" + `code=lab_busy` + "`" + ` and ` + "`" + `Retry-After` + "`" + `; it never hangs.\n- ` + "`" + `stream=true` + "`" + ` returns ` + "`" + `application/x-ndjson` + "`" + ` lifecycle events and always ends with a terminal event: ` + "`" + `done` + "`" + ` on success, or ` + "`" + `error` + "`" + ` with ` + "`" + `code` + "`" + `, ` + "`" + `status` + "`" + ` and ` + "`" + `error` + "`" + ` on failure.\n- A non-streaming failure returns the same ` + "`" + `code` + "`" + ` and message as the stream's terminal ` + "`" + `error` + "`" + ` event, so both shapes are decidable the same way.\n- ` + "`" + `includeLogs=true` + "`" + ` includes captured lifecycle logs in the JSON response.\n- ` + "`" + `nodeFilter` + "`" + ` limits the action to the listed topology nodes; unknown nodes return 404 ` + "`" + `node_filter_unknown` + "`" + ` before anything runs.\n- A disconnect or timeout releases the lab within two seconds.",
                 "produces": [
                     "application/json"
                 ],
@@ -4789,6 +4795,12 @@ const docTemplate = `{
                     },
                     "404": {
                         "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/models.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Lab busy with another lifecycle operation",
                         "schema": {
                             "$ref": "#/definitions/models.ErrorResponse"
                         }
@@ -4874,7 +4886,7 @@ const docTemplate = `{
                         "BearerAuth": []
                     }
                 ],
-                "description": "Stops all nodes in a deployed lab while preserving containerlab dataplane links.\n\n**Notes**\n- ` + "`" + `stream=true` + "`" + ` returns ` + "`" + `application/x-ndjson` + "`" + ` lifecycle events.\n- ` + "`" + `includeLogs=true` + "`" + ` includes captured lifecycle logs in the JSON response.\n- ` + "`" + `nodeFilter` + "`" + ` limits the action to the listed topology nodes; unknown nodes return 404.",
+                "description": "Stops all nodes in a deployed lab while preserving containerlab dataplane links.\n\n**Notes**\n- One lifecycle write runs per lab at a time. A request that finds the lab busy waits briefly, then answers 409 with ` + "`" + `code=lab_busy` + "`" + ` and ` + "`" + `Retry-After` + "`" + `; it never hangs.\n- ` + "`" + `stream=true` + "`" + ` returns ` + "`" + `application/x-ndjson` + "`" + ` lifecycle events and always ends with a terminal event: ` + "`" + `done` + "`" + ` on success, or ` + "`" + `error` + "`" + ` with ` + "`" + `code` + "`" + `, ` + "`" + `status` + "`" + ` and ` + "`" + `error` + "`" + ` on failure.\n- A non-streaming failure returns the same ` + "`" + `code` + "`" + ` and message as the stream's terminal ` + "`" + `error` + "`" + ` event, so both shapes are decidable the same way.\n- ` + "`" + `includeLogs=true` + "`" + ` includes captured lifecycle logs in the JSON response.\n- ` + "`" + `nodeFilter` + "`" + ` limits the action to the listed topology nodes; unknown nodes return 404 ` + "`" + `node_filter_unknown` + "`" + ` before anything runs.\n- A disconnect or timeout releases the lab within two seconds.",
                 "produces": [
                     "application/json"
                 ],
@@ -4930,6 +4942,12 @@ const docTemplate = `{
                     },
                     "404": {
                         "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/models.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Lab busy with another lifecycle operation",
                         "schema": {
                             "$ref": "#/definitions/models.ErrorResponse"
                         }
@@ -8630,6 +8648,11 @@ const docTemplate = `{
         "models.ErrorResponse": {
             "type": "object",
             "properties": {
+                "code": {
+                    "description": "Code is a stable, machine-readable reason for lifecycle failures. It is\noptional, so responses that predate it leave it out.",
+                    "type": "string",
+                    "example": "lab_busy"
+                },
                 "error": {
                     "type": "string",
                     "example": "Invalid credentials or user not in allowed group"

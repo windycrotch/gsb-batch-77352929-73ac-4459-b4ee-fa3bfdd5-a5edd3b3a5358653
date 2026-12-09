@@ -233,6 +233,16 @@ func getUserCertBasePath(username string) (string, error) {
 }
 
 func getLabInfo(ctx context.Context, username string, labName string) (info *models.ClabContainerInfo, exists bool, err error) {
+	return getLabInfoWithOptions(ctx, username, labName, clab.ListOptions{})
+}
+
+// getLabInfoReadOnly is getLabInfo for read-only endpoints: it gives up with
+// clab.ErrContainerlabBusy instead of waiting for a long write operation.
+func getLabInfoReadOnly(ctx context.Context, username string, labName string) (info *models.ClabContainerInfo, exists bool, err error) {
+	return getLabInfoWithOptions(ctx, username, labName, clab.ListOptions{ReadOnly: true})
+}
+
+func getLabInfoWithOptions(ctx context.Context, username string, labName string, base clab.ListOptions) (info *models.ClabContainerInfo, exists bool, err error) {
 	log.Debugf("getLabInfo: Checking existence and owner for lab '%s' as user '%s'", labName, username)
 
 	svc := GetClabService()
@@ -243,11 +253,10 @@ func getLabInfo(ctx context.Context, username string, labName string) (info *mod
 	// List containers for the specific lab
 	// Internal helper containers carry the lab's owner label, so a lab that only
 	// has them left still exists for ownership checks and destroy.
-	containers, listErr := svc.ListContainers(ctx, clab.ListOptions{
-		Username:        username,
-		LabName:         labName,
-		IncludeInternal: true,
-	})
+	base.Username = username
+	base.LabName = labName
+	base.IncludeInternal = true
+	containers, listErr := svc.ListContainers(ctx, base)
 
 	if listErr != nil {
 		// Check for common "not found" scenarios

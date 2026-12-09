@@ -8,39 +8,82 @@ import (
 	"os"
 	"regexp"
 	"strings"
-	"sync"
+	"time"
 
 	"github.com/charmbracelet/log"
 	"github.com/gin-gonic/gin"
 )
 
-var lifecycleLogCaptureMu sync.Mutex
+// lifecycleLogCaptureToken admits one log capture at a time: capturing redirects
+// the process-wide logger, so overlapping captures would mix each other's lines.
+var lifecycleLogCaptureToken = make(chan struct{}, 1)
+
+// lifecycleLogCaptureWait bounds how long a read-only path waits for the
+// capture token before it runs without captured logs.
+const lifecycleLogCaptureWait = 150 * time.Millisecond
+
 var lifecycleInfoWarnErrorPattern = regexp.MustCompile(`^(?:\d{2}:\d{2}:\d{2}|\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}) (INFO|WARN|ERRO|ERROR|FATAL|PANIC)\b`)
 var lifecycleAnsiEscapePattern = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 
 const lifecycleScannerMaxBytes = 1024 * 1024
 
+// lifecycleStreamEvent is one NDJSON line of a lifecycle response. The last
+// line is always a terminal event: type "done" with a message on success, or
+// type "error" with a code and an error message on failure. Blank lines only
+// keep the connection open.
 type lifecycleStreamEvent struct {
 	Type    string `json:"type"`
 	Line    string `json:"line,omitempty"`
 	Stream  string `json:"stream,omitempty"`
 	Message string `json:"message,omitempty"`
-	Error   string `json:"error,omitempty"`
+	// Code is the stable reason of a terminal error event. It matches the code
+	// of the non-streaming response for the same failure.
+	Code string `json:"code,omitempty"`
+	// Status is the HTTP status the non-streaming response would have used for
+	// the same failure. The stream itself already sent 200, so this is how a
+	// streaming caller learns the result the other shape reports.
+	Status int    `json:"status,omitempty"`
+	Error  string `json:"error,omitempty"`
 }
 
+// lifecycleStreamOptions carries what a streaming lifecycle writer needs: the
+// lines emitted before the run, the lines emitted after a successful run, and
+// the classification a failure shares with the non-streaming response.
 type lifecycleStreamOptions struct {
 	Preamble  []string
 	OnSuccess func() []string
+	// Classify maps a run error to the status and code the non-streaming
+	// response would use. Nil means the default lifecycle classification.
+	Classify func(error) (status int, code string)
 }
 
 func captureLifecycleLogs(run func() error) ([]string, error) {
 	return captureLifecycleLogsWithSink(run, nil)
 }
 
-func captureLifecycleLogsWithSink(run func() error, onLine func(string)) ([]string, error) {
-	lifecycleLogCaptureMu.Lock()
-	defer lifecycleLogCaptureMu.Unlock()
+// captureLifecycleLogsBestEffort captures logs when the capture token is free
+// within lifecycleLogCaptureWait, and otherwise runs without capturing.
+// Read-only requests use it so a lifecycle stream cannot hold them behind the
+// token for more than a moment.
+func captureLifecycleLogsBestEffort(run func() error) ([]string, error) {
+	select {
+	case lifecycleLogCaptureToken <- struct{}{}:
+		defer func() { <-lifecycleLogCaptureToken }()
+	case <-time.After(lifecycleLogCaptureWait):
+		return nil, run()
+	}
+	return captureLifecycleLogsHoldingToken(run, nil)
+}
 
+func captureLifecycleLogsWithSink(run func() error, onLine func(string)) ([]string, error) {
+	lifecycleLogCaptureToken <- struct{}{}
+	defer func() { <-lifecycleLogCaptureToken }()
+	return captureLifecycleLogsHoldingToken(run, onLine)
+}
+
+// captureLifecycleLogsHoldingToken captures the lifecycle logs; the caller
+// holds the capture token.
+func captureLifecycleLogsHoldingToken(run func() error, onLine func(string)) ([]string, error) {
 	logReader, logWriter := io.Pipe()
 	defer logReader.Close()
 
@@ -119,9 +162,15 @@ func streamLifecycleCommandWithOptions(c *gin.Context, run func() error, success
 		})
 	})
 	if runErr != nil {
+		status, code := classifyLifecycleError(runErr)
+		if opts != nil && opts.Classify != nil {
+			status, code = opts.Classify(runErr)
+		}
 		_ = writeLifecycleStreamEvent(c, lifecycleStreamEvent{
-			Type:  "error",
-			Error: runErr.Error(),
+			Type:   "error",
+			Code:   code,
+			Status: status,
+			Error:  runErr.Error(),
 		})
 		return
 	}

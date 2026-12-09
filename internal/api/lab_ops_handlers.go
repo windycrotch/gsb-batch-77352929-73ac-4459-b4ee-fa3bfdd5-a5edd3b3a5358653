@@ -156,14 +156,16 @@ func parseLifecycleNodeFilter(c *gin.Context) ([]string, bool) {
 	}
 	nodes, err := parseNodeNameList(raw)
 	if err != nil {
-		c.JSON(http.StatusBadRequest, models.ErrorResponse{Error: "Invalid 'nodeFilter' query parameter: " + err.Error()})
+		c.JSON(http.StatusBadRequest, models.ErrorResponse{Code: lifecycleCodeBadInput, Error: "Invalid 'nodeFilter' query parameter: " + err.Error()})
 		return nil, false
 	}
 	return nodes, true
 }
 
 // verifyLifecycleNodesExist writes a 404 and returns false when a requested
-// node has no container in the lab, so a typo never acts on other nodes.
+// node has no container in the lab, so a typo never acts on other nodes. It runs
+// before the lifecycle call, which keeps the whole filter from being applied
+// partially.
 func verifyLifecycleNodesExist(c *gin.Context, svc *clab.Service, username, labName string, nodes []string) bool {
 	if len(nodes) == 0 {
 		return true
@@ -177,7 +179,10 @@ func verifyLifecycleNodesExist(c *gin.Context, svc *clab.Service, username, labN
 		return false
 	}
 	if len(missing) > 0 {
-		c.JSON(http.StatusNotFound, models.ErrorResponse{Error: fmt.Sprintf("Node(s) not found in lab '%s': %s", labName, strings.Join(missing, ", "))})
+		c.JSON(http.StatusNotFound, models.ErrorResponse{
+			Code:  lifecycleCodeNodeUnknown,
+			Error: fmt.Sprintf("Node(s) not found in lab '%s': %s", labName, strings.Join(missing, ", ")),
+		})
 		return false
 	}
 	return true
@@ -193,10 +198,8 @@ func lifecycleSuccessMessage(labName string, action clab.NodeLifecycleAction, no
 
 // lifecycleErrorStatus maps containerlab's rejection of unknown nodes to 400.
 func lifecycleErrorStatus(err error) int {
-	if errors.Is(err, clab.ErrIncorrectInput) {
-		return http.StatusBadRequest
-	}
-	return serviceErrorStatus(err, http.StatusInternalServerError)
+	status, _ := classifyLifecycleError(err)
+	return status
 }
 
 // inspectLabDetails responds with `containerlab inspect --details` output for one lab.

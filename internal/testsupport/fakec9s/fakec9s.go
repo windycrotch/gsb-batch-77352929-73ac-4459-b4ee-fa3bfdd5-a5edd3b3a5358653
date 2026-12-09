@@ -64,6 +64,11 @@ type Runtime struct {
 	PortHandler func(port int, conn net.Conn)
 	// DeployErr fails every deploy; the lab state stays as it was.
 	DeployErr error
+	// LifecycleErr fails every start/stop/restart after the call is recorded.
+	LifecycleErr error
+	// LifecycleGate blocks every start/stop/restart until it is closed or the
+	// call's context ends, so tests can play a long-running lifecycle action.
+	LifecycleGate chan struct{}
 	// CaptureIfaces are the capturable interfaces CaptureInterfaces reports per node; a node
 	// without an entry has none.
 	CaptureIfaces map[string][]clablabruntime.CaptureInterface
@@ -305,25 +310,40 @@ func (r *instance) Exec(_ context.Context, req clablabruntime.ExecRequest) (*cla
 	return result, nil
 }
 
-func (r *instance) lifecycle(op string, req clablabruntime.NodeRequest) error {
+func (r *instance) lifecycle(ctx context.Context, op string, req clablabruntime.NodeRequest) error {
 	namespace := r.namespace(req.Namespace, req.Name)
 	if err := r.record(Call{Op: op, Lab: req.Name, Namespace: namespace, Identity: r.identity(req.Identity), Nodes: req.Nodes}); err != nil {
 		return err
 	}
 	_, err := r.lab(namespace, req.Name)
-	return err
+	if err != nil {
+		return err
+	}
+	r.fake.mu.Lock()
+	gate := r.fake.LifecycleGate
+	lifecycleErr := r.fake.LifecycleErr
+	r.fake.mu.Unlock()
+
+	if gate != nil {
+		select {
+		case <-gate:
+		case <-ctx.Done():
+			return fmt.Errorf("%s of lab %s/%s ended: %w", op, namespace, req.Name, ctx.Err())
+		}
+	}
+	return lifecycleErr
 }
 
-func (r *instance) Start(_ context.Context, req clablabruntime.NodeRequest) error {
-	return r.lifecycle("start", req)
+func (r *instance) Start(ctx context.Context, req clablabruntime.NodeRequest) error {
+	return r.lifecycle(ctx, "start", req)
 }
 
-func (r *instance) Stop(_ context.Context, req clablabruntime.NodeRequest) error {
-	return r.lifecycle("stop", req)
+func (r *instance) Stop(ctx context.Context, req clablabruntime.NodeRequest) error {
+	return r.lifecycle(ctx, "stop", req)
 }
 
-func (r *instance) Restart(_ context.Context, req clablabruntime.NodeRequest) error {
-	return r.lifecycle("restart", req)
+func (r *instance) Restart(ctx context.Context, req clablabruntime.NodeRequest) error {
+	return r.lifecycle(ctx, "restart", req)
 }
 
 func (r *instance) Save(_ context.Context, req clablabruntime.SaveRequest) (*clablabruntime.SaveResult, error) {

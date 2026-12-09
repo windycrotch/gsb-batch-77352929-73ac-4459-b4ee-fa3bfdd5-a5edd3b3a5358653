@@ -70,6 +70,21 @@ curl -sk -N -H "Authorization: Bearer $TOKEN" \
 
 Repeat `target` to capture several interfaces into one stream. `GET /api/v1/labs/{lab}/capture/interfaces` lists what can be captured.
 
+### Run lifecycle operations
+
+`POST /api/v1/labs/{lab}/start`, `/stop` and `/restart` start, stop or restart the lab's nodes; `nodeFilter` limits them to listed nodes. One lifecycle write runs per lab at a time:
+
+- A request that finds the lab busy waits briefly, then answers `409` with `code: "lab_busy"` and a `Retry-After` header. It never hangs.
+- `nodeFilter` naming a node the lab does not have answers `404` with `code: "node_filter_unknown"` before any node is touched.
+- A client disconnect or a timeout releases the lab within two seconds, so the next request enters normally.
+
+With `stream=true` the response is NDJSON and always ends with a terminal event: `{"type":"done","message":...}` on success, or `{"type":"error","code":...,"status":...,"error":...}` on failure. Without `stream`, the same failure returns the same `code` and message in the JSON body, with the HTTP status from the terminal event's `status`:
+
+```bash
+curl -sk -N -X POST -H "Authorization: Bearer $TOKEN" \
+  "$API/api/v1/labs/srl01/restart?stream=true&nodeFilter=srl1"
+```
+
 ### Follow events
 
 `/api/v1/events` streams container and interface events as NDJSON, one object per line:

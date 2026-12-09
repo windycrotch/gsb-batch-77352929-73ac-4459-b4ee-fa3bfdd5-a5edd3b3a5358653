@@ -714,13 +714,13 @@ func DestroyLabHandler(c *gin.Context) {
 
 	successMessage := fmt.Sprintf("Lab '%s' destroyed successfully", labName)
 	if streamLogs {
-		streamLifecycleCommand(c, func() error {
+		streamLifecycleCommandWithOptions(c, func() error {
 			if err := runDestroy(); err != nil {
 				return err
 			}
 			purgeDestroyedLabDir()
 			return nil
-		}, "")
+		}, "", &lifecycleStreamOptions{Classify: classifyLifecycleError})
 		return
 	}
 
@@ -730,8 +730,10 @@ func DestroyLabHandler(c *gin.Context) {
 		lifecycleLogs = logs
 		if destroyErr != nil {
 			log.Errorf("DestroyLab failed for user '%s', lab '%s': %v", username, labName, destroyErr)
-			c.JSON(serviceErrorStatus(destroyErr, http.StatusInternalServerError), gin.H{
+			status, code := classifyLifecycleError(destroyErr)
+			c.JSON(status, gin.H{
 				"error": destroyErr.Error(),
+				"code":  code,
 				"logs":  lifecycleLogs,
 			})
 			return
@@ -739,7 +741,8 @@ func DestroyLabHandler(c *gin.Context) {
 	} else {
 		if destroyErr := runDestroy(); destroyErr != nil {
 			log.Errorf("DestroyLab failed for user '%s', lab '%s': %v", username, labName, destroyErr)
-			c.JSON(serviceErrorStatus(destroyErr, http.StatusInternalServerError), models.ErrorResponse{Error: destroyErr.Error()})
+			status, code := classifyLifecycleError(destroyErr)
+			c.JSON(status, models.ErrorResponse{Code: code, Error: destroyErr.Error()})
 			return
 		}
 	}
@@ -922,13 +925,13 @@ func RedeployLabHandler(c *gin.Context) {
 
 	successMessage := fmt.Sprintf("Lab '%s' redeployed successfully", labName)
 	if streamLogs {
-		streamLifecycleCommand(c, func() error {
+		streamLifecycleCommandWithOptions(c, func() error {
 			_, runErr := runRedeploy()
 			if runErr != nil {
 				return runErr
 			}
 			return nil
-		}, "")
+		}, "", &lifecycleStreamOptions{Classify: classifyLifecycleError})
 		return
 	}
 
@@ -940,8 +943,10 @@ func RedeployLabHandler(c *gin.Context) {
 			return runErr
 		})
 		if redeployErr != nil {
-			c.JSON(http.StatusInternalServerError, gin.H{
+			status, code := classifyLifecycleError(redeployErr)
+			c.JSON(status, gin.H{
 				"error": redeployErr.Error(),
+				"code":  code,
 				"logs":  logs,
 			})
 			return
@@ -958,7 +963,8 @@ func RedeployLabHandler(c *gin.Context) {
 
 	result, redeployErr := runRedeploy()
 	if redeployErr != nil {
-		c.JSON(http.StatusInternalServerError, models.ErrorResponse{Error: redeployErr.Error()})
+		status, code := classifyLifecycleError(redeployErr)
+		c.JSON(status, models.ErrorResponse{Code: code, Error: redeployErr.Error()})
 		return
 	}
 
