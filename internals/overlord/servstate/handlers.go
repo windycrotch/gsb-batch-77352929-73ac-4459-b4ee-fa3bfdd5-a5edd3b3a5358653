@@ -110,6 +110,13 @@ type serviceData struct {
 	restarting   bool
 	currentSince time.Time
 	startCount   atomic.Int64
+
+	// procDone is closed by the process wait goroutine after the current
+	// process has exited and been reaped (and the service state machine has
+	// processed that exit). It is nil when no process has ever been started.
+	// Start paths wait on this channel before spawning a replacement process,
+	// guaranteeing that at most one process instance exists at any time.
+	procDone chan struct{}
 }
 
 func (m *ServiceManager) doStart(task *state.Task, tomb *tomb.Tomb) error {
@@ -124,6 +131,15 @@ func (m *ServiceManager) doStart(task *state.Task, tomb *tomb.Tomb) error {
 
 	m.state.Lock()
 	request, err := TaskServiceRequest(task)
+	if err == nil && isSuperseded(m.state, task, request) {
+		// A later batch has overridden the intent this task represents. End
+		// the task without touching the process so the newer batch's intent
+		// is the only one that takes effect.
+		taskLog := fmt.Sprintf("Service %q start request superseded by a later request, skipping.", request.Name)
+		m.state.Unlock()
+		addTaskLog(task, taskLog)
+		return nil
+	}
 	m.state.Unlock()
 	if err != nil {
 		return err
@@ -144,12 +160,52 @@ func (m *ServiceManager) doStart(task *state.Task, tomb *tomb.Tomb) error {
 	}
 
 	// Create the service object (or reuse the existing one by name).
-	service, taskLog := m.serviceForStart(config, workload)
+	service, taskLog, waitForExit := m.serviceForStart(config, workload)
 	if taskLog != "" {
 		addTaskLog(task, taskLog)
 	}
 	if service == nil {
 		return nil
+	}
+
+	if waitForExit {
+		// The service is terminating or killing a previous process. Wait for
+		// that process to be fully reaped before starting a replacement, so
+		// that two instances of the same service can never exist at once.
+		// serviceForStart releases servicesLock when waitForExit is set.
+		procDone := service.procDone
+		select {
+		case <-procDone:
+		case <-tomb.Dying():
+			return fmt.Errorf("start aborted while waiting for previous process to exit")
+		}
+
+		// Re-check the epoch after waiting: a newer batch may have arrived.
+		// Take the state lock without holding servicesLock to preserve the
+		// global state-lock -> services-lock ordering.
+		m.state.Lock()
+		superseded := isSuperseded(m.state, task, request)
+		m.state.Unlock()
+		if superseded {
+			addTaskLog(task, fmt.Sprintf("Service %q start request superseded by a later request, skipping.", request.Name))
+			return nil
+		}
+
+		m.servicesLock.Lock()
+		// Once the previous process is gone, the service is in a terminal
+		// state from which starting is allowed.
+		switch service.state {
+		case stateStopped, stateExited:
+			service.backoffNum = 0
+			service.backoffTime = 0
+			if service.logs == nil || service.logs.Closed() {
+				service.logs = servicelog.NewRingBuffer(maxLogBytes)
+			}
+			service.transition(stateInitial)
+		default:
+			m.servicesLock.Unlock()
+			return fmt.Errorf("cannot start service while %s", service.state)
+		}
 	}
 
 	m.state.Lock()
@@ -176,13 +232,19 @@ func (m *ServiceManager) doStart(task *state.Task, tomb *tomb.Tomb) error {
 		return nil
 	case <-tomb.Dying():
 		// User tried to abort the start, sending SIGKILL to process is about
-		// the best we can do.
+		// the best we can do. Don't transition straight to stateStopped: the
+		// process is still alive until the wait goroutine reaps it, and a
+		// "stopped" status must always mean the process no longer exists. The
+		// exit handler moves the service to stateStopped once the process has
+		// actually terminated.
 		m.servicesLock.Lock()
 		defer m.servicesLock.Unlock()
-		service.transition(stateStopped)
 		err := syscall.Kill(-service.cmd.Process.Pid, syscall.SIGKILL)
 		if err != nil {
 			return fmt.Errorf("start aborted, but cannot send SIGKILL to process: %v", err)
+		}
+		if service.state == stateStarting {
+			service.transition(stateKilling)
 		}
 		return fmt.Errorf("start aborted, sent SIGKILL to process")
 	}
@@ -194,9 +256,14 @@ func (m *ServiceManager) doStart(task *state.Task, tomb *tomb.Tomb) error {
 // and is running.
 //
 // It also returns a message to add to the task's log, or empty string if none.
-func (m *ServiceManager) serviceForStart(config *plan.Service, workload *workloads.Workload) (service *serviceData, taskLog string) {
+//
+// If the service is currently terminating or killing a previous process, the
+// returned waitForExit flag is true and servicesLock is released before the
+// function returns, so the caller can wait for the previous process to be
+// reaped without holding the lock. In every other case servicesLock remains
+// held on return.
+func (m *ServiceManager) serviceForStart(config *plan.Service, workload *workloads.Workload) (service *serviceData, taskLog string, waitForExit bool) {
 	m.servicesLock.Lock()
-	defer m.servicesLock.Unlock()
 
 	service = m.services[config.Name]
 	if service == nil {
@@ -213,7 +280,7 @@ func (m *ServiceManager) serviceForStart(config *plan.Service, workload *workloa
 			service.workload = workload
 		}
 		m.services[config.Name] = service
-		return service, ""
+		return service, "", false
 	}
 
 	// Ensure config is up-to-date from the plan whenever the user starts a service.
@@ -224,7 +291,8 @@ func (m *ServiceManager) serviceForStart(config *plan.Service, workload *workloa
 
 	switch service.state {
 	case stateInitial, stateStarting, stateRunning:
-		return nil, fmt.Sprintf("Service %q already started.", config.Name)
+		m.servicesLock.Unlock()
+		return nil, fmt.Sprintf("Service %q already started.", config.Name), false
 	case stateBackoff, stateStopped, stateExited:
 		// Start allowed when service is backing off, was stopped, or has exited.
 		service.backoffNum = 0
@@ -233,10 +301,17 @@ func (m *ServiceManager) serviceForStart(config *plan.Service, workload *workloa
 			service.logs = servicelog.NewRingBuffer(maxLogBytes)
 		}
 		service.transition(stateInitial)
-		return service, ""
+		return service, "", false
 	default:
-		// Cannot start service while terminating or killing, handle in start().
-		return service, ""
+		// Cannot start service while terminating or killing: release the lock
+		// and let the caller wait for the in-flight process to be reaped.
+		if service.procDone == nil {
+			// Defensive: a terminating service always has a process.
+			m.servicesLock.Unlock()
+			return nil, fmt.Sprintf("Service %q cannot be started while %s.", config.Name, service.state), false
+		}
+		m.servicesLock.Unlock()
+		return service, "", true
 	}
 }
 
@@ -251,6 +326,14 @@ func addTaskLog(task *state.Task, message string) {
 func (m *ServiceManager) doStop(task *state.Task, tomb *tomb.Tomb) error {
 	m.state.Lock()
 	request, err := TaskServiceRequest(task)
+	if err == nil && isSuperseded(m.state, task, request) {
+		// A later batch has overridden the intent this task represents. End
+		// the task without touching the process.
+		taskLog := fmt.Sprintf("Service %q stop request superseded by a later request, skipping.", request.Name)
+		m.state.Unlock()
+		addTaskLog(task, taskLog)
+		return nil
+	}
 	m.state.Unlock()
 	if err != nil {
 		return err
@@ -341,6 +424,16 @@ func (s *serviceData) start() error {
 
 	switch s.state {
 	case stateInitial:
+		// A previous process must have been fully reaped before a new one is
+		// spawned. Callers wait on procDone before reaching this point; this
+		// check is a defensive guarantee of the single-process invariant.
+		if s.procDone != nil {
+			select {
+			case <-s.procDone:
+			default:
+				return fmt.Errorf("cannot start service %q: previous process still running", s.config.Name)
+			}
+		}
 		err := s.startInternal()
 		if err != nil {
 			s.transition(stateStopped)
@@ -484,6 +577,8 @@ func (s *serviceData) startInternal() error {
 
 	// Start a goroutine to wait for the process to finish.
 	done := make(chan struct{})
+	procDone := make(chan struct{})
+	s.procDone = procDone
 	cmd := s.cmd
 	go func() {
 		exitCode, waitErr := reaper.WaitCommand(cmd)
@@ -497,6 +592,9 @@ func (s *serviceData) startInternal() error {
 		if err != nil {
 			logger.Noticef("Cannot transition state after service exit: %v", err)
 		}
+		// Signal only after the state machine has processed the exit, so that
+		// waiters never observe a process whose reaping hasn't been handled.
+		close(procDone)
 	}()
 
 	// Start a goroutine to read from the service's log buffer and copy to the output.
@@ -605,7 +703,8 @@ func (s *serviceData) exited(exitCode int) error {
 		}
 
 	case stateStopped:
-		// This can happen when we send SIGKILL after the doStart tomb is killed, ignore.
+		// This can happen if a timer fires just as the reaper reports the
+		// exit and the state has already been moved on, ignore.
 
 	default:
 		return fmt.Errorf("internal error: exited invalid in state %q", s.state)
@@ -792,19 +891,39 @@ func (s *serviceData) terminateTimeElapsed() error {
 	return nil
 }
 
-// killTimeElapsed is called some time after we've send SIGKILL to acknowledge
-// to stop's caller that we can't seem to stop the service.
+// killTimeElapsed is called some time after we've sent SIGKILL. The process
+// is expected to have exited by now, but only the reaper goroutine can
+// confirm that. Keep waiting (re-arming this timer) rather than marking the
+// service stopped, so that a "stopped" status can never be reported while a
+// process still exists. The exit handler performs the final transition.
 func (s *serviceData) killTimeElapsed() error {
 	s.manager.servicesLock.Lock()
 	defer s.manager.servicesLock.Unlock()
 
 	switch s.state {
 	case stateKilling:
+		processAlive := false
+		if s.cmd != nil && s.cmd.Process != nil {
+			if err := syscall.Kill(s.cmd.Process.Pid, 0); err == nil {
+				processAlive = true
+			}
+		}
+		if processAlive {
+			// Process still exists: resend SIGKILL defensively and keep
+			// waiting for the reaper goroutine to observe the exit.
+			logger.Noticef("Service %q still running after SIGTERM and SIGKILL, continuing to wait",
+				s.config.Name)
+			if killErr := syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL); killErr != nil {
+				logger.Noticef("Cannot resend SIGKILL to process: %v", killErr)
+			}
+			time.AfterFunc(failDelay, func() { logError(s.killTimeElapsed()) })
+			return nil
+		}
 		if s.restarting {
-			logger.Noticef("Service %q still running after SIGTERM and SIGKILL", s.config.Name)
+			logger.Noticef("Service %q process exited after SIGTERM and SIGKILL", s.config.Name)
 			s.transition(stateStopped)
 		} else {
-			logger.Noticef("Service %q still running after SIGTERM and SIGKILL", s.config.Name)
+			logger.Noticef("Service %q process exited after SIGTERM and SIGKILL", s.config.Name)
 			s.stopped <- fmt.Errorf("process still running after SIGTERM and SIGKILL")
 			s.transition(stateStopped)
 		}

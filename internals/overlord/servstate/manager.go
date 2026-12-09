@@ -8,8 +8,10 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
+	"github.com/canonical/pebble/internals/logger"
 	"github.com/canonical/pebble/internals/metrics"
 	"github.com/canonical/pebble/internals/overlord/restart"
 	"github.com/canonical/pebble/internals/overlord/state"
@@ -60,7 +62,40 @@ func NewManager(s *state.State, runner *state.TaskRunner, serviceOutput io.Write
 	runner.AddHandler("start", manager.doStart, nil)
 	runner.AddHandler("stop", manager.doStop, nil)
 
+	// Serialise all start/stop tasks that target the same service. Without
+	// this, concurrent batches could run two handlers for one service at the
+	// same time (for example a start and a stop racing each other), which can
+	// produce duplicate processes or states that don't reflect reality. Tasks
+	// for different services remain free to run concurrently.
+	runner.AddBlocked(manager.taskBlocked)
+
 	return manager, nil
+}
+
+// taskBlocked is the TaskRunner blocked predicate: a start/stop task is blocked
+// while another start/stop task for the same service is already running. It is
+// invoked by the TaskRunner with the state lock held.
+func (m *ServiceManager) taskBlocked(t *state.Task, running []*state.Task) bool {
+	if t.Kind() != "start" && t.Kind() != "stop" {
+		return false
+	}
+	request, err := TaskServiceRequest(t)
+	if err != nil {
+		return false
+	}
+	for _, other := range running {
+		if other == t || (other.Kind() != "start" && other.Kind() != "stop") {
+			continue
+		}
+		otherRequest, err := TaskServiceRequest(other)
+		if err != nil {
+			continue
+		}
+		if otherRequest.Name == request.Name {
+			return true
+		}
+	}
+	return false
 }
 
 // PlanChanged informs the service manager that the plan has been updated.
@@ -164,6 +199,7 @@ func (m *ServiceManager) Services(names []string) ([]*ServiceInfo, error) {
 			info.Startup = StartupEnabled
 		}
 		if s, ok := m.services[name]; ok {
+			m.reconcileLiveness(s)
 			info.Current = stateToStatus(s.state)
 			info.CurrentSince = s.currentSince
 
@@ -215,6 +251,42 @@ func stateToStatus(state serviceState) ServiceStatus {
 		return StatusBackoff
 	default: // stateInitial (should never happen) and stateExited
 		return StatusError
+	}
+}
+
+// reconcileLiveness makes sure the in-memory state of a service matches the
+// liveness of its underlying process. It is a defensive check used when
+// reporting service status: the regular state-machine transitions driven by
+// the reaper goroutine are the primary source of truth, but correcting here
+// guarantees that the service list can never claim a process is running when
+// it has already been reaped, or stopped while the process still exists.
+//
+// Must be called with servicesLock held.
+func (m *ServiceManager) reconcileLiveness(s *serviceData) {
+	switch s.state {
+	case stateStarting, stateRunning:
+		// An active service must have a live process. If the wait goroutine
+		// has already reaped it but a state transition is still in flight,
+		// report the terminal state rather than lying about liveness.
+		if s.procDone != nil {
+			select {
+			case <-s.procDone:
+				logger.Noticef("Service %q process has exited but state was still %q, reconciling",
+					s.config.Name, s.state)
+				s.transition(stateExited)
+			default:
+			}
+		}
+	case stateStopped:
+		// A stopped service must not still have a process. Signal zero only
+		// checks liveness without delivering anything.
+		if s.cmd != nil && s.cmd.Process != nil {
+			if err := syscall.Kill(s.cmd.Process.Pid, 0); err == nil {
+				logger.Noticef("Service %q state is stopped but process %d still exists, reconciling",
+					s.config.Name, s.cmd.Process.Pid)
+				s.transition(stateExited)
+			}
+		}
 	}
 }
 
