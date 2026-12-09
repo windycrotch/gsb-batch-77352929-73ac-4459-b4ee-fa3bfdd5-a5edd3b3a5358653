@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"time"
 
@@ -17,26 +18,38 @@ func connect(_ context.Context, d *plugin.QueryData) (*godo.Client, error) {
 
 	// There is no CLI order of preference that I could find, so we use the
 	// terraform provider order - https://registry.terraform.io/providers/digitalocean/digitalocean/latest/docs#token
-	// 1. DIGITALOCEAN_TOKEN
-	// 2. DIGITALOCEAN_ACCESS_TOKEN
+	// 1. token declared in the connection config
+	// 2. DIGITALOCEAN_TOKEN
+	// 3. DIGITALOCEAN_ACCESS_TOKEN
 
-	digitaloceanConfig := GetConfig(d.Connection)
-	if digitaloceanConfig.Token != nil {
-		if err := os.Setenv("DIGITALOCEAN_TOKEN", *digitaloceanConfig.Token); err != nil {
-			return nil, err
-		}
+	var token string
+	if digitaloceanConfig := GetConfig(d.Connection); digitaloceanConfig.Token != nil {
+		token = *digitaloceanConfig.Token
 	}
-
-	token, ok := os.LookupEnv("DIGITALOCEAN_TOKEN")
-	if !ok || token == "" {
-		token, ok = os.LookupEnv("DIGITALOCEAN_ACCESS_TOKEN")
+	if token == "" {
+		var ok bool
+		token, ok = os.LookupEnv("DIGITALOCEAN_TOKEN")
 		if !ok || token == "" {
-			return nil, errors.New("'token' must be set in the connection configuration. Edit your connection configuration file and then restart Steampipe")
+			token, ok = os.LookupEnv("DIGITALOCEAN_ACCESS_TOKEN")
+			if !ok || token == "" {
+				return nil, errors.New("'token' must be set in the connection configuration. Edit your connection configuration file and then restart Steampipe")
+			}
 		}
 	}
 
 	client := godo.NewFromToken(token)
 	client.UserAgent = "Steampipe/0.x (+https://steampipe.io)"
+
+	// Optional endpoint override, primarily for local acceptance tests that run
+	// against a simulated upstream. Production behaviour is unchanged when the
+	// variable is unset.
+	if endpoint := os.Getenv("DIGITALOCEAN_API_URL"); endpoint != "" {
+		baseURL, err := url.Parse(endpoint)
+		if err != nil {
+			return nil, fmt.Errorf("invalid DIGITALOCEAN_API_URL '%s': %w", endpoint, err)
+		}
+		client.BaseURL = baseURL
+	}
 	return client, nil
 }
 

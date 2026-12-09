@@ -72,29 +72,16 @@ func listDatabase(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateDat
 		plugin.Logger(ctx).Error("digitalocean_database.listDatabase", "connection_error", err)
 		return nil, err
 	}
-	opts := &godo.ListOptions{
-		Page:    1,
-		PerPage: 100,
-	}
-	for {
-		databases, resp, err := conn.Databases.List(ctx, opts)
-		if err != nil {
-			plugin.Logger(ctx).Error("digitalocean_database.listDatabase", "query_error", err, "opts", opts)
-			return nil, err
-		}
-		for _, t := range databases {
-			d.StreamListItem(ctx, t)
-		}
-		// if we are at the last page, break out the for loop
-		if resp.Links == nil || resp.Links.IsLastPage() {
-			break
-		}
-		page, err := resp.Links.CurrentPage()
-		if err != nil {
-			return nil, err
-		}
-		// set the page we want for the next request
-		opts.Page = page + 1
+	err = paginate(ctx, streamItem[godo.Database](d), paginateConfig[godo.Database]{
+		tableName: "digitalocean_database",
+		fetch:     fetchDatabasePage(conn),
+		itemKey:   func(database godo.Database) string { return database.ID },
+		perPage:   defaultPageSize,
+		stop:      rowsSatisfied(d),
+	})
+	if err != nil {
+		plugin.Logger(ctx).Error("digitalocean_database.listDatabase", "query_error", err)
+		return nil, err
 	}
 	return nil, nil
 }

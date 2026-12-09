@@ -2,6 +2,7 @@ package digitalocean
 
 import (
 	"context"
+	"strconv"
 	"strings"
 
 	"github.com/digitalocean/godo"
@@ -66,30 +67,16 @@ func listDroplet(ctx context.Context, d *plugin.QueryData, _ *plugin.HydrateData
 		plugin.Logger(ctx).Error("digitalocean_droplet.listDroplet", "connection_error", err)
 		return nil, err
 	}
-	opts := &godo.ListOptions{
-		Page:    1,
-		PerPage: 100,
-	}
-	for {
-		droplets, resp, err := conn.Droplets.List(ctx, opts)
-		if err != nil {
-			plugin.Logger(ctx).Error("digitalocean_droplet.listDroplet", "query_error", err, "opts", opts)
-			return nil, err
-		}
-		for _, t := range droplets {
-			d.StreamListItem(ctx, t)
-		}
-		// if we are at the last page, break out the for loop
-		if resp.Links == nil || resp.Links.IsLastPage() {
-			break
-		}
-		page, err := resp.Links.CurrentPage()
-		if err != nil {
-			plugin.Logger(ctx).Error("digitalocean_droplet.listDroplet", "paging_error", err, "opts", opts, "page", page)
-			return nil, err
-		}
-		// set the page we want for the next request
-		opts.Page = page + 1
+	err = paginate(ctx, streamItem[godo.Droplet](d), paginateConfig[godo.Droplet]{
+		tableName: "digitalocean_droplet",
+		fetch:     fetchDropletPage(conn),
+		itemKey:   func(droplet godo.Droplet) string { return strconv.Itoa(droplet.ID) },
+		perPage:   defaultPageSize,
+		stop:      rowsSatisfied(d),
+	})
+	if err != nil {
+		plugin.Logger(ctx).Error("digitalocean_droplet.listDroplet", "query_error", err)
+		return nil, err
 	}
 	return nil, nil
 }

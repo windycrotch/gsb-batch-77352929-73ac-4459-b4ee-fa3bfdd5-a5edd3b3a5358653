@@ -1,3 +1,14 @@
+## v1.3.1 [2026-12-09]
+
+_Bug fixes_
+
+- The `digitalocean_droplet`, `digitalocean_database`, `digitalocean_kubernetes_cluster`, and `digitalocean_load_balancer` list queries now use a shared, hardened pagination engine:
+  - 429 and 5xx responses are retried with exponential backoff, up to 3 retries per page; once retries are exhausted the query fails with an explicit error instead of silently returning a partial list.
+  - Cancelling a query stops further paging and any pending retry backoff, so no upstream request is issued after cancellation.
+  - Rows are de-duplicated across pages and the cursor strictly advances, so results contain no duplicates or gaps.
+  - An empty page, a missing `next` link, an upstream that ignores the cursor, or a hard page cap ends the walk, so pagination always converges.
+  - The `digitalocean_database` list query now follows pagination links (godo's `Databases.List` does not decode them, so only the first page was returned before).
+
 ## v1.3.0 [2026-11-13]
 
 _Dependencies_

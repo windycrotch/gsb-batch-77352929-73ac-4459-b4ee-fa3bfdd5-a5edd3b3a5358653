@@ -154,29 +154,21 @@ func listKubernetesClusters(ctx context.Context, d *plugin.QueryData, _ *plugin.
 		plugin.Logger(ctx).Error("listKubernetesClusters", "connection_error", err)
 		return nil, err
 	}
-	opts := &godo.ListOptions{
-		Page:    1,
-		PerPage: 100,
-	}
-	for {
-		clusters, resp, err := conn.Kubernetes.List(ctx, opts)
-		if err != nil {
-			plugin.Logger(ctx).Error("listKubernetesClusters", "query_error", err, "opts", opts)
-			return nil, err
-		}
-		for _, cluster := range clusters {
-			d.StreamListItem(ctx, cluster)
-		}
-		// if we are at the last page, break out the for loop
-		if resp.Links == nil || resp.Links.IsLastPage() {
-			break
-		}
-		page, err := resp.Links.CurrentPage()
-		if err != nil {
-			return nil, err
-		}
-		// set the page we want for the next request
-		opts.Page = page + 1
+	err = paginate(ctx, streamItem[*godo.KubernetesCluster](d), paginateConfig[*godo.KubernetesCluster]{
+		tableName: "digitalocean_kubernetes_cluster",
+		fetch:     fetchKubernetesClusterPage(conn),
+		itemKey: func(cluster *godo.KubernetesCluster) string {
+			if cluster == nil {
+				return ""
+			}
+			return cluster.ID
+		},
+		perPage: defaultPageSize,
+		stop:    rowsSatisfied(d),
+	})
+	if err != nil {
+		plugin.Logger(ctx).Error("listKubernetesClusters", "query_error", err)
+		return nil, err
 	}
 	return nil, nil
 }
