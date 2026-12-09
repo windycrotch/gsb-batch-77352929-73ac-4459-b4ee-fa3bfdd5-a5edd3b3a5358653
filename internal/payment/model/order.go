@@ -18,6 +18,11 @@ const (
 	StatusPaid       Status = "paid"
 	StatusClosed     Status = "closed"
 	StatusFailed     Status = "failed"
+	// StatusExpired is not a persisted status: an order's row keeps pending or
+	// processing, and expiry is derived from ExpiresAt at read time. It exists so
+	// the cashier and the public order view can say「已过期」in the same vocabulary
+	// as the other states without a second boolean field on every payload.
+	StatusExpired Status = "expired"
 )
 
 // Kind distinguishes merchant sales from self-service account funding orders.
@@ -93,6 +98,21 @@ func (order *Order) Transition(target Status, at time.Time) error {
 
 func (order Order) Terminal() bool {
 	return order.Status == StatusPaid || order.Status == StatusClosed || order.Status == StatusFailed
+}
+
+// Expired reports whether the order's payable window has closed at `now`.
+//
+// 到期时间只认订单自己保存的 expires_at，不重新计算：运营把有效期从 30 分钟
+// 改成 5 分钟不该让已经在途的订单突然过期，反过来把有效期调长也不该复活过期单。
+// 零值表示「不设过期」（payment.order_expiry_minutes=0），永远不算过期。
+//
+// 过期只看时间，不看状态：已经 paid 的单子再报过期没有任何意义，所以调用方应
+// 先看状态。这里只回答「到点没有」。
+func (order Order) Expired(now time.Time) bool {
+	if order.ExpiresAt.IsZero() {
+		return false
+	}
+	return !order.ExpiresAt.After(now)
 }
 
 // MaxAmount caps a single order at 100000.00 CNY, the same ceiling the V1 and V2

@@ -75,11 +75,22 @@ flowchart TB
 
 实际写状态的地方分散，都用 GORM `Updates` 直接改列，不调 `Transition`：
 
-- `pending` 到 `processing`：`orchestrator.claim`，带 `status = pending` 条件做 CAS。
-- `processing` 到 `pending`：插件下单失败时回滚，`orchestrator/service.go` 的失败分支。
-- 到 `paid`：`callback/service.go` 的 `Complete`，条件是 `status IN (pending, processing)`。
+- `pending` 到 `processing`：`orchestrator.claim`，带 `status = pending` 条件做 CAS。并发拉起只有一个赢家，其余请求得到 `ErrOrderNotStartable`（收银台 409、V1/V2 下 `-1`「正在支付中」），不会静默返回第二个可支付 action。
+- `processing` 到 `pending`：插件下单失败时回滚，`orchestrator/service.go` 的失败分支；`creating` 尝试保留为 `failed` 并带错误信息，订单回到可再次支付。
+- `processing` 僵死回收：claim 之后、通道返回之前进程中断会留下 `processing` + 无 `succeeded` action 的订单。再次拉起时 `orchestrator.releaseAbandoned` 把超过 `abandonedClaimAfter`（2 分钟）的 `creating` 尝试标记为 `failed`、订单回 `pending`，买家可以继续支付。
+- 到 `paid`：`callback/service.go` 的 `Complete`，条件是 `status IN (pending, processing)` **且订单未过期**；过期回调返回 `ErrOrderExpired`，不写 `payment_callbacks`、不入账、不入 Outbox。
 - 到 `closed`：`payment/service/order.go` 的 `Close`（商户关单）、`admin/httpapi/handler.go` 的管理端关单。
-- `failed` 只在读取侧出现：V1 `api.php`、V2 的 `merchant/orders`、收银台、管理端列表拿它做过滤和拒绝分支，非测试代码里没有写入点。
+- `failed` 由插件失败与僵死回收写入；读取侧（V1 `api.php`、V2 `merchant/orders`、收银台、管理端列表）拿它做过滤和拒绝分支。
+
+## 3.1 订单有效期
+
+到期时间只认订单自己保存的 `expires_at`（`Order.ExpiresAt`），不按当前设置重新计算：运营把有效期从 30 分钟调到 5 分钟不会让在途订单突然过期，调长也不会复活过期单。零值表示「不设过期」（`payment.order_expiry_minutes=0`），`Order.Expired` 永远返回 false。
+
+判定都走 `Order.Expired(now)`：
+
+- 拉起：`orchestrator.StartWithOptions` 在选通道前拒绝过期单（`ErrOrderExpired`），V1/V2 的 `startPayment` 在回退到收银台链接前也检查，过期单不会拿到一个付不了的 payurl。
+- 入账：`callback.Complete` 对 `pending|processing` 的过期单返回 `ErrOrderExpired`，不置「已支付」、不产生账本分录与商户通知。已支付的订单重放时仍按幂等返回。
+- 呈现：收银台 `start` 返回 410，`status`/公开订单视图把 `pending|processing` 的过期单报为 `expired`（`StatusExpired` 是读取态，不落库）。
 
 `Transition` 在非测试代码里没有调用方（`Select-String -Pattern '\.Transition\('` 命中 0）。状态机停留在模型层的文档，第 7 节第 1 条记录了这个后果。
 

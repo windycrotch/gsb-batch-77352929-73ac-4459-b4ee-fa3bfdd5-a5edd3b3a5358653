@@ -3,6 +3,7 @@ package orchestrator
 import (
 	"context"
 	"errors"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -197,4 +198,147 @@ func setup(t *testing.T, name string) (*gorm.DB, paymentmodel.Order) {
 		t.Fatal(err)
 	}
 	return db, order
+}
+
+func TestStartRejectsExpiredOrderBeforeClaim(t *testing.T) {
+	db, order := setup(t, "orchestrator-expired")
+	registry := pluginpayment.NewRegistry()
+	if err := registry.Register(actionPlugin{action: pluginpayment.Action{Type: pluginpayment.ActionQRCode, URL: "https://pay.example/code"}}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Date(2026, 12, 9, 10, 0, 0, 0, time.UTC)
+	if err := db.Model(&paymentmodel.Order{}).Where("id = ?", order.ID).
+		Update("expires_at", now.Add(-time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	service := New(db, channelrouter.New(db, registry, func(int) (int, error) { return 0, nil }), func() time.Time { return now })
+	if _, err := service.Start(context.Background(), order.TradeNo); !errors.Is(err, ErrOrderExpired) {
+		t.Fatalf("expired start err=%v", err)
+	}
+	var updated paymentmodel.Order
+	if err := db.First(&updated, "id = ?", order.ID).Error; err != nil || updated.Status != paymentmodel.StatusPending {
+		t.Fatalf("order mutated on expired start: %+v err=%v", updated, err)
+	}
+	var attempts int64
+	if err := db.Model(&paymentmodel.Attempt{}).Where("order_id = ?", order.ID).Count(&attempts).Error; err != nil || attempts != 0 {
+		t.Fatalf("attempts=%d err=%v", attempts, err)
+	}
+}
+
+func TestStartAllowsNeverExpiringOrder(t *testing.T) {
+	db, order := setup(t, "orchestrator-never-expire")
+	registry := pluginpayment.NewRegistry()
+	if err := registry.Register(actionPlugin{action: pluginpayment.Action{Type: pluginpayment.ActionQRCode, URL: "https://pay.example/code"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&paymentmodel.Order{}).Where("id = ?", order.ID).Update("expires_at", time.Time{}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if _, err := New(db, channelrouter.New(db, registry, func(int) (int, error) { return 0, nil }), time.Now).Start(context.Background(), order.TradeNo); err != nil {
+		t.Fatalf("never-expiring start err=%v", err)
+	}
+}
+
+func TestStartReleasesAbandonedClaim(t *testing.T) {
+	db, order := setup(t, "orchestrator-abandoned")
+	registry := pluginpayment.NewRegistry()
+	if err := registry.Register(actionPlugin{action: pluginpayment.Action{Type: pluginpayment.ActionQRCode, URL: "https://pay.example/code"}}); err != nil {
+		t.Fatal(err)
+	}
+	// 模拟一次死在 claim 和通道调用之间的拉起：order=processing，只留一条陈旧的
+	// creating 尝试，没有 succeeded 尝试可回放——这正是「买家点进去无法支付」的现场。
+	channelID := "channel-1"
+	stale := paymentmodel.Attempt{
+		ID: "attempt-stale", OrderID: order.ID, ChannelID: &channelID, AttemptNo: 1,
+		Status:    paymentmodel.AttemptCreating,
+		CreatedAt: time.Now().UTC().Add(-10 * time.Minute), UpdatedAt: time.Now().UTC().Add(-10 * time.Minute),
+	}
+	if err := db.Create(&stale).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Model(&paymentmodel.Order{}).Where("id = ?", order.ID).Update("status", paymentmodel.StatusProcessing).Error; err != nil {
+		t.Fatal(err)
+	}
+	result, err := New(db, channelrouter.New(db, registry, func(int) (int, error) { return 0, nil }), time.Now).Start(context.Background(), order.TradeNo)
+	if err != nil || result.Action.Type != pluginpayment.ActionQRCode {
+		t.Fatalf("abandoned claim start result=%+v err=%v", result, err)
+	}
+	var released paymentmodel.Attempt
+	if err := db.First(&released, "id = ?", "attempt-stale").Error; err != nil || released.Status != paymentmodel.AttemptFailed || released.ErrorMessage == nil {
+		t.Fatalf("stale attempt not closed: %+v err=%v", released, err)
+	}
+	var attempts int64
+	if err := db.Model(&paymentmodel.Attempt{}).Where("order_id = ? AND status = ?", order.ID, paymentmodel.AttemptSucceeded).Count(&attempts).Error; err != nil || attempts != 1 {
+		t.Fatalf("succeeded attempts=%d err=%v", attempts, err)
+	}
+}
+
+func TestStartRefusesFreshClaimFromAnotherRequest(t *testing.T) {
+	db, order := setup(t, "orchestrator-fresh-claim")
+	plugin := &blockingPlugin{started: make(chan struct{}, 1), release: make(chan struct{})}
+	registry := pluginpayment.NewRegistry()
+	if err := registry.Register(plugin); err != nil {
+		t.Fatal(err)
+	}
+	service := New(db, channelrouter.New(db, registry, func(int) (int, error) { return 0, nil }), time.Now)
+	firstDone := make(chan error, 1)
+	go func() {
+		_, err := service.Start(context.Background(), order.TradeNo)
+		firstDone <- err
+	}()
+	select {
+	case <-plugin.started:
+	case <-time.After(time.Second):
+		t.Fatal("first plugin call did not start")
+	}
+	// 第二次拉起发生在第一次仍持有 claim 的窗口内：必须是明确的不可发起，
+	// 不能因为「creating 尝试看起来旧」被放行。
+	if _, err := service.Start(context.Background(), order.TradeNo); !errors.Is(err, ErrOrderNotStartable) {
+		t.Fatalf("concurrent fresh claim err=%v", err)
+	}
+	close(plugin.release)
+	if err := <-firstDone; err != nil {
+		t.Fatal(err)
+	}
+	if plugin.calls.Load() != 1 {
+		t.Fatalf("plugin calls=%d", plugin.calls.Load())
+	}
+}
+
+func TestConcurrentStartClaimsExactlyOnce(t *testing.T) {
+	db, order := setup(t, "orchestrator-concurrent-50")
+	registry := pluginpayment.NewRegistry()
+	if err := registry.Register(actionPlugin{action: pluginpayment.Action{Type: pluginpayment.ActionQRCode, URL: "https://pay.example/code"}}); err != nil {
+		t.Fatal(err)
+	}
+	service := New(db, channelrouter.New(db, registry, func(int) (int, error) { return 0, nil }), time.Now)
+	const workers = 50
+	succeeded := make([]bool, workers)
+	var wg sync.WaitGroup
+	start := time.Now()
+	for index := 0; index < workers; index++ {
+		wg.Add(1)
+		go func(index int) {
+			defer wg.Done()
+			_, err := service.Start(context.Background(), order.TradeNo)
+			succeeded[index] = err == nil
+		}(index)
+	}
+	wg.Wait()
+	successes := 0
+	for _, ok := range succeeded {
+		if ok {
+			successes++
+		}
+	}
+	if successes > 1 {
+		t.Fatalf("50 concurrent starts produced %d winners, want at most 1", successes)
+	}
+	if elapsed := time.Since(start); elapsed > 5*time.Second {
+		t.Fatalf("50 concurrent starts took %v", elapsed)
+	}
+	var attempts int64
+	if err := db.Model(&paymentmodel.Attempt{}).Count(&attempts).Error; err != nil || attempts != 1 {
+		t.Fatalf("attempts=%d err=%v", attempts, err)
+	}
 }

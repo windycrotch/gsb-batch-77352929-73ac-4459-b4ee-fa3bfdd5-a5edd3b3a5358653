@@ -160,6 +160,14 @@ function stopTick() {
 
 function applyStatus(status: string, paidTime?: string | null) {
   if (!order.value) return;
+  if (status === 'expired') {
+    // 服务端按订单自己的 expires_at 判过期：过期单不再可付，立刻停止轮询，
+    // 并把展示态钉在 expired，避免前端倒计时和服务端口径打架。
+    serverExpired.value = true;
+    stopPolling();
+    stopTick();
+    return;
+  }
   order.value.status = status as OrderStatus;
   if (status === 'paid') {
     paidAt.value = paidTime ?? new Date().toISOString();
@@ -207,7 +215,7 @@ async function loadOrder() {
   try {
     const data = await cashierApi.order(tradeNo);
     order.value = data;
-    serverExpired.value = false;
+    serverExpired.value = data.status === 'expired';
     if (data.pay_type && data.pay_info !== undefined) {
       payResult.value = {
         pay_type: data.pay_type,
@@ -222,6 +230,7 @@ async function loadOrder() {
     // 我们把这一步放进收银台，所以这里自动发起一次，避免买家多点一次。
     if (
       (data.status === 'pending' || data.status === 'processing') &&
+      !serverExpired.value &&
       data.payment_type &&
       data.payment_type !== 'cashier'
     ) {

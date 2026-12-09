@@ -34,7 +34,7 @@
 
 | 键 | 类型 | 默认 | 效果 | 读取方 |
 | --- | --- | --- | --- | --- |
-| `payment.order_expiry_minutes` | int 0–1440 | 30 | 订单可支付窗口。**0 表示不过期**，收银台对零值跳过过期判断 | `payment/service` |
+| `payment.order_expiry_minutes` | int 0–1440 | 30 | 下单时写入订单自己的 `expires_at`；到期后不能再拉起支付，渠道回调也不会把它置为已支付（不入账、不通知）。**0 表示不过期** | `payment/service` |
 | `payment.min_amount_cents` | int ≥1 | 1 | 单笔最小金额（分），低于则下单被拒 | `payment/service` |
 | `payment.max_amount_cents` | int ≥1 | 10000000 | 单笔最大金额（分） | `payment/service` |
 | `payment.domain_whitelist_required` | bool | false | 开则 `notify_url` 域名必须已报备（上游 `pay_domain_forbid`） | `domainauth` |

@@ -375,3 +375,50 @@ func (env *testEnv) get(path string) *httptest.ResponseRecorder {
 	env.router.ServeHTTP(response, httptest.NewRequest(http.MethodGet, path, nil))
 	return response
 }
+
+func TestStatusReportsExpiredForPastDueOrder(t *testing.T) {
+	env := newTestEnv(t, "cashier-status-expired", true)
+	if err := env.db.Model(&paymentmodel.Order{}).Where("id = ?", env.order.ID).
+		Update("expires_at", time.Now().Add(-time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	response := env.get("/api/v1/cashier/orders/" + env.order.TradeNo + "/status")
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"status":"expired"`) {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestStatusKeepsPaidEvenAfterExpiry(t *testing.T) {
+	env := newTestEnv(t, "cashier-status-paid-expired", true)
+	if err := env.db.Model(&paymentmodel.Order{}).Where("id = ?", env.order.ID).
+		Updates(map[string]any{"status": paymentmodel.StatusPaid, "expires_at": time.Now().Add(-time.Minute)}).Error; err != nil {
+		t.Fatal(err)
+	}
+	response := env.get("/api/v1/cashier/orders/" + env.order.TradeNo + "/status")
+	if response.Code != http.StatusOK || !strings.Contains(response.Body.String(), `"status":"paid"`) {
+		t.Fatalf("status=%d body=%s", response.Code, response.Body.String())
+	}
+}
+
+func TestSandboxCompleteRefusesExpiredOrder(t *testing.T) {
+	env := newTestEnv(t, "cashier-sandbox-expired", true)
+	if response := env.post("/api/v1/cashier/orders/" + env.order.TradeNo + "/start"); response.Code != http.StatusOK {
+		t.Fatalf("start status=%d body=%s", response.Code, response.Body.String())
+	}
+	if err := env.db.Model(&paymentmodel.Order{}).Where("id = ?", env.order.ID).
+		Update("expires_at", time.Now().Add(-time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	response := env.post("/api/v1/sandbox/orders/" + env.order.TradeNo + "/complete")
+	if response.Code != http.StatusConflict || !strings.Contains(response.Body.String(), "过期") {
+		t.Fatalf("complete status=%d body=%s", response.Code, response.Body.String())
+	}
+	var order paymentmodel.Order
+	if err := env.db.First(&order, "id = ?", env.order.ID).Error; err != nil || order.Status != paymentmodel.StatusProcessing {
+		t.Fatalf("expired sandbox order mutated: %+v err=%v", order, err)
+	}
+	var callbacks int64
+	if err := env.db.Model(&paymentcallback.Record{}).Count(&callbacks).Error; err != nil || callbacks != 0 {
+		t.Fatalf("callbacks=%d err=%v", callbacks, err)
+	}
+}

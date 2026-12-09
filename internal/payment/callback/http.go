@@ -119,6 +119,13 @@ func (handler *EpayHandler) callback(ctx *gin.Context) {
 		Amount: amount, Digest: hex.EncodeToString(digestBytes[:]),
 	})
 	if err != nil {
+		if errors.Is(err, ErrOrderExpired) {
+			// The order is past its own expiry: acknowledge nothing and book
+			// nothing. Answering 400 stops the upstream retry loop instead of a
+			// paid-looking failure that would nag it forever.
+			ctx.String(http.StatusBadRequest, "fail")
+			return
+		}
 		ctx.String(http.StatusConflict, "fail")
 		return
 	}

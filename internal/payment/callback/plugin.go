@@ -169,11 +169,12 @@ func notificationDigest(pluginCode, channelID string, raw []byte) string {
 }
 
 // completionStatus maps a completion failure onto the HTTP status the upstream
-// should see: 400 for an amount mismatch, 409 for a conflicting replay, 404 for
-// a missing order, 500 for anything unexpected.
+// should see: 400 for an amount mismatch or an expired order (both are "this
+// notification must not be booked"), 409 for a conflicting replay, 404 for a
+// missing order, 500 for anything unexpected.
 func completionStatus(err error) int {
 	switch {
-	case errors.Is(err, ErrAmountMismatch):
+	case errors.Is(err, ErrAmountMismatch), errors.Is(err, ErrOrderExpired):
 		return http.StatusBadRequest
 	case errors.Is(err, ErrOrderNotFound):
 		return http.StatusNotFound

@@ -72,6 +72,12 @@ func (service *Service) payCreate(req *request) {
 		case errors.Is(startErr, channelrouter.ErrNoAvailableChannel):
 			service.writeError(req.ctx, -1, "没有可用的支付通道")
 			return
+		case errors.Is(startErr, paymentorchestrator.ErrOrderExpired):
+			service.writeError(req.ctx, -1, fmt.Sprintf("该订单(%s)已过期，请重新下单", order.OutTradeNo))
+			return
+		case errors.Is(startErr, paymentorchestrator.ErrOrderNotStartable):
+			service.writeError(req.ctx, -1, "订单正在支付中，请稍后重试")
+			return
 		default:
 			service.writeError(req.ctx, -1, "支付通道请求失败")
 			return

@@ -4,6 +4,27 @@
 
 `v2.0.0` 于 2026-11-13 打上第一个 tag，下面是这个版本的全部内容。之前的两个 commit 是内部开发阶段，没有对外发过。
 
+## [2.3.8] - 2026-12-09
+
+收敛「同一商户订单号重复提交」与订单过期：任意并发下同一 `out_trade_no` 只产生一笔可支付订单，过期单不能被拉起也不能被回调置为已支付。
+
+### 下单幂等
+- **幂等判断先于策略检查**：`payment/service.Create` 现在先按 `(merchant_id, out_trade_no)` 查原单，命中即按内容比对返回原单或 `ErrIdempotencyConflict`；金额上下限、实名/域名/风控 guard 只在真正新建时执行。此前运营事后收紧单笔限额或要求实名，会让商户拿不到几分钟前创建的那张单——收银台报错，而库里躺着可支付订单。
+- **并发插入不再误判**：新建失败时区分 `trade_no` 唯一冲突（换号重试）与 `(merchant_id, out_trade_no)` 冲突（返回赢家那一行）。此前的实现只要失败后能查到同号订单就当作「重复」返回，会把一次无关的瞬时失败当成重放，也可能返回赢家行而不是自己插入的行。新增 `TestConcurrentCreateProducesExactlyOneOrder`（200 并发 → 恰好 1 条）、`TestIdempotentReplaySurvivesPolicyChange`、`TestIdempotentReplayReturnsWinnersRowUnderConcurrency`。
+
+### 拉起与占用
+- **一次成功占用**：`orchestrator.claim` 的 `pending → processing` CAS 是唯一入口，并发拉起的其余请求得到 `ErrOrderNotStartable`；收银台 409「正在支付中」，V1/V2 下单返回 `-1`「正在支付中」，不再静默返回一个 action。
+- **僵死 claim 可恢复**：claim 之后、通道返回之前进程中断会留下 `processing` 且没有可回放 action 的订单。`orchestrator.releaseAbandoned` 把超过 2 分钟的 `creating` 尝试标记为 `failed`、订单回 `pending`，买家点进去可以继续支付；失败尝试保留错误信息可追溯。新增 `TestStartReleasesAbandonedClaim`、`TestStartRefusesFreshClaimFromAnotherRequest`、`TestConcurrentStartClaimsExactlyOnce`（50 并发 → 成功占用 ≤ 1）。
+
+### 订单过期
+- **到期时间只认订单自己保存的 `expires_at`**（`model.Order.Expired/Payable`）。零值表示不过期（`payment.order_expiry_minutes=0`）；运营调短有效期不会让在途订单突然过期。此前 V1 `mapi`/V2 `pay/create` 与沙箱支付完全不看过期时间，收银台却是另一套判定。
+- **过期单不能被拉起**：`StartWithOptions` 在选通道前返回 `ErrOrderExpired`；V1/V2 的 `startPayment` 回退到收银台链接前也检查，过期单不会拿到付不了的 payurl。
+- **过期单不能被回调入账**：`callback.Complete` 对 `pending|processing` 的过期单返回 `ErrOrderExpired`，不写 `payment_callbacks`、不置已支付、不产生账本分录与商户通知；已支付订单的迟到重放仍按幂等返回。新增 `TestCompleteRefusesExpiredOrderWithoutBooking`、`TestCompleteAllowsNeverExpiringOrder`。
+- **呈现一致**：收银台 `start` 返回 410，`status` 与公开订单视图把未终结的过期单报为 `expired`（读取态 `StatusExpired`，不落库）；前端据此停止轮询。沙箱完成在过期后返回 409「已过期，不能支付」。
+
+### 验收
+- 新增 `internal/platform/app/acceptance_test.go`：走完整 HTTP 栈（`mapi.php` + 收银台 + 沙箱回调），200 并发同号下单 P95 ≤ 300ms 且库里恰好 1 条；50 并发拉起 P95 ≤ 200ms 且成功占用 ≤ 1；过期单在收银台/查询/回调三处一致地不可支付、不产生账本分录与 Outbox 通知。可反复 `go test ./internal/platform/app -run TestAcceptance` 得到稳定结果。
+
 ## [2.3.7] - 2026-12-08
 
 把渠道退款照着上游 PHP 源码逐字段校准了一遍，修掉 huifu 退款的两个字段错误。

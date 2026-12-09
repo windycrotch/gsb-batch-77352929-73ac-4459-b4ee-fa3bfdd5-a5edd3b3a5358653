@@ -368,3 +368,27 @@ func TestWriteOrderErrorSurfacesPolicyRejection(t *testing.T) {
 		t.Fatalf("payload: %v", payload)
 	}
 }
+
+func TestPayCreateReportsExpiredOrderToMerchant(t *testing.T) {
+	env := newTestEnv(t, "v2-pay-create-expired", stubStarter{err: paymentorchestrator.ErrOrderExpired})
+	form := env.signedForm(map[string]string{
+		"out_trade_no": "ORDER-EXP", "type": "alipay", "notify_url": "https://merchant.example/notify",
+		"name": "test", "money": "1.00", "clientip": "127.0.0.1",
+	})
+	payload := env.decode(env.post("/api/pay/create", form))
+	if payload["code"] != float64(-1) || !strings.Contains(payload["msg"].(string), "过期") {
+		t.Fatalf("payload: %v", payload)
+	}
+}
+
+func TestPayCreateReportsBusyOrderToMerchant(t *testing.T) {
+	env := newTestEnv(t, "v2-pay-create-busy", stubStarter{err: paymentorchestrator.ErrOrderNotStartable})
+	form := env.signedForm(map[string]string{
+		"out_trade_no": "ORDER-BUSY", "type": "alipay", "notify_url": "https://merchant.example/notify",
+		"name": "test", "money": "1.00", "clientip": "127.0.0.1",
+	})
+	payload := env.decode(env.post("/api/pay/create", form))
+	if payload["code"] != float64(-1) || !strings.Contains(payload["msg"].(string), "支付中") {
+		t.Fatalf("payload: %v", payload)
+	}
+}

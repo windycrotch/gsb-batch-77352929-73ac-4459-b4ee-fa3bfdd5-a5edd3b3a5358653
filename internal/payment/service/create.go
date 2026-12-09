@@ -137,6 +137,20 @@ func (service *Service) Create(ctx context.Context, command CreateCommand) (paym
 	if err := validateCommand(command); err != nil {
 		return paymentmodel.Order{}, false, err
 	}
+	// 幂等判断必须先于金额上下限、风控/认证 guard 等策略检查：同一个商户订单号
+	// 的重复提交是「重放」，不是新订单。运营事后收紧了单笔限额或某商户事后才被
+	// 要求实名，都不该让商户拿不到自己几分钟前创建的那张单——那样收银台会拿到
+	// 一个错误，而库里其实躺着可支付的订单。内容不一致仍按冲突拒绝。
+	var existing paymentmodel.Order
+	err := service.db.WithContext(ctx).
+		Where("merchant_id = ? AND out_trade_no = ?", command.MerchantID, command.OutTradeNo).
+		First(&existing).Error
+	if err == nil {
+		return existing, false, compareCommand(existing, command)
+	}
+	if !errors.Is(err, gorm.ErrRecordNotFound) {
+		return paymentmodel.Order{}, false, err
+	}
 	// 平台侧单笔金额上下限（payment.min_amount_cents / max_amount_cents）。
 	if err := service.amountWithinLimits(ctx, command.Amount); err != nil {
 		return paymentmodel.Order{}, false, err
@@ -149,24 +163,9 @@ func (service *Service) Create(ctx context.Context, command CreateCommand) (paym
 			return paymentmodel.Order{}, false, err
 		}
 	}
-	var existing paymentmodel.Order
-	err := service.db.WithContext(ctx).
-		Where("merchant_id = ? AND out_trade_no = ?", command.MerchantID, command.OutTradeNo).
-		First(&existing).Error
-	if err == nil {
-		return existing, false, compareCommand(existing, command)
-	}
-	if !errors.Is(err, gorm.ErrRecordNotFound) {
-		return paymentmodel.Order{}, false, err
-	}
-	tradeNo, err := generateTradeNo(service.now().UTC())
-	if err != nil {
-		return paymentmodel.Order{}, false, err
-	}
 	now := service.now().UTC()
 	created := paymentmodel.Order{
 		ID:          uuid.NewString(),
-		TradeNo:     tradeNo,
 		MerchantID:  command.MerchantID,
 		OutTradeNo:  command.OutTradeNo,
 		PaymentType: command.PaymentType,
@@ -185,15 +184,72 @@ func (service *Service) Create(ctx context.Context, command CreateCommand) (paym
 		CreatedAt:   now,
 		UpdatedAt:   now,
 	}
-	if err := service.db.WithContext(ctx).Create(&created).Error; err != nil {
-		if lookupErr := service.db.WithContext(ctx).
-			Where("merchant_id = ? AND out_trade_no = ?", command.MerchantID, command.OutTradeNo).
-			First(&existing).Error; lookupErr == nil {
-			return existing, false, compareCommand(existing, command)
-		}
+	inserted, err := service.insert(ctx, &created, command)
+	if err != nil {
 		return paymentmodel.Order{}, false, err
 	}
-	return created, true, nil
+	if inserted {
+		return created, true, nil
+	}
+	// 并发插入时另一个请求先落库：返回它创建的那一单，而不是报一个调用方无法
+	// 理解的唯一约束错误。这是「重复提交返回原单」的落点；内容不一致照样拒绝。
+	return created, false, compareCommand(created, command)
+}
+
+// tradeNoAttempts bounds how many trade numbers one create tries before giving
+// up. A collision is astronomically unlikely (the number carries a 5-digit
+// random suffix inside the current second), but on a big second with heavy
+// traffic it is possible, and a failed insert must not fail a merchant order.
+const tradeNoAttempts = 5
+
+// insert writes the order, retrying a *trade_no* collision (two orders minted
+// the same number) and translating a *(merchant_id, out_trade_no)* collision
+// into "another request created the order first". It answers (true, nil) when
+// this call created the row and (false, nil) when it lost the race, in which
+// case `created` is replaced with the winning row.
+//
+// The distinction matters: a trade_no collision must be retried (nothing
+// happened yet), while a merchant/out_trade_no collision must be replayed
+// (the request is a duplicate). The previous version only checked "is there a
+// row with this merchant id and out_trade_no now?" and returned whatever it
+// found, so a transient trade_no clash could be misreported as a replay, and
+// the loser could hand back a `created` row instead of the row actually stored.
+func (service *Service) insert(ctx context.Context, created *paymentmodel.Order, command CreateCommand) (bool, error) {
+	lookup := func() (*paymentmodel.Order, error) {
+		var existing paymentmodel.Order
+		err := service.db.WithContext(ctx).
+			Where("merchant_id = ? AND out_trade_no = ?", command.MerchantID, command.OutTradeNo).
+			First(&existing).Error
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		return &existing, nil
+	}
+	for attempt := 0; attempt < tradeNoAttempts; attempt++ {
+		tradeNo, err := generateTradeNo(service.now().UTC())
+		if err != nil {
+			return false, err
+		}
+		created.TradeNo = tradeNo
+		err = service.db.WithContext(ctx).Create(created).Error
+		if err == nil {
+			return true, nil
+		}
+		existing, lookupErr := lookup()
+		if lookupErr != nil {
+			return false, lookupErr
+		}
+		if existing != nil {
+			// 同一商户订单号的并发重复：把库里那一单当作「原单」交回调用方。
+			*created = *existing
+			return false, nil
+		}
+		// 没有原单，说明失败来自 trade_no 唯一约束（或瞬时写冲突），换一个号再试。
+	}
+	return false, errors.New("could not allocate a unique trade number")
 }
 
 func validateCommand(command CreateCommand) error {

@@ -110,8 +110,9 @@ func (handler *Handler) start(ctx *gin.Context) {
 		ctx.JSON(http.StatusConflict, gin.H{"code": "order_closed", "message": "订单已关闭"})
 		return
 	}
-	// 零值表示「不设过期」（payment.order_ttl_minutes=0），这时不做超时判断。
-	if !order.ExpiresAt.IsZero() && !order.ExpiresAt.After(handler.now().UTC()) {
+	// 过期判定以订单自己保存的到期时间为准；零值表示「不设过期」
+	// （payment.order_expiry_minutes=0），这时不做超时判断。
+	if order.Status != paymentmodel.StatusPaid && order.Expired(handler.now().UTC()) {
 		ctx.JSON(http.StatusGone, gin.H{"code": "order_expired", "message": "订单已过期"})
 		return
 	}
@@ -184,7 +185,15 @@ func (handler *Handler) status(ctx *gin.Context) {
 		handler.orderError(ctx, err)
 		return
 	}
-	ctx.JSON(http.StatusOK, gin.H{"status": order.Status, "paid_at": order.PaidAt})
+	// The status endpoint has to represent "no longer payable" too, not just the
+	// raw status: an expired pending order used to keep polling as `pending`, so
+	// the cashier sat there offering a payment button the start endpoint would
+	// refuse. `expired` is derived from the order's own expires_at.
+	status := string(order.Status)
+	if order.Status != paymentmodel.StatusPaid && order.Expired(handler.now().UTC()) {
+		status = "expired"
+	}
+	ctx.JSON(http.StatusOK, gin.H{"status": status, "paid_at": order.PaidAt})
 }
 
 func (handler *Handler) complete(ctx *gin.Context) {
@@ -207,6 +216,13 @@ func (handler *Handler) complete(ctx *gin.Context) {
 	}
 	if order.Status != paymentmodel.StatusPending && order.Status != paymentmodel.StatusProcessing {
 		ctx.JSON(http.StatusConflict, gin.H{"code": "order_not_payable", "message": "当前订单状态不可支付"})
+		return
+	}
+	// The sandbox completion is a local "the buyer paid" signal; it follows the
+	// same expiry rule as a real callback, otherwise a sandbox order could be
+	// settled after its window closed while a channel callback would be refused.
+	if order.Expired(handler.now().UTC()) {
+		ctx.JSON(http.StatusConflict, gin.H{"code": "order_not_payable", "message": "订单已过期，不能支付"})
 		return
 	}
 	channelID := handler.latestChannelID(ctx.Request.Context(), order.ID)
@@ -328,6 +344,8 @@ func (handler *Handler) startError(ctx *gin.Context, err error) {
 		ctx.JSON(http.StatusServiceUnavailable, gin.H{"code": "no_channel", "message": "没有可用的支付通道"})
 	case errors.Is(err, paymentorchestrator.ErrOrderNotFound):
 		ctx.JSON(http.StatusNotFound, gin.H{"code": "order_not_found", "message": "order not found"})
+	case errors.Is(err, paymentorchestrator.ErrOrderExpired):
+		ctx.JSON(http.StatusGone, gin.H{"code": "order_expired", "message": "订单已过期"})
 	case errors.Is(err, paymentorchestrator.ErrOrderNotStartable):
 		ctx.JSON(http.StatusConflict, gin.H{"code": "order_not_startable", "message": "订单正在支付中，请稍后重试"})
 	default:

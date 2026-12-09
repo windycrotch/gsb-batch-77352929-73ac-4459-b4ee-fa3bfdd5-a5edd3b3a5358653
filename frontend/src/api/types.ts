@@ -44,6 +44,8 @@ export interface SessionInfo {
 }
 
 export type OrderStatus = 'pending' | 'processing' | 'paid' | 'closed' | 'failed';
+/** 收银台查询可能回报的展示态：订单本身状态之外，过期单按 expired 呈现。 */
+export type CashierOrderStatus = OrderStatus | 'expired';
 
 export interface Order {
   id: string;

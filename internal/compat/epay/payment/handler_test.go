@@ -163,3 +163,42 @@ func performForm(router http.Handler, method, path string, form url.Values) *htt
 	router.ServeHTTP(response, request)
 	return response
 }
+
+func TestMapiExpiredOrderIsRejectedNotPaid(t *testing.T) {
+	router, key, db := testRouterWithStarter(t, "mapi-expired", nil)
+	// 先把订单创建出来，再把它的到期时间改到过去，模拟运营调短有效期后旧单被
+	// 重新拉起：重复提交必须返回原单并以「已过期」拒绝，不能再次返回 code=1。
+	form := validForm(key)
+	form.Set("out_trade_no", "ORDER-EXPIRED")
+	resign(form, key)
+	createResponse := performForm(router, http.MethodPost, "/mapi.php", form)
+	tradeNo := jsonString(t, createResponse.Body.String(), "trade_no")
+	if err := db.Model(&paymentmodel.Order{}).Where("trade_no = ?", tradeNo).
+		Update("expires_at", time.Now().Add(-time.Minute)).Error; err != nil {
+		t.Fatal(err)
+	}
+	response := performForm(router, http.MethodPost, "/mapi.php", form)
+	if !strings.Contains(response.Body.String(), `"code":-1`) || !strings.Contains(response.Body.String(), "过期") {
+		t.Fatalf("expired repeat: %s", response.Body.String())
+	}
+	var count int64
+	if err := db.Model(&paymentmodel.Order{}).Count(&count).Error; err != nil || count != 1 {
+		t.Fatalf("order count=%d err=%v", count, err)
+	}
+}
+
+func TestMapiBusyOrderIsRejectedNotPaid(t *testing.T) {
+	router, key, db := testRouterWithStarter(t, "mapi-busy", starterFunc(func(context.Context, string) (paymentorchestrator.Result, error) {
+		return paymentorchestrator.Result{}, paymentorchestrator.ErrOrderNotStartable
+	}))
+	if err := db.AutoMigrate(&paymentmodel.Attempt{}); err != nil {
+		t.Fatal(err)
+	}
+	form := validForm(key)
+	form.Set("out_trade_no", "ORDER-BUSY")
+	resign(form, key)
+	createResponse := performForm(router, http.MethodPost, "/mapi.php", form)
+	if !strings.Contains(createResponse.Body.String(), `"code":-1`) || !strings.Contains(createResponse.Body.String(), "支付中") {
+		t.Fatalf("busy start: %s", createResponse.Body.String())
+	}
+}

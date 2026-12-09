@@ -16,6 +16,9 @@ var (
 	ErrOrderNotClosable = errors.New("order cannot be closed")
 )
 
+// PublicOrder carries what the cashier may show a stranger: no merchant identity,
+// no notification address, no attach. Exactly the fields the public cashier
+// endpoint exposes.
 type PublicOrder struct {
 	TradeNo     string
 	Name        string
@@ -82,6 +85,11 @@ func (service *Service) Close(ctx context.Context, merchantID, tradeNo, outTrade
 	return found, true, nil
 }
 
+// FindPublic returns the cashier-safe view. An expired order that is still
+// pending/processing is reported as StatusExpired so the cashier and its status
+// polling agree with the start endpoint instead of showing a payable order that
+// every start attempt will refuse. 到期时间以订单自己的 expires_at 为准；零值
+// 表示不过期。已支付/已关闭/失败的单子保持原状态（过期对它们没有意义）。
 func (service *Service) FindPublic(ctx context.Context, tradeNo string) (PublicOrder, error) {
 	if tradeNo == "" {
 		return PublicOrder{}, ErrInvalidQuery
@@ -93,9 +101,15 @@ func (service *Service) FindPublic(ctx context.Context, tradeNo string) (PublicO
 		}
 		return PublicOrder{}, err
 	}
+	status := found.Status
+	if status == paymentmodel.StatusPending || status == paymentmodel.StatusProcessing {
+		if found.Expired(service.now().UTC()) {
+			status = paymentmodel.StatusExpired
+		}
+	}
 	return PublicOrder{
 		TradeNo: found.TradeNo, Name: found.Name, Amount: found.Amount, Currency: found.Currency,
-		PaymentType: found.PaymentType, Status: found.Status, Kind: found.Kind,
+		PaymentType: found.PaymentType, Status: status, Kind: found.Kind,
 		ReturnURL: found.ReturnURL, ExpiresAt: found.ExpiresAt, CreatedAt: found.CreatedAt,
 	}, nil
 }

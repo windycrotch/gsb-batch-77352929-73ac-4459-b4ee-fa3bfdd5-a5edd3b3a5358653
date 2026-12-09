@@ -117,9 +117,18 @@ func (handler *Handler) mapi(ctx *gin.Context) {
 	}
 	action, startErr := handler.startPayment(ctx, order, options)
 	if startErr != nil {
-		// Epay/includes/lib/Payment.php:283-291 answers code -2 when the channel
-		// itself refused or failed; parameter problems stay at -1/-3.
-		ctx.JSON(http.StatusOK, gin.H{"code": -2, "msg": "支付通道请求失败"})
+		// 过期与并发占用不是「通道坏了」，不能落成 -2 让商户以为可以重试通
+		// 道：过期要按业务拒绝（-1 + 过期提示），占用要给「正在支付中」。
+		switch {
+		case errors.Is(startErr, paymentorchestrator.ErrOrderExpired):
+			ctx.JSON(http.StatusOK, gin.H{"code": -1, "msg": fmt.Sprintf("该订单(%s)已过期，请重新下单", order.OutTradeNo)})
+		case errors.Is(startErr, paymentorchestrator.ErrOrderNotStartable):
+			ctx.JSON(http.StatusOK, gin.H{"code": -1, "msg": "订单正在支付中，请稍后重试"})
+		default:
+			// Epay/includes/lib/Payment.php:283-291 answers code -2 when the channel
+			// itself refused or failed; parameter problems stay at -1/-3.
+			ctx.JSON(http.StatusOK, gin.H{"code": -2, "msg": "支付通道请求失败"})
+		}
 		return
 	}
 	payload := handler.actionFields(order.TradeNo, order.PaymentType, action)
@@ -161,6 +170,12 @@ func (handler *Handler) actionFields(tradeNo, paymentType string, action pluginp
 // stored payment instead of calling the channel again (Pay.php:150-152).
 func (handler *Handler) startPayment(ctx *gin.Context, order paymentmodel.Order, options paymentorchestrator.StartOptions) (pluginpayment.Action, error) {
 	fallback := pluginpayment.Action{Type: pluginpayment.ActionJump, URL: handler.payURL(order.TradeNo, order.PaymentType)}
+	// 过期单不得再被拉起：即使 starter 没接线（回退到收银台链接），也不能给一个
+	// 点进去就付不了的 payurl 当成「发起成功」。调度器自己也会拒绝，这里是
+	// fallback 路径的同一道闸。
+	if order.Expired(time.Now().UTC()) {
+		return pluginpayment.Action{}, paymentorchestrator.ErrOrderExpired
+	}
 	if handler.starter == nil {
 		return fallback, nil
 	}
@@ -176,11 +191,17 @@ func (handler *Handler) startPayment(ctx *gin.Context, order paymentmodel.Order,
 		return result.Action, nil
 	case errors.Is(err, channelrouter.ErrNoAvailableChannel):
 		return fallback, nil
+	case errors.Is(err, paymentorchestrator.ErrOrderExpired):
+		// 过期订单不得再被拉起支付：不要给 fallback payurl，否则商户拿到一个
+		// 点进去就付不了的链接，看起来像「发起成功」。直接按业务拒绝上报。
+		return pluginpayment.Action{}, err
 	case errors.Is(err, paymentorchestrator.ErrOrderNotStartable):
 		if stored, ok := handler.storedAction(ctx.Request.Context(), order.ID); ok {
 			return stored, nil
 		}
-		return fallback, nil
+		// 订单在支付中但没有任何可回放的 action：说明上一次 claim 死在了半路。
+		// 明确地告诉商户「正在支付中」，而不是给一个 fallback 链接静默成功。
+		return pluginpayment.Action{}, err
 	default:
 		return pluginpayment.Action{}, err
 	}

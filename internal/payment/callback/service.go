@@ -20,6 +20,11 @@ var (
 	ErrAmountMismatch       = errors.New("callback amount mismatch")
 	ErrChannelTradeConflict = errors.New("channel trade number conflict")
 	ErrOrderNotPayable      = errors.New("payment order is not payable")
+	// ErrOrderExpired says the notification arrived after the order's own
+	// expiry. It is refused without booking anything: an expired order must not
+	// be flipped to paid, credited, or notified — that is exactly the "过期订单
+	// 回调按已支付入账，对账金额对不上" case.
+	ErrOrderExpired = errors.New("payment order has expired")
 )
 
 type Completion struct {
@@ -113,6 +118,12 @@ func (service *Service) Complete(ctx context.Context, completion Completion) (pa
 		}
 		if result.Status != paymentmodel.StatusPending && result.Status != paymentmodel.StatusProcessing {
 			return ErrOrderNotPayable
+		}
+		// 过期判定放在「待支付/支付中」之后、写回调记录之前：已支付的重放仍按
+		// 幂等返回（钱确实到过账），但一张到点还没付的单子不能被迟到的回调改成
+		// 已支付。到期时间以订单自己保存的 expires_at 为准；零值表示不过期。
+		if result.Expired(service.now().UTC()) {
+			return ErrOrderExpired
 		}
 		var channelTradeCount int64
 		if err := tx.Model(&Record{}).
